@@ -82,8 +82,13 @@ struct DpHotplugOps {
 
 class DpHotplugManager {
 public:
+    DpHotplugManager() = default;
     DpHotplugManager(const DpHotplugOps &ops,
                      const DpHotplugConfig &cfg = DpHotplugConfig{});
+    // Re-bind callbacks/config and clear debounce/backoff state. Does not call
+    // stop(); use only at initialization or after external teardown.
+    void configure(const DpHotplugOps &ops,
+                   const DpHotplugConfig &cfg = DpHotplugConfig{});
 
     // Call periodically (e.g. 10 ms timer). nowMs is a monotonic millisecond
     // clock (wrap-safe unsigned subtraction). Non-blocking; start/stop/read

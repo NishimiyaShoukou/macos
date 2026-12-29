@@ -6,7 +6,7 @@ constraints (no FP, STL, IOKit, libc or kernel API), writes the embedded C++17
 harness to a temporary file, compiles it with the six new .cpp files and runs
 it. The M1 AUX suite (tests/test_gaokun_dp_aux.py) is separate and still runs.
 
-Covered by the embedded harness (1149 checks):
+Covered by the embedded harness (1211 checks):
   * DPCD CR/EQ link trainer: TPS1/2/3/4, voltage/pre-emphasis adjustment,
     HBR3->HBR2 rate fallback, RBR lane fallback, EQ lane fallback, exhausted
     CR/EQ, ASSR, enhanced-frame bit, stream vs standalone pattern handling;
@@ -50,6 +50,7 @@ SOURCES = [
     "GaokunDpSession.cpp",
     "GaokunDpGlue.cpp",
     "GaokunDpHotplug.cpp",
+    "GaokunDpExtController.cpp",
 ]
 HEADERS = [
     "GaokunDpAux.h", "GaokunDpPort.h", "GaokunDpLink.h", "GaokunDpOwnership.h",
@@ -58,6 +59,7 @@ HEADERS = [
     "GaokunDpSession.h",
     "GaokunDpGlue.h",
     "GaokunDpHotplug.h",
+    "GaokunDpExtController.h",
 ]
 AUDIT_FILES = HEADERS + SOURCES + ["GaokunUsb.h", "GaokunUsbStoreCore.h"]
 
@@ -88,6 +90,7 @@ EMBEDDED_CPP = r"""// Host tests for GaokunDpLink / GaokunDpSbuMux / GaokunDpOwn
 #include "GaokunDpAux.h"
 #include "GaokunDpDisplay.h"
 #include "GaokunDpDpu.h"
+#include "GaokunDpExtController.h"
 #include "GaokunDpLink.h"
 #include "GaokunDpMainlink.h"
 #include "GaokunDpOwnership.h"
@@ -2637,6 +2640,102 @@ static void testHotplug() {
     CHECK(nm.tick(1) == DpHotplugAction::None);
 }
 
+struct ExtEcSource {
+    GkDpEcState ec{};
+    static bool read(void *c, GkDpEcState &out) {
+        auto *e = static_cast<ExtEcSource *>(c);
+        out = e->ec;
+        return true;
+    }
+};
+
+static void testExtController() {
+    std::printf("[end-to-end HPD: EC -> DpHotplug -> DpGlue -> Session -> provider]\n");
+    GlueFabric f; seedDsiState(f.dpu);
+    const uint8_t raw[16] = {0x14, 0x1e, 0xc4, 0x81, 0, 0, 0x03, 0x85,
+                             0x02, 0x10, 0x04, 0x08, 0x10, 0x03, 0x84, 0x03};
+    f.aux.dpcd.assign(0x300, 0);
+    for (int i = 0; i < 16; ++i) f.aux.dpcd[(size_t)i] = raw[i];
+    for (int i = 0; i < 6; ++i) f.aux.dpcd[0x202 + (size_t)i] = 0x77u;
+    f.aux.edid = glueEdid1080();
+    MmioBus bus{&f, &glueRead, &glueWrite, &glueDelay};
+    GlueOwners go;
+    DpGlueConfig gcfg; gcfg.reverse = true;
+    DpGlue glue(bus, kDpPortC0, glueOwners(go), gcfg);
+    BridgeEvents ev; DpExtProviderCallbacks cb = sessCb(ev);
+    DpDisplayLimits lim; lim.maxWidth = 1920u; lim.maxHeight = 1080u;
+    lim.linkRateKbps = kDpRateHbr2Kbps; lim.lanes = 4u;
+    DpSession session(glue.sessionOps(), cb, lim, true);
+    session.enable();
+    ExtEcSource src;
+    DpHotplugConfig hc;
+    DpExtController ext(glue, session, DpHotplugEcOps{&src, &ExtEcSource::read},
+                        hc, 0xff224466u);
+    CHECK(ext.tick(0) == DpHotplugAction::None);
+    CHECK(!session.streaming());
+    // Plug: EC mux2+hpd1 -> 200ms debounce -> EDID -> connect -> publish.
+    src.ec.valid = true; src.ec.mux = 2u; src.ec.hpd = 1u; src.ec.cc = 1u;
+    CHECK(ext.tick(1000) == DpHotplugAction::None);
+    CHECK(ext.tick(1200) == DpHotplugAction::Connected);
+    CHECK(session.streaming());
+    CHECK(ext.capsValid());
+    CHECK_EQ(ext.caps().maxLinkRateKbps, 8100000u);
+    CHECK_EQ(go.owner, kDpOwnerValue);
+    CHECK(glue.videoActive());
+    CHECK(glue.dpuResult().twoLm);
+    CHECK_EQ(ev.nodeOn, 1); CHECK_EQ(ev.hot1, 1);
+    CHECK_EQ(session.provider().registration().refFb(), 2u);
+    CHECK_EQ(ext.hotplug().connectCount(), 1u);
+    // Unplug: 20ms debounce -> session.disconnect -> hotplug0, owner free.
+    src.ec.hpd = 0u; src.ec.mux = 0u;
+    CHECK(ext.tick(1300) == DpHotplugAction::None);
+    CHECK(ext.tick(1320) == DpHotplugAction::Disconnected);
+    CHECK(!session.streaming());
+    CHECK_EQ(go.owner, 0u);
+    CHECK(!glue.videoActive());
+    CHECK_EQ(ev.hot0, 1); CHECK_EQ(ev.nodeOff, 0);
+    CHECK_EQ(session.provider().registration().refFb(), 2u);
+    // USB3/Store already owns the port: plug/EDID succeed but acquire fails;
+    // manager retries; once the owner is free the same cycle connects.
+    go.owner = 2u;
+    src.ec.mux = 2u; src.ec.hpd = 1u;
+    CHECK(ext.tick(2000) == DpHotplugAction::None);
+    CHECK(ext.tick(2200) == DpHotplugAction::ConnectFailed);
+    CHECK(ext.hotplug().state() == DpHotplugState::RetryWait);
+    CHECK_EQ(ev.nodeOn, 1); CHECK_EQ(ev.hot1, 1);
+    CHECK_EQ(ext.hotplug().failureCount(), 1u);
+    CHECK(ext.tick(2201) == DpHotplugAction::None);
+    CHECK(ext.tick(2700) == DpHotplugAction::ConnectFailed); // 500ms retry
+    CHECK_EQ(ext.hotplug().failureCount(), 2u);
+    CHECK_EQ(ext.hotplug().retryAttempts(), 2u);
+    go.owner = 0u;
+    CHECK(ext.tick(3699) == DpHotplugAction::None);
+    CHECK(ext.tick(3700) == DpHotplugAction::Connected); // 1000ms backoff
+    CHECK_EQ(go.owner, kDpOwnerValue);
+    CHECK(glue.videoActive());
+    CHECK_EQ(ev.nodeOn, 1); // no duplicate node/service on retry/replug
+    CHECK_EQ(ev.hot1, 2);
+    CHECK_EQ(ext.hotplug().connectCount(), 2u);
+    CHECK_EQ(ext.hotplug().retryAttempts(), 0u);
+    // mux==3 while streaming: rejected after unplug debounce, stops video.
+    src.ec.mux = 3u; src.ec.hpd = 1u;
+    CHECK(ext.tick(4000) == DpHotplugAction::None);
+    CHECK(ext.tick(4020) == DpHotplugAction::Rejected);
+    CHECK(ext.hotplug().state() == DpHotplugState::Rejected);
+    CHECK(!session.streaming());
+    CHECK_EQ(go.owner, 0u);
+    CHECK_EQ(ev.hot0, 2);
+    // Back to DP_ONLY: reconnect without re-creating node/service.
+    src.ec.mux = 2u; src.ec.hpd = 1u;
+    CHECK(ext.tick(5000) == DpHotplugAction::None);
+    CHECK(ext.tick(5200) == DpHotplugAction::Connected);
+    CHECK(ext.hotplug().connectCount() == 3u);
+    CHECK(ev.nodeOn == 1 && ev.hot1 == 3);
+    session.shutdown();
+    CHECK_EQ(ev.nodeOff, 1);
+    CHECK_EQ(session.provider().registration().refFb(), 1u);
+}
+
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     std::printf("Gaokun DP M2/M3 host tests (link/SBU/ownership)\n");
@@ -2661,6 +2760,7 @@ int main() {
     testSession();
     testGlue();
     testHotplug();
+    testExtController();
     if (gFails == 0) std::printf("ALL OK (%u checks)\n", gChecks);
     else std::printf("FAILED: %u of %u checks\n", gFails, gChecks);
     return gFails == 0 ? 0 : 1;

@@ -9,6 +9,13 @@ DpHotplugManager::DpHotplugManager(const DpHotplugOps &ops,
                                    const DpHotplugConfig &cfg)
     : ops_(ops), cfg_(cfg) {}
 
+void DpHotplugManager::configure(const DpHotplugOps &ops,
+                                 const DpHotplugConfig &cfg) {
+    ops_ = ops;
+    cfg_ = cfg;
+    reset();
+}
+
 uint32_t DpHotplugManager::retryDelay() const {
     uint32_t d = cfg_.retryInitialMs;
     for (uint32_t i = 1u; i < retryAttempts_ && d < cfg_.retryMaxMs; ++i) {
