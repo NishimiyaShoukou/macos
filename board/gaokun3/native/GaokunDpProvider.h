@@ -126,4 +126,77 @@ private:
     uint32_t generation_ = 0;
 };
 
+// Thin provider bridge between the pure broker/model and the IOKit
+// GaokunExternalDisplay subclass. The IOKit shell (not compiled here) owns
+// the IOMobileFramebufferLegacy vtable and materialises OSData/OSDictionary;
+// this class defines exactly when it must publish node+service, send
+// hotPlug_notify(1/0), complete swaps and apply a mode.
+struct DpExtProviderCallbacks {
+    void *ctx = nullptr;
+    // Materialise TimingElements (2000+i), DisplayAttributes, colorimetry=1
+    // ColorElements, IOMFBMaxSrcPixels/ScalingLimits, UUID and EDID properties
+    // BEFORE registerService.
+    void (*publishProperties)(void *ctx, const DpModeList &modes,
+                              const DpTimingElement *elements,
+                              uint8_t elementCount,
+                              const char *uuid,
+                              const DpEdidInfo *identity) = nullptr;
+    // Create/destroy /arm-io/dispext0 and call registerService together.
+    void (*publishNodeAndService)(void *ctx, bool publish) = nullptr;
+    // native_legacy_hotplug_notify(this, connected ? 1 : 0).
+    void (*hotplugNotify)(void *ctx, bool connected) = nullptr;
+    // Reconfigure DPU/link/stream for a new mode (called before the broker
+    // commits it); return false to reject and keep the old mode.
+    bool (*applyMode)(void *ctx, const DpDisplayMode &mode,
+                      uint32_t modeIndex) = nullptr;
+    void (*modeChanged)(void *ctx, const DpDisplayMode &mode,
+                        uint32_t timingId) = nullptr;
+    void (*swapComplete)(void *ctx, uint32_t sequence, bool success) = nullptr;
+    void (*vsync)(void *ctx, uint64_t timestampNs) = nullptr;
+    void (*topologyChanged)(void *ctx, DpTopology topology) = nullptr;
+};
+
+// Wraps DpDisplayBroker + DpExtRegistration + timing element model.
+// Hotplug publication rule: modes may be prepared in onEdid(), but node,
+// service and hotPlug_notify(1) appear only in startVideo() after link+DPU are
+// ready. Disconnect keeps node/service (fast replug) and sends hotplug(0).
+class DpExtProvider {
+public:
+    DpExtProvider(const DpExtProviderCallbacks &cb,
+                  const DpDisplayLimits &limits);
+    void enable();
+    bool onEdid(const DpEdidReadResult &edid, bool allowFallback = true);
+    DpExtRegError startVideo();
+    void onDisconnect();
+    bool selectMode(uint32_t index);
+    bool submitSwap(const DpSwapRequest &request);
+    void onVsync(uint64_t timestampNs);
+    bool setTopology(DpTopology topology);
+    void shutdown();
+
+    const DpDisplayBroker &broker() const { return broker_; }
+    const DpExtRegistration &registration() const { return reg_; }
+    const char *uuid() const { return uuid_; }
+    uint32_t timingIdForCurrent() const {
+        return dpTimingIdForIndex(broker_.status().currentModeIndex);
+    }
+
+private:
+    static void thunkHotplug(void *, bool, uint32_t, uint8_t) {}
+    static void thunkMode(void *ctx, const DpDisplayMode &m);
+    static void thunkSwap(void *ctx, uint32_t seq, bool ok);
+    static void thunkVsync(void *ctx, uint64_t ns);
+    static void thunkTopology(void *ctx, DpTopology t);
+
+    DpExtProviderCallbacks cb_{};
+    DpDisplayLimits limits_{};
+    DpDisplayBroker broker_;
+    DpExtRegistration reg_;
+    DpTimingElement elements_[kDpDisplayMaxModes] = {};
+    uint8_t elementCount_ = 0;
+    char uuid_[37] = {};
+    DpEdidInfo identity_{};
+    bool active_ = false;
+};
+
 } // namespace GaokunDp

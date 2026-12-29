@@ -6,7 +6,7 @@ constraints (no FP, STL, IOKit, libc or kernel API), writes the embedded C++17
 harness to a temporary file, compiles it with the six new .cpp files and runs
 it. The M1 AUX suite (tests/test_gaokun_dp_aux.py) is separate and still runs.
 
-Covered by the embedded harness (734 checks):
+Covered by the embedded harness (785 checks):
   * DPCD CR/EQ link trainer: TPS1/2/3/4, voltage/pre-emphasis adjustment,
     HBR3->HBR2 rate fallback, RBR lane fallback, EQ lane fallback, exhausted
     CR/EQ, ASSR, enhanced-frame bit, stream vs standalone pattern handling;
@@ -1650,6 +1650,149 @@ static void testProviderModel() {
     CHECK_EQ((int)g.publish(), (int)DpExtRegError::Disabled);
 }
 
+struct BridgeEvents {
+    int props = 0, nodeOn = 0, nodeOff = 0, hot1 = 0, hot0 = 0, mode = 0;
+    int swapsOk = 0, swapsFail = 0, vsyncs = 0, topo = 0, applies = 0;
+    uint32_t lastTimingId = 0, lastModeW = 0;
+    uint8_t propCount = 0;
+    char lastUuid[37] = {};
+    bool applyOk = true;
+    std::vector<std::string> log;
+};
+static void beProps(void *ctx, const DpModeList &modes,
+                    const DpTimingElement *els, uint8_t n, const char *uuid,
+                    const DpEdidInfo *) {
+    auto *e = static_cast<BridgeEvents *>(ctx);
+    ++e->props; e->propCount = n;
+    std::strncpy(e->lastUuid, uuid, 36); e->lastUuid[36] = 0;
+    if (n > 0) {
+        CHECK_EQ(els[0].timingId, 2000u);
+        CHECK_EQ(els[0].colorId, 200u);
+    }
+    (void)modes;
+    e->log.push_back("props");
+}
+static void beNode(void *ctx, bool present) {
+    auto *e = static_cast<BridgeEvents *>(ctx);
+    if (present) { ++e->nodeOn; e->log.push_back("node+service on"); }
+    else { ++e->nodeOff; e->log.push_back("node+service off"); }
+}
+static void beHot(void *ctx, bool connected) {
+    auto *e = static_cast<BridgeEvents *>(ctx);
+    if (connected) { ++e->hot1; e->log.push_back("hotplug 1"); }
+    else { ++e->hot0; e->log.push_back("hotplug 0"); }
+}
+static bool beApply(void *ctx, const DpDisplayMode &m, uint32_t idx) {
+    auto *e = static_cast<BridgeEvents *>(ctx);
+    ++e->applies; e->lastModeW = m.width; (void)idx;
+    return e->applyOk;
+}
+static void beMode(void *ctx, const DpDisplayMode &m, uint32_t timingId) {
+    auto *e = static_cast<BridgeEvents *>(ctx);
+    ++e->mode; e->lastTimingId = timingId; e->lastModeW = m.width;
+    e->log.push_back("mode");
+}
+static void beSwap(void *ctx, uint32_t, bool ok) {
+    auto *e = static_cast<BridgeEvents *>(ctx);
+    if (ok) ++e->swapsOk; else ++e->swapsFail;
+    e->log.push_back(ok ? "swap ok" : "swap fail");
+}
+static void beVsync(void *ctx, uint64_t) {
+    auto *e = static_cast<BridgeEvents *>(ctx);
+    ++e->vsyncs; e->log.push_back("vsync");
+}
+static void beTopo(void *ctx, DpTopology) {
+    auto *e = static_cast<BridgeEvents *>(ctx);
+    ++e->topo; e->log.push_back("topology");
+}
+
+static void testProviderBridge() {
+    std::printf("[IOKit-adapter bridge: deferred publish, hotplug order, modes]\n");
+    BridgeEvents ev;
+    DpExtProviderCallbacks cb{};
+    cb.ctx = &ev;
+    cb.publishProperties = &beProps;
+    cb.publishNodeAndService = &beNode;
+    cb.hotplugNotify = &beHot;
+    cb.applyMode = &beApply;
+    cb.modeChanged = &beMode;
+    cb.swapComplete = &beSwap;
+    cb.vsync = &beVsync;
+    cb.topologyChanged = &beTopo;
+    DpDisplayLimits lim; // allow 1080p+720p so selectMode has two entries
+    lim.maxWidth = 1920u; lim.maxHeight = 1080u;
+    lim.linkRateKbps = kDpRateHbr2Kbps; lim.lanes = 4u;
+    DpExtProvider prov(cb, lim);
+    prov.enable();
+    DpEdidReadResult edid = makeEdid2();
+    CHECK(prov.onEdid(edid));
+    CHECK(ev.props == 1); CHECK_EQ(ev.propCount, 2u);
+    CHECK(ev.nodeOn == 0 && ev.hot1 == 0); // not published merely on EDID
+    CHECK(!prov.registration().published());
+    CHECK_EQ(prov.registration().refFb(), 1u);
+    CHECK(std::strlen(ev.lastUuid) == 36u);
+    CHECK_EQ(ev.lastUuid[8], '-');
+    // Deferred node+service creation, then hotplug(1), then active mode.
+    CHECK_EQ((int)prov.startVideo(), (int)DpExtRegError::Ok);
+    CHECK_EQ(ev.nodeOn, 1); CHECK_EQ(ev.hot1, 1);
+    CHECK(prov.registration().published());
+    CHECK_EQ(prov.registration().refFb(), 2u);
+    CHECK_EQ(prov.registration().actFb(), 2u);
+    CHECK_EQ(ev.mode, 1); CHECK_EQ(ev.lastTimingId, 2000u);
+    CHECK_EQ(ev.lastModeW, 1920u);
+    // Event order must be node+service before hotplug 1.
+    int ni = -1, hi = -1;
+    for (size_t i = 0; i < ev.log.size(); ++i) {
+        if (ev.log[i] == "node+service on" && ni < 0) ni = (int)i;
+        if (ev.log[i] == "hotplug 1" && hi < 0) hi = (int)i;
+    }
+    CHECK(ni >= 0 && hi > ni);
+
+    // Swap + vsync + topology.
+    DpSwapRequest sw{}; sw.sequence = 7; sw.width = 1920; sw.height = 1080;
+    sw.strideBytes = 7680; sw.format = kDpPixelFormatBgra8888;
+    CHECK(prov.submitSwap(sw));
+    prov.onVsync(555ull);
+    CHECK_EQ(ev.swapsOk, 1); CHECK_EQ(ev.vsyncs, 1);
+    CHECK(prov.setTopology(DpTopology::Mirror));
+    CHECK_EQ(ev.topo, 1);
+    // Mode switch: adapter applyMode runs before broker commit; timing ID
+    // maps index1 -> 2001. A failed hardware apply must preserve old mode.
+    ev.applyOk = false;
+    CHECK(!prov.selectMode(1));
+    CHECK_EQ(prov.broker().status().currentModeIndex, 0u);
+    ev.applyOk = true;
+    CHECK(prov.selectMode(1));
+    CHECK_EQ(ev.applies, 2);
+    CHECK_EQ(prov.broker().status().currentModeIndex, 1u);
+    CHECK_EQ(ev.lastModeW, 1280u); // 720p (the 1080p preferred was index0)
+    CHECK_EQ(ev.lastTimingId, 2001u);
+    CHECK(!prov.selectMode(2));
+    // Unplug: pending swap fails, hotplug(0), node/service remain 2/2.
+    DpSwapRequest sw2{}; sw2.sequence = 8; sw2.width = 1280; sw2.height = 720;
+    sw2.strideBytes = 5120; sw2.format = kDpPixelFormatBgra8888;
+    CHECK(prov.submitSwap(sw2));
+    prov.onDisconnect();
+    CHECK_EQ(ev.swapsFail, 1); CHECK_EQ(ev.hot0, 1);
+    CHECK(prov.registration().published());
+    CHECK_EQ(prov.registration().refFb(), 2u);
+    CHECK(!prov.registration().hotplug());
+    // Replug: onEdid+startVideo must NOT create a second node/service, and
+    // must re-announce hotplug(1).
+    CHECK(prov.onEdid(edid));
+    CHECK_EQ((int)prov.startVideo(), (int)DpExtRegError::Ok);
+    CHECK_EQ(ev.nodeOn, 1);
+    CHECK_EQ(ev.hot1, 2);
+    CHECK_EQ(prov.registration().refFb(), 2u);
+    // Shutdown: node and service withdrawn together (back to 1/1).
+    prov.shutdown();
+    CHECK_EQ(ev.nodeOff, 1);
+    CHECK_EQ(prov.registration().refFb(), 1u);
+    CHECK_EQ(prov.registration().actFb(), 1u);
+    CHECK(!prov.registration().published());
+    CHECK(!prov.registration().hotplug());
+}
+
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     std::printf("Gaokun DP M2/M3 host tests (link/SBU/ownership)\n");
@@ -1670,6 +1813,7 @@ int main() {
     testMainlinkHw();
     testStream();
     testProviderModel();
+    testProviderBridge();
     if (gFails == 0) std::printf("ALL OK (%u checks)\n", gChecks);
     else std::printf("FAILED: %u of %u checks\n", gFails, gChecks);
     return gFails == 0 ? 0 : 1;

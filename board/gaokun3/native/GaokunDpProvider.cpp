@@ -170,4 +170,133 @@ DpExtRegError DpExtRegistration::unpublish() {
     return DpExtRegError::Ok;
 }
 
+DpExtProvider::DpExtProvider(const DpExtProviderCallbacks &cb,
+                             const DpDisplayLimits &limits)
+    : cb_(cb), limits_(limits) {
+    DpDisplayCallbacks bc{};
+    bc.ctx = this;
+    bc.onHotplug = &DpExtProvider::thunkHotplug;
+    bc.onModeChanged = &DpExtProvider::thunkMode;
+    bc.onSwapComplete = &DpExtProvider::thunkSwap;
+    bc.onVsync = &DpExtProvider::thunkVsync;
+    bc.onTopologyChanged = &DpExtProvider::thunkTopology;
+    broker_.setCallbacks(bc);
+}
+
+void DpExtProvider::enable() {
+    reg_.enable();
+    if (broker_.modes().count > 0u) reg_.noteModesReady();
+}
+
+bool DpExtProvider::onEdid(const DpEdidReadResult &edid, bool allowFallback) {
+    if (!broker_.onEdid(edid, allowFallback, &limits_)) return false;
+    identity_ = edid.info;
+    elementCount_ = broker_.modes().count;
+    const uint8_t activeIdx = broker_.status().currentModeIndex;
+    for (uint8_t i = 0; i < elementCount_; ++i) {
+        DpTimingElement e;
+        if (!dpBuildTimingElement(broker_.modes().modes[i], i, activeIdx, e))
+            return false;
+        elements_[i] = e;
+    }
+    const char *pnp = identity_.manufacturer;
+    const char *domain = "gaokun3-ext-dp";
+    if (!dpFormatDisplayUuid(uuid_, pnp, identity_.productCode,
+                             identity_.serialNumber, domain))
+        uuid_[0] = '\0';
+    reg_.noteModesReady();
+    if (cb_.publishProperties)
+        cb_.publishProperties(cb_.ctx, broker_.modes(), elements_, elementCount_,
+                              uuid_, &identity_);
+    return true;
+}
+
+DpExtRegError DpExtProvider::startVideo() {
+    if (broker_.modes().count == 0u) return DpExtRegError::ModesNotReady;
+    const DpDisplayError be = broker_.startVideo();
+    if (be != DpDisplayError::Ok) {
+        if (be == DpDisplayError::AlreadyStreaming) {
+            // Already active; make sure publication/hotplug reflect it.
+        } else {
+            return DpExtRegError::ModesNotReady;
+        }
+    }
+    if (!reg_.enabled()) reg_.enable();
+    if (!reg_.published()) {
+        reg_.noteModesReady();
+        const DpExtRegError pub = reg_.publish();
+        if (pub != DpExtRegError::Ok) return pub;
+        if (cb_.publishNodeAndService) cb_.publishNodeAndService(cb_.ctx, true);
+    }
+    active_ = true;
+    const DpExtRegError hp = reg_.startHotplug(reg_.generation());
+    if (hp != DpExtRegError::Ok) return hp;
+    if (cb_.hotplugNotify) cb_.hotplugNotify(cb_.ctx, true);
+    DpDisplayMode cur;
+    if (broker_.currentMode(cur) && cb_.modeChanged)
+        cb_.modeChanged(cb_.ctx, cur, timingIdForCurrent());
+    return DpExtRegError::Ok;
+}
+
+void DpExtProvider::onDisconnect() {
+    broker_.onDisconnect();
+    active_ = false;
+    if (reg_.published() && reg_.hotplug()) {
+        (void)reg_.stopHotplug(reg_.generation());
+        if (cb_.hotplugNotify) cb_.hotplugNotify(cb_.ctx, false);
+    }
+    // Node/service stay registered for fast replug and count stability.
+}
+
+bool DpExtProvider::selectMode(uint32_t index) {
+    if (index >= broker_.modes().count) return false;
+    const DpDisplayMode &m = broker_.modes().modes[index];
+    if (cb_.applyMode && !cb_.applyMode(cb_.ctx, m, index)) return false;
+    if (!broker_.selectMode(index)) return false;
+    for (uint8_t i = 0; i < elementCount_; ++i)
+        elements_[i].score = dpTimingScore(i, (uint8_t)index);
+    return true;
+}
+
+bool DpExtProvider::submitSwap(const DpSwapRequest &request) {
+    return broker_.submitSwap(request);
+}
+
+void DpExtProvider::onVsync(uint64_t timestampNs) {
+    broker_.onVsync(timestampNs);
+}
+
+bool DpExtProvider::setTopology(DpTopology topology) {
+    return broker_.setTopology(topology);
+}
+
+void DpExtProvider::shutdown() {
+    onDisconnect();
+    if (reg_.published()) {
+        (void)reg_.unpublish();
+        if (cb_.publishNodeAndService) cb_.publishNodeAndService(cb_.ctx, false);
+    }
+    reg_.disable();
+    active_ = false;
+}
+
+void DpExtProvider::thunkMode(void *ctx, const DpDisplayMode &m) {
+    auto *p = static_cast<DpExtProvider *>(ctx);
+    if (!p->active_) return;
+    if (p->cb_.modeChanged)
+        p->cb_.modeChanged(p->cb_.ctx, m, p->timingIdForCurrent());
+}
+void DpExtProvider::thunkSwap(void *ctx, uint32_t seq, bool ok) {
+    auto *p = static_cast<DpExtProvider *>(ctx);
+    if (p->cb_.swapComplete) p->cb_.swapComplete(p->cb_.ctx, seq, ok);
+}
+void DpExtProvider::thunkVsync(void *ctx, uint64_t ns) {
+    auto *p = static_cast<DpExtProvider *>(ctx);
+    if (p->cb_.vsync) p->cb_.vsync(p->cb_.ctx, ns);
+}
+void DpExtProvider::thunkTopology(void *ctx, DpTopology t) {
+    auto *p = static_cast<DpExtProvider *>(ctx);
+    if (p->cb_.topologyChanged) p->cb_.topologyChanged(p->cb_.ctx, t);
+}
+
 } // namespace GaokunDp
