@@ -64,11 +64,12 @@ inline uint32_t dpModeId(uint16_t w, uint16_t h, uint32_t refreshMilliHz) {
 bool dpBuildModeList(const DpEdidReadResult &edid, bool allowFallback,
                      DpModeList &out);
 
-// Capacity filter for the first-light pipe: width/height limits (1-LM DPU
-// currently <=1080), optional link budget, interlaced policy. Returns the
-// remaining count; the caller may fall back to 1024x768 if it becomes 0.
+// Capacity filter for the pipe: default covers 1080p (2-LM DPU path), with a
+// stricter maxWidth<=1080 for the 1-LM first-light path. Optional link
+// budget, interlaced policy. Returns the remaining count; the caller may fall
+// back to 1024x768 if it becomes 0.
 struct DpDisplayLimits {
-    uint32_t maxWidth = 1080u;
+    uint32_t maxWidth = 1920u;
     uint32_t maxHeight = 1080u;
     uint32_t linkRateKbps = 0u; // 0 = no link budget filter
     uint8_t lanes = 0u;

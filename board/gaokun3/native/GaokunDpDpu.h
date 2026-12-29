@@ -33,10 +33,15 @@ constexpr uint32_t kDpDpuBase = 0x0ae01000u;
 constexpr uint32_t kDpDpuCtl2Base = 0x0ae17000u;
 constexpr uint32_t kDpDpuVig2Base = 0x0ae09000u; // kDpDpuBase + 0x8000
 constexpr uint32_t kDpDpuLm2Base = 0x0ae47000u;  // +0x46000
+constexpr uint32_t kDpDpuLm3Base = 0x0ae48000u;  // +0x47000 (2-LM only)
+constexpr uint32_t kDpDpuMerge3d0Base = 0x0ae4f000u; // +0x4e000
 constexpr uint32_t kDpDpuPp2Base = 0x0ae6c000u;  // +0x6b000
 constexpr uint32_t kDpDpuIntf0Base = 0x0ae35000u; // +0x34000
 
 constexpr uint32_t kDpDpuOneLmMaxWidth = 1080u;
+// Linux max_mixer_width=2560 -> two mixers cover up to 5120; keep the
+// single-link DPU first cut at 3840 (4K) with an even split.
+constexpr uint32_t kDpDpuTwoLmMaxWidth = 3840u;
 
 // DPU 8.0 CTL registers.
 constexpr uint32_t kCtlTop = 0x014u;
@@ -53,8 +58,17 @@ constexpr uint32_t kCtlLayerLm2 = 0x008u;    // CTL_LAYER(LM2) = (2-0)*4
 constexpr uint32_t kCtlLayerExtLm2 = 0x048u; // 0x40 + 2*4
 constexpr uint32_t kCtlLayerExt2Lm2 = 0x078u;
 constexpr uint32_t kCtlLayerExt3Lm2 = 0x0a8u;
+constexpr uint32_t kCtlLayerLm3 = 0x00cu;    // CTL_LAYER(LM3) = (3-0)*4
+constexpr uint32_t kCtlLayerExtLm3 = 0x04cu; // 0x40 + 3*4
+constexpr uint32_t kCtlLayerExt2Lm3 = 0x07cu;
+constexpr uint32_t kCtlLayerExt3Lm3 = 0x0acu;
+constexpr uint32_t kCtlMerge3dActive = 0x0e4u;
+constexpr uint32_t kCtlMerge3dFlush = 0x100u;
 constexpr uint32_t kCtlFlushOneLmIntf = 0x80020104u;
 constexpr uint32_t kCtlFlushFlip = 0x00020104u;
+constexpr uint32_t kCtlFlushTwoLmIntf = 0x80820304u;
+constexpr uint32_t kCtlFlushFlipTwoLm = 0x00820304u;
+constexpr uint32_t kMerge3dModeH = 0x00000003u; // BLEND_3D_H_ROW_INT=2
 
 // DPU 8.0 VIG2 / LM2 / INTF0 registers.
 constexpr uint32_t kSsppSrcSize = 0x000u;
@@ -117,6 +131,7 @@ enum class DpDpuError : int32_t {
     NotActive = 10,
     NotLinear = 11,
     InternalNotExpected = 12,
+    TooWide = 13,
 };
 
 inline const char *dpDpuErrorName(DpDpuError e) {
@@ -134,6 +149,7 @@ inline const char *dpDpuErrorName(DpDpuError e) {
         case DpDpuError::NotActive: return "not_active";
         case DpDpuError::NotLinear: return "not_linear";
         case DpDpuError::InternalNotExpected: return "internal_not_expected";
+        case DpDpuError::TooWide: return "too_wide";
     }
     return "unknown";
 }
@@ -162,6 +178,7 @@ struct DpDpuResult {
     DpDpuError error = DpDpuError::Ok;
     bool active = false;
     bool solid = false;
+    bool twoLm = false;
     bool guardOk = false;
     uint16_t width = 0, height = 0;
     uint32_t iova = 0, strideBytes = 0, colorArgb = 0;
@@ -212,6 +229,7 @@ private:
     uint16_t width_ = 0, height_ = 0;
     uint32_t writeCount_ = 0;
     uint32_t frameCounter_ = 0;
+    bool twoLm_ = false;
     DpDpuResult last_{};
 };
 

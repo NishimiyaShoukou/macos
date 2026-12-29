@@ -6,7 +6,7 @@ constraints (no FP, STL, IOKit, libc or kernel API), writes the embedded C++17
 harness to a temporary file, compiles it with the six new .cpp files and runs
 it. The M1 AUX suite (tests/test_gaokun_dp_aux.py) is separate and still runs.
 
-Covered by the embedded harness (785 checks):
+Covered by the embedded harness (810 checks):
   * DPCD CR/EQ link trainer: TPS1/2/3/4, voltage/pre-emphasis adjustment,
     HBR3->HBR2 rate fallback, RBR lane fallback, EQ lane fallback, exhausted
     CR/EQ, ASSR, enhanced-frame bit, stream vs standalone pattern handling;
@@ -829,6 +829,10 @@ static void testDisplayModes() {
     DpDisplayLimits lim;
     lim.maxWidth = 1080u; lim.maxHeight = 1080u;
     lim.linkRateKbps = kDpRateHbr2Kbps; lim.lanes = 4u;
+    DpDisplayLimits defaultLim;
+    CHECK_EQ(defaultLim.maxWidth, 1920u);
+    DpModeList ldef = l2;
+    CHECK_EQ(dpApplyDisplayLimits(ldef, defaultLim), 2u); // 1080p+720p via 2-LM path
     CHECK_EQ(dpApplyDisplayLimits(lf, lim), 0u);
     CHECK_EQ(lf.count, 0u);
     // Allow 720-wide: 1080p dropped, 720p remains and becomes preferred.
@@ -1230,17 +1234,55 @@ static void testDpu() {
     CHECK_EQ((int)dpu.flipLinear(0u, 4096u), (int)DpDpuError::BufferInvalid);
     CHECK_EQ((int)dpu.stop(), (int)DpDpuError::Ok);
 
-    // Reject modes that need 2 LM / bad geometry without programming.
+    // 2-LM path: 1080p60 uses LM2+LM3 halves, MERGE_3D_0 and the combined
+    // flush mask; a single VIG2 still sources the full 1920x1080 frame.
     MockRegs r2; seedDsiState(r2); MmioBus bus2 = r2.bus();
     DpDpuPipe d2(bus2);
-    CHECK_EQ((int)d2.startSolid(dpMode1080p60(), 0xffffffffu),
-             (int)DpDpuError::NeedsTwoLm);
+    DpDpuResult r2res;
+    CHECK_EQ((int)d2.startSolid(dpMode1080p60(), 0xffffffffu, &r2res),
+             (int)DpDpuError::Ok);
+    CHECK(r2res.active && r2res.twoLm && r2res.guardOk);
+    CHECK_EQ(r2.regs[kDpDpuVig2Base + kSsppSrcSize], (1080u << 16) | 1920u);
+    CHECK_EQ(r2.regs[kDpDpuLm2Base + kLmOutSize], (1080u << 16) | 960u);
+    CHECK_EQ(r2.regs[kDpDpuLm3Base + kLmOutSize], (1080u << 16) | 960u);
+    CHECK_EQ(r2.regs[kDpDpuLm3Base + 0x000u], 0x80000002u);
+    CHECK_EQ(r2.regs[kDpDpuCtl2Base + kCtlLayerLm2], 0x01000080u);
+    CHECK_EQ(r2.regs[kDpDpuCtl2Base + kCtlLayerLm3], 0x01000080u);
+    CHECK_EQ(r2.regs[kDpDpuCtl2Base + kCtlMerge3dActive], 1u);
+    CHECK_EQ(r2.regs[kDpDpuMerge3d0Base + 0x004u], 3u);
+    CHECK_EQ(r2.regs[kDpDpuIntf0Base + kIntfHsyncCtl], (2200u << 16) | 44u);
+    bool sawMergedFlush = false;
+    for (auto &w : r2.writes)
+        if (w.first == kDpDpuCtl2Base + kCtlFlush && w.second == 0x80820304u)
+            sawMergedFlush = true;
+    CHECK(sawMergedFlush);
+    CHECK_EQ((int)d2.stop(), (int)DpDpuError::Ok);
+    CHECK_EQ(r2.regs[kDpDpuLm3Base + kLmOutSize], 0u);
+    CHECK_EQ(r2.regs[kDpDpuLm3Base + 0x000u], 0u);
+    CHECK_EQ(r2.regs[kDpDpuCtl2Base + kCtlMerge3dActive], 0u);
+    CHECK_EQ(r2.regs[kDpDpuMerge3d0Base + 0x004u], 0u);
+    CHECK_EQ(r2.regs[kDpDpuCtl2Base + kCtlLayerLm3], 0u);
+    // 2-LM flip uses the merge3d bit in the pending flush mask.
+    DpDpuResult fl2;
+    CHECK_EQ((int)d2.startLinear(dpMode1080p60(), 0xc7200000u, 7680u),
+             (int)DpDpuError::Ok);
+    CHECK_EQ((int)d2.flipLinear(0xc7300000u, 7680u, &fl2), (int)DpDpuError::Ok);
+    bool sawMergedFlip = false;
+    for (auto &w : r2.writes)
+        if (w.first == kDpDpuCtl2Base + kCtlFlush && w.second == 0x00820304u)
+            sawMergedFlip = true;
+    CHECK(sawMergedFlip);
+    CHECK_EQ((int)d2.stop(), (int)DpDpuError::Ok);
     CHECK_EQ((int)d2.startLinear(dpMode1024x768p60(), 0u, 4096u),
              (int)DpDpuError::BufferInvalid);
     CHECK_EQ((int)d2.startLinear(dpMode1024x768p60(), 0xc7200001u, 4096u),
              (int)DpDpuError::BufferInvalid);
     CHECK_EQ(r2.regs[kDpDpuIntf0Base + kIntfTimingEngineEn], 0u);
     CHECK_EQ(r2.regs[kDpDpuIntf1Base + kIntfTimingEngineEn], 1u);
+    DpDisplayMode wide = dpMode1080p60(); wide.width = 5120u;
+    CHECK_EQ((int)d2.startSolid(wide, 0xffffffffu), (int)DpDpuError::TooWide);
+    DpDisplayMode odd = dpMode1080p60(); odd.width = 1921u;
+    CHECK_EQ((int)d2.startSolid(odd, 0xffffffffu), (int)DpDpuError::BadMode);
 
     // Target already armed -> fail closed.
     MockRegs r3; seedDsiState(r3);
