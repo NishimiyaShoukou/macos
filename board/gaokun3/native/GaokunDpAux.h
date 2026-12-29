@@ -513,6 +513,9 @@ public:
     uint32_t lastIsr() const { return lastIsr_; }
     uint32_t lastAuxStatus() const { return lastAuxStatus_; }
     bool initialized() const { return initialized_; }
+    // Bounded microsecond wait through the same MmioBus (used by link
+    // training's DP-specified CR/EQ delays; no busy loop in the caller).
+    void idleUs(uint32_t us) const { delayUs(us); }
 
     // Program AUX controller: clear old state, reset (1 ms), TIMEOUT_COUNT/
     // AUX_LIMITS = 0xffff, enable AUX + HPD reference timer, clear latched
@@ -574,6 +577,28 @@ public:
             const uint32_t chunk = (uint32_t)((remain > kDpAuxMaxNativePayload) ? kDpAuxMaxNativePayload : remain);
             const DpAuxStatus rc = transferWithRetry(true, true, dpcdAddr + (uint32_t)done,
                                                      buf + done, nullptr, chunk);
+            if (rc != DpAuxStatus::Ok) return rc;
+            done += chunk;
+        }
+        return DpAuxStatus::Ok;
+    }
+
+    // Native AUX write of DPCD, split into <=16-byte commands. Used for link
+    // training registers (LINK_BW_SET / LANE_COUNT_SET / TRAINING_* / ...),
+    // not for E-DDC (which uses the I2C helpers below). No native link
+    // configuration in dp_link/dp_ctrl writes more than a couple of bytes.
+    DpAuxStatus nativeWrite(uint32_t dpcdAddr, const uint8_t *buf, size_t len) {
+        if (!initialized_) return DpAuxStatus::NotInitialized;
+        if (buf == nullptr || len == 0u || len > 0x100000u ||
+            dpcdAddr > 0x0fffffu || len > (size_t)(0x100000u - dpcdAddr)) {
+            return DpAuxStatus::InvalidArgument;
+        }
+        size_t done = 0;
+        while (done < len) {
+            const size_t remain = len - done;
+            const uint32_t chunk = (uint32_t)((remain > kDpAuxMaxNativePayload) ? kDpAuxMaxNativePayload : remain);
+            const DpAuxStatus rc = transferWithRetry(true, false, dpcdAddr + (uint32_t)done,
+                                                     nullptr, buf + done, chunk);
             if (rc != DpAuxStatus::Ok) return rc;
             done += chunk;
         }
