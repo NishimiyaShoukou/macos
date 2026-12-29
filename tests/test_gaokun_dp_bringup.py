@@ -6,7 +6,7 @@ constraints (no FP, STL, IOKit, libc or kernel API), writes the embedded C++17
 harness to a temporary file, compiles it with the six new .cpp files and runs
 it. The M1 AUX suite (tests/test_gaokun_dp_aux.py) is separate and still runs.
 
-Covered by the embedded harness (1211 checks):
+Covered by the embedded harness (1226 checks):
   * DPCD CR/EQ link trainer: TPS1/2/3/4, voltage/pre-emphasis adjustment,
     HBR3->HBR2 rate fallback, RBR lane fallback, EQ lane fallback, exhausted
     CR/EQ, ASSR, enhanced-frame bit, stream vs standalone pattern handling;
@@ -842,7 +842,8 @@ static void testDisplayModes() {
     lim.maxWidth = 1080u; lim.maxHeight = 1080u;
     lim.linkRateKbps = kDpRateHbr2Kbps; lim.lanes = 4u;
     DpDisplayLimits defaultLim;
-    CHECK_EQ(defaultLim.maxWidth, 1920u);
+    CHECK_EQ(defaultLim.maxWidth, 2560u);
+    CHECK_EQ(defaultLim.maxHeight, 1440u);
     DpModeList ldef = l2;
     CHECK_EQ(dpApplyDisplayLimits(ldef, defaultLim), 2u); // 1080p+720p via 2-LM path
     CHECK_EQ(dpApplyDisplayLimits(lf, lim), 0u);
@@ -917,6 +918,22 @@ static void testDisplayModes() {
     CHECK(dpBuildModeList(cta4k, false, cm4k));
     CHECK_EQ(cm4k.count, 1u); CHECK_EQ(cm4k.modes[0].width, 3840u);
     CHECK(!dpCtaVicMode(98u, cv)); // 4096-wide not in table (TODO later)
+    // Live HKC "Warship S7W" base DTD: 2560x1440@60, 241.7 MHz, positive sync.
+    DpDisplayMode m1440{};
+    m1440.width = 2560u; m1440.height = 1440u;
+    m1440.hFrontPorch = 48u; m1440.hSyncWidth = 32u; m1440.hBackPorch = 80u;
+    m1440.hTotal = 2720u;
+    m1440.vFrontPorch = 3u; m1440.vSyncWidth = 5u; m1440.vBackPorch = 33u;
+    m1440.vTotal = 1481u;
+    m1440.pixelClockKHz = 241700u; m1440.refreshMilliHz = 60000u;
+    m1440.hSyncPositive = true; m1440.vSyncPositive = true;
+    CHECK(dpModeFitsLink(m1440, kDpRateHbr2Kbps, 4u, 24u));
+    CHECK(dpModeFitsLink(m1440, kDpRateHbr2Kbps, 2u, 24u));
+    CHECK(!dpModeFitsLink(m1440, kDpRateRbrKbps, 4u, 24u));
+    DpModeList lm1440{};
+    m1440.preferred = true; m1440.modeId = dpModeId(m1440.width, m1440.height, m1440.refreshMilliHz);
+    lm1440.modes[0] = m1440; lm1440.count = 1u;
+    CHECK_EQ(dpApplyDisplayLimits(lm1440, defaultLim), 1u);
 }
 
 static void testDisplayBroker() {
@@ -1345,6 +1362,31 @@ static void testDpu() {
     CHECK_EQ((int)d2.startSolid(wide, 0xffffffffu), (int)DpDpuError::TooWide);
     DpDisplayMode odd = dpMode1080p60(); odd.width = 1921u;
     CHECK_EQ((int)d2.startSolid(odd, 0xffffffffu), (int)DpDpuError::BadMode);
+
+    // Live HKC 2560x1440@60 DTD: 2-LM split 1280 per mixer.
+    DpDisplayMode m1440{};
+    m1440.width = 2560u; m1440.height = 1440u;
+    m1440.hFrontPorch = 48u; m1440.hSyncWidth = 32u; m1440.hBackPorch = 80u;
+    m1440.hTotal = 2720u;
+    m1440.vFrontPorch = 3u; m1440.vSyncWidth = 5u; m1440.vBackPorch = 33u;
+    m1440.vTotal = 1481u;
+    m1440.pixelClockKHz = 241700u; m1440.refreshMilliHz = 60000u;
+    m1440.hSyncPositive = true; m1440.vSyncPositive = true;
+    MockRegs r1440; seedDsiState(r1440); MmioBus b1440 = r1440.bus();
+    DpDpuPipe d1440(b1440);
+    DpDpuResult res1440;
+    CHECK_EQ((int)d1440.startSolid(m1440, 0xff00cc44u, &res1440),
+             (int)DpDpuError::Ok);
+    CHECK(res1440.active && res1440.twoLm && res1440.guardOk);
+    CHECK_EQ(r1440.regs[kDpDpuVig2Base + kSsppSrcSize], (1440u << 16) | 2560u);
+    CHECK_EQ(r1440.regs[kDpDpuLm2Base + kLmOutSize], (1440u << 16) | 1280u);
+    CHECK_EQ(r1440.regs[kDpDpuLm3Base + kLmOutSize], (1440u << 16) | 1280u);
+    CHECK_EQ(r1440.regs[kDpDpuCtl2Base + kCtlMerge3dActive], 1u);
+    CHECK_EQ(r1440.regs[kDpDpuIntf0Base + kIntfHsyncCtl], (2720u << 16) | 32u);
+    CHECK_EQ(r1440.regs[kDpDpuIntf0Base + kIntfDisplayHctl],
+             (2720u - 1u) << 16 | (48u + 32u + 80u));
+    CHECK_EQ((int)d1440.stop(), (int)DpDpuError::Ok);
+    CHECK_EQ(r1440.regs[kDpDpuLm3Base + kLmOutSize], 0u);
 
     // Target already armed -> fail closed.
     MockRegs r3; seedDsiState(r3);
