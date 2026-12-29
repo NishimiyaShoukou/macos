@@ -201,9 +201,9 @@ void DpDpuPipe::disableTarget() {
     twoLm_ = false;
 }
 
-DpDpuError DpDpuPipe::start(const DpDisplayMode &mode, bool solid,
-                            uint32_t color, uint32_t iova, uint32_t stride,
-                            DpDpuResult &r) {
+DpDpuError DpDpuPipe::prepare(const DpDisplayMode &mode, bool solid,
+                              uint32_t color, uint32_t iova, uint32_t stride,
+                              DpDpuResult &r) {
     r = DpDpuResult{};
     r.solid = solid;
     r.colorArgb = color;
@@ -239,12 +239,12 @@ DpDpuError DpDpuPipe::start(const DpDisplayMode &mode, bool solid,
             return r.error;
         }
     }
-    if (active_) {
+    if (active_ || prepared_) {
         r.error = DpDpuError::TargetBusy;
         return r.error;
     }
 
-    DpDpuDsiGuard before, after;
+    DpDpuDsiGuard before;
     if (!dpCaptureDsiGuard(bus_, before)) {
         r.error = DpDpuError::BusReadInvalid;
         return r.error;
@@ -370,6 +370,55 @@ DpDpuError DpDpuPipe::start(const DpDisplayMode &mode, bool solid,
     } else {
         wr(kDpDpuCtl2Base + kCtlMerge3dActive, 0u);
     }
+    // Linux split: stop here. INTF0 timing engine is still OFF and no
+    // CTL_INTF_FLUSH/CTL_FLUSH/CTL_START has been written yet. The DP bridge
+    // runs on_stream/SEND_VIDEO now; kickoff() performs the commit-tail
+    // flush/start and only then enables INTF_TIMING_ENGINE_EN.
+    r.writes = writeCount_ - startWrites;
+    DpDpuDsiGuard after;
+    if (!dpCaptureDsiGuard(bus_, after) || !dpDsiGuardEqual(before, after)) {
+        r.error = DpDpuError::GuardMismatch;
+        r.guardOk = false;
+        disableTarget();
+        prepared_ = false;
+        last_ = r;
+        return r.error;
+    }
+    r.guardOk = true;
+    r.error = DpDpuError::Ok;
+    r.active = false;
+    r.width = mode.width;
+    r.height = mode.height;
+    solid_ = solid;
+    iova_ = iova;
+    stride_ = stride;
+    color_ = color;
+    width_ = mode.width;
+    height_ = mode.height;
+    guardBefore_ = before;
+    preparedResult_ = r;
+    prepared_ = true;
+    last_ = r;
+    return DpDpuError::Ok;
+}
+
+DpDpuError DpDpuPipe::kickoff(DpDpuResult *out) {
+    DpDpuResult r = preparedResult_;
+    if (!prepared_) {
+        r.error = DpDpuError::NotActive;
+        if (out) *out = r;
+        return r.error;
+    }
+    r.error = DpDpuError::Ok;
+    const bool twoLm = twoLm_;
+    const uint32_t w = width_, h = height_;
+    const uint32_t sizeWord = (h << 16) | w;
+    const uint32_t lmSizeWord = twoLm ? ((h << 16) | (w >> 1)) : sizeWord;
+    const uint32_t startWrites = writeCount_;
+    uint32_t frame0 = 0;
+    (void)rd(kDpDpuIntf0Base + 0x0acu, frame0);
+
+    if (twoLm) wr(kDpDpuCtl2Base + kCtlMerge3dFlush, 1u);
     wr(kDpDpuCtl2Base + kCtlIntfFlush, 1u);
     const uint32_t flushMask = twoLm ? kCtlFlushTwoLmIntf : kCtlFlushOneLmIntf;
     wr(kDpDpuCtl2Base + kCtlFlush, flushMask);
@@ -378,24 +427,24 @@ DpDpuError DpDpuPipe::start(const DpDisplayMode &mode, bool solid,
         r.error = DpDpuError::ReadbackFailed;
         r.failedReadback = kDpDpuCtl2Base + kCtlFlush;
         disableTarget();
+        prepared_ = false;
+        last_ = r;
+        if (out) *out = r;
         return r.error;
     }
 
-    uint32_t frame0 = 0;
-    (void)rd(kDpDpuIntf0Base + 0x0acu, frame0);
-
-    // 5. Timing engine last (Linux dpu_hw_intf_enable_timing_engine post-kickoff).
     wr(kDpDpuIntf0Base + kIntfTimingEngineEn, 1u);
     if (!waitFrameAdvance(frame0, 50000u)) {
         r.error = DpDpuError::ReadbackFailed;
         r.failedReadback = kDpDpuIntf0Base + 0x0acu;
         disableTarget();
+        prepared_ = false;
+        last_ = r;
+        if (out) *out = r;
         return r.error;
     }
+    r.writes += writeCount_ - startWrites;
 
-    r.writes = writeCount_ - startWrites;
-
-    // Readback proof that the spare pipe is actually armed.
     uint32_t rb = 0;
     bool ok = rd(kDpDpuIntf0Base + kIntfTimingEngineEn, rb) && (rb & 1u) != 0u;
     if (!ok) r.failedReadback = kDpDpuIntf0Base + kIntfTimingEngineEn;
@@ -423,47 +472,68 @@ DpDpuError DpDpuPipe::start(const DpDisplayMode &mode, bool solid,
     if (!ok) {
         r.error = DpDpuError::ReadbackFailed;
         disableTarget();
+        prepared_ = false;
+        last_ = r;
+        if (out) *out = r;
         return r.error;
     }
 
-    // 6. DSI0/DSI1 protection: every guarded register must be bit-identical.
-    if (!dpCaptureDsiGuard(bus_, after) || !dpDsiGuardEqual(before, after)) {
+    DpDpuDsiGuard after;
+    if (!dpCaptureDsiGuard(bus_, after) ||
+        !dpDsiGuardEqual(guardBefore_, after)) {
         r.error = DpDpuError::GuardMismatch;
         r.guardOk = false;
         disableTarget();
+        prepared_ = false;
+        last_ = r;
+        if (out) *out = r;
         return r.error;
     }
     r.guardOk = true;
     r.error = DpDpuError::Ok;
     r.active = true;
-    r.width = mode.width;
-    r.height = mode.height;
     active_ = true;
-    solid_ = solid;
-    iova_ = iova;
-    stride_ = stride;
-    color_ = color;
-    width_ = mode.width;
-    height_ = mode.height;
+    prepared_ = false;
     last_ = r;
+    if (out) *out = r;
     return DpDpuError::Ok;
+}
+
+DpDpuError DpDpuPipe::prepareSolid(const DpDisplayMode &mode, uint32_t argbColor,
+                                   DpDpuResult *out) {
+    DpDpuResult r;
+    const DpDpuError e = prepare(mode, true, argbColor, 0u, 0u, r);
+    if (out) *out = r;
+    last_ = r;
+    return e;
+}
+
+DpDpuError DpDpuPipe::prepareLinear(const DpDisplayMode &mode, uint32_t iova,
+                                    uint32_t strideBytes, DpDpuResult *out) {
+    DpDpuResult r;
+    const DpDpuError e = prepare(mode, false, 0u, iova, strideBytes, r);
+    if (out) *out = r;
+    last_ = r;
+    return e;
 }
 
 DpDpuError DpDpuPipe::startSolid(const DpDisplayMode &mode, uint32_t argbColor,
                                  DpDpuResult *out) {
     DpDpuResult r;
-    const DpDpuError e = start(mode, true, argbColor, 0u, 0u, r);
-    if (out) *out = r;
+    DpDpuError e = prepare(mode, true, argbColor, 0u, 0u, r);
+    if (e == DpDpuError::Ok) e = kickoff(&r);
     if (e != DpDpuError::Ok) last_ = r;
+    if (out) *out = r;
     return e;
 }
 
 DpDpuError DpDpuPipe::startLinear(const DpDisplayMode &mode, uint32_t iova,
                                   uint32_t strideBytes, DpDpuResult *out) {
     DpDpuResult r;
-    const DpDpuError e = start(mode, false, 0u, iova, strideBytes, r);
-    if (out) *out = r;
+    DpDpuError e = prepare(mode, false, 0u, iova, strideBytes, r);
+    if (e == DpDpuError::Ok) e = kickoff(&r);
     if (e != DpDpuError::Ok) last_ = r;
+    if (out) *out = r;
     return e;
 }
 
@@ -539,7 +609,7 @@ DpDpuError DpDpuPipe::flipLinear(uint32_t iova, uint32_t strideBytes,
 DpDpuError DpDpuPipe::stop(DpDpuResult *out) {
     DpDpuResult r = last_;
     r.error = DpDpuError::Ok;
-    if (!active_) {
+    if (!active_ && !prepared_) {
         r.active = false;
         if (out) *out = r;
         return DpDpuError::Ok;
@@ -552,6 +622,7 @@ DpDpuError DpDpuPipe::stop(DpDpuResult *out) {
     }
     const uint32_t startWrites = writeCount_;
     disableTarget();
+    prepared_ = false;
     r.writes = writeCount_ - startWrites;
     active_ = false;
     solid_ = false;

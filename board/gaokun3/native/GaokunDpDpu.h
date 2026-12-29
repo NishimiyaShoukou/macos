@@ -199,6 +199,18 @@ public:
     DpDpuError startLinear(const DpDisplayMode &mode, uint32_t iova,
                            uint32_t strideBytes, DpDpuResult *out = nullptr);
 
+    // Linux split ordering. prepare*() programs INTF0 timing, VIG2, LM2/LM3
+    // and CTL2 layers with INTF timing engine still OFF and no CTL flush/start.
+    // Call kickoff() after the DP controller has sent SEND_VIDEO (DpStream):
+    // it writes CTL_INTF_FLUSH/CTL_FLUSH/CTL_START, waits, then enables
+    // INTF_TIMING_ENGINE_EN and waits for a frame. startSolid/startLinear are
+    // convenience wrappers (prepare + kickoff back-to-back).
+    DpDpuError prepareSolid(const DpDisplayMode &mode, uint32_t argbColor,
+                            DpDpuResult *out = nullptr);
+    DpDpuError prepareLinear(const DpDisplayMode &mode, uint32_t iova,
+                             uint32_t strideBytes, DpDpuResult *out = nullptr);
+    DpDpuError kickoff(DpDpuResult *out = nullptr);
+
     // Page-flip address/stride of an active linear pipe. Hardware latches the
     // new source at the next frame boundary; the caller must clean caches and
     // keep the old buffer alive until the following vsync.
@@ -213,8 +225,8 @@ public:
     bool captureGuard(DpDpuDsiGuard &out) const { return dpCaptureDsiGuard(bus_, out); }
 
 private:
-    DpDpuError start(const DpDisplayMode &mode, bool solid, uint32_t color,
-                     uint32_t iova, uint32_t stride, DpDpuResult &r);
+    DpDpuError prepare(const DpDisplayMode &mode, bool solid, uint32_t color,
+                       uint32_t iova, uint32_t stride, DpDpuResult &r);
     bool rd(uint32_t addr, uint32_t &v) const;
     bool wr(uint32_t addr, uint32_t v);
     bool checkIdle(DpDpuResult &r) const;
@@ -230,6 +242,9 @@ private:
     uint32_t writeCount_ = 0;
     uint32_t frameCounter_ = 0;
     bool twoLm_ = false;
+    bool prepared_ = false;
+    DpDpuDsiGuard guardBefore_{};
+    DpDpuResult preparedResult_{};
     DpDpuResult last_{};
 };
 

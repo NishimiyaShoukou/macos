@@ -6,7 +6,7 @@ constraints (no FP, STL, IOKit, libc or kernel API), writes the embedded C++17
 harness to a temporary file, compiles it with the six new .cpp files and runs
 it. The M1 AUX suite (tests/test_gaokun_dp_aux.py) is separate and still runs.
 
-Covered by the embedded harness (810 checks):
+Covered by the embedded harness (828 checks):
   * DPCD CR/EQ link trainer: TPS1/2/3/4, voltage/pre-emphasis adjustment,
     HBR3->HBR2 rate fallback, RBR lane fallback, EQ lane fallback, exhausted
     CR/EQ, ASSR, enhanced-frame bit, stream vs standalone pattern handling;
@@ -1322,6 +1322,45 @@ static void testDpu() {
     tamper.regs.regs[kDpDpuCtl0Base + kCtlIntfActive] = 1u;
     CHECK(dpCaptureDsiGuard(tbus, b2));
     CHECK(!dpDsiGuardEqual(a, b2));
+
+    // Linux split ordering: prepare() programs INTF/VIG/LM/CTL layers but
+    // leaves timing engine OFF and writes no CTL flush/start. kickoff() does
+    // the commit-tail flush/start and enables timing only afterwards.
+    MockRegs rs; seedDsiState(rs); MmioBus bs = rs.bus();
+    DpDpuPipe ds(bs);
+    DpDpuResult pr, kr;
+    CHECK_EQ((int)ds.prepareSolid(dpMode1024x768p60(), 0xff00ff00u, &pr),
+             (int)DpDpuError::Ok);
+    CHECK(!pr.active && pr.guardOk && ds.last().twoLm == false);
+    CHECK_EQ(rs.regs[kDpDpuIntf0Base + kIntfTimingEngineEn], 0u);
+    CHECK_EQ(rs.regs[kDpDpuCtl2Base + kCtlIntfActive], 1u);
+    CHECK_EQ(rs.regs[kDpDpuCtl2Base + kCtlLayerLm2], 0x01000080u);
+    CHECK_EQ(rs.regs[kDpDpuVig2Base + kSsppSrcSize], (768u << 16) | 1024u);
+    bool started = false, flushed = false;
+    for (auto &w : rs.writes) {
+        if (w.first == kDpDpuCtl2Base + kCtlStart) started = true;
+        if (w.first == kDpDpuCtl2Base + kCtlFlush) flushed = true;
+    }
+    CHECK(!started && !flushed);
+    DpDpuResult notYet;
+    CHECK_EQ((int)ds.flipLinear(0xc7200000u, 4096u, &notYet),
+             (int)DpDpuError::NotActive);
+    CHECK_EQ((int)ds.kickoff(&kr), (int)DpDpuError::Ok);
+    CHECK(kr.active && kr.guardOk);
+    CHECK_EQ(rs.regs[kDpDpuIntf0Base + kIntfTimingEngineEn], 1u);
+    bool sawKickFlush = false;
+    for (auto &w : rs.writes)
+        if (w.first == kDpDpuCtl2Base + kCtlFlush && w.second == kCtlFlushOneLmIntf)
+            sawKickFlush = true;
+    CHECK(sawKickFlush);
+    CHECK_EQ((int)ds.stop(), (int)DpDpuError::Ok);
+    // Prepared-but-never-kicked pipe can be torn down without underflow.
+    DpDpuPipe fresh(bs); DpDpuResult nr;
+    CHECK_EQ((int)fresh.kickoff(&nr), (int)DpDpuError::NotActive);
+    CHECK_EQ((int)ds.prepareSolid(dpMode1024x768p60(), 0xffffffffu), (int)DpDpuError::Ok);
+    CHECK_EQ((int)ds.stop(), (int)DpDpuError::Ok);
+    CHECK_EQ(rs.regs[kDpDpuCtl2Base + kCtlIntfActive], 0u);
+    CHECK_EQ(rs.regs[kDpDpuIntf0Base + kIntfTimingEngineEn], 0u);
 }
 
 // ---------------------------------------------------------------------------
