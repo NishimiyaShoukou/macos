@@ -6,7 +6,7 @@ constraints (no FP, STL, IOKit, libc or kernel API), writes the embedded C++17
 harness to a temporary file, compiles it with the six new .cpp files and runs
 it. The M1 AUX suite (tests/test_gaokun_dp_aux.py) is separate and still runs.
 
-Covered by the embedded harness (1069 checks):
+Covered by the embedded harness (1149 checks):
   * DPCD CR/EQ link trainer: TPS1/2/3/4, voltage/pre-emphasis adjustment,
     HBR3->HBR2 rate fallback, RBR lane fallback, EQ lane fallback, exhausted
     CR/EQ, ASSR, enhanced-frame bit, stream vs standalone pattern handling;
@@ -49,6 +49,7 @@ SOURCES = [
     "GaokunDpProvider.cpp",
     "GaokunDpSession.cpp",
     "GaokunDpGlue.cpp",
+    "GaokunDpHotplug.cpp",
 ]
 HEADERS = [
     "GaokunDpAux.h", "GaokunDpPort.h", "GaokunDpLink.h", "GaokunDpOwnership.h",
@@ -56,6 +57,7 @@ HEADERS = [
     "GaokunDpMainlink.h", "GaokunDpStream.h", "GaokunDpProvider.h",
     "GaokunDpSession.h",
     "GaokunDpGlue.h",
+    "GaokunDpHotplug.h",
 ]
 AUDIT_FILES = HEADERS + SOURCES + ["GaokunUsb.h", "GaokunUsbStoreCore.h"]
 
@@ -91,6 +93,7 @@ EMBEDDED_CPP = r"""// Host tests for GaokunDpLink / GaokunDpSbuMux / GaokunDpOwn
 #include "GaokunDpOwnership.h"
 #include "GaokunDpPort.h"
 #include "GaokunDpGlue.h"
+#include "GaokunDpHotplug.h"
 #include "GaokunDpProvider.h"
 #include "GaokunDpSbu.h"
 #include "GaokunDpSession.h"
@@ -2500,6 +2503,140 @@ static void testGlue() {
     CHECK_EQ(ev.nodeOff, 1);
 }
 
+struct HotplugHarness {
+    GkDpEcState ec{};
+    bool readOk = true, edidOk = true, startOk = true;
+    int reads = 0, edids = 0, starts = 0, stops = 0;
+    static bool readEc(void *c, GkDpEcState &out) {
+        auto *h = static_cast<HotplugHarness *>(c);
+        ++h->reads;
+        if (!h->readOk) return false;
+        out = h->ec;
+        return true;
+    }
+    static bool readEdid(void *c, DpEdidReadResult &out) {
+        auto *h = static_cast<HotplugHarness *>(c);
+        ++h->edids;
+        if (!h->edidOk) return false;
+        out = makeEdid2();
+        return true;
+    }
+    static bool start(void *c, const DpEdidReadResult &) {
+        auto *h = static_cast<HotplugHarness *>(c);
+        ++h->starts;
+        return h->startOk;
+    }
+    static void stop(void *c) {
+        ++static_cast<HotplugHarness *>(c)->stops;
+    }
+    DpHotplugOps ops() {
+        DpHotplugOps o{};
+        o.ctx = this;
+        o.readEc = &readEc; o.readEdid = &readEdid;
+        o.start = &start; o.stop = &stop;
+        return o;
+    }
+    void plug() { ec.valid = true; ec.mux = 2u; ec.hpd = 1u; }
+    void unplug() { ec.valid = true; ec.mux = 0u; ec.hpd = 0u; }
+    void mux3() { ec.valid = true; ec.mux = 3u; ec.hpd = 1u; }
+};
+
+static void testHotplug() {
+    std::printf("[HPD/EC debounce, mux gate, retry backoff, fail-safe removal]\n");
+    HotplugHarness h;
+    DpHotplugConfig cfg; // defaults: 200ms plug, 20ms unplug, 500ms retry
+    DpHotplugManager m(h.ops(), cfg);
+    CHECK(m.tick(0) == DpHotplugAction::None);
+    CHECK(m.state() == DpHotplugState::Idle);
+    // Plug debounce: 200 ms stable, connection only after debounce.
+    h.plug();
+    CHECK(m.tick(1000) == DpHotplugAction::None);
+    CHECK(m.tick(1100) == DpHotplugAction::None);
+    CHECK(m.tick(1199) == DpHotplugAction::None);
+    CHECK(m.state() == DpHotplugState::Idle);
+    CHECK(m.tick(1200) == DpHotplugAction::Connected);
+    CHECK(m.streaming());
+    CHECK_EQ(h.starts, 1); CHECK_EQ(h.stops, 0);
+    CHECK_EQ(m.connectCount(), 1u); CHECK_EQ(m.retryAttempts(), 0u);
+    // HPD bounce shorter than unplug debounce does not disconnect.
+    h.ec.hpd = 0; CHECK(m.tick(1400) == DpHotplugAction::None);
+    CHECK(m.tick(1410) == DpHotplugAction::None);
+    h.ec.hpd = 1; CHECK(m.tick(1420) == DpHotplugAction::None);
+    CHECK(m.tick(1700) == DpHotplugAction::None);
+    CHECK(m.streaming()); CHECK_EQ(h.stops, 0);
+    // Stable unplug: 20 ms debounce, one stop, service remains via session.
+    h.unplug();
+    CHECK(m.tick(2000) == DpHotplugAction::None);
+    CHECK(m.tick(2010) == DpHotplugAction::None);
+    CHECK(m.tick(2020) == DpHotplugAction::Disconnected);
+    CHECK(m.state() == DpHotplugState::Idle);
+    CHECK_EQ(h.stops, 1); CHECK_EQ(m.disconnectCount(), 1u);
+    // mux==3 (USB+DP) is rejected after plug debounce and never started.
+    h.mux3();
+    CHECK(m.tick(3000) == DpHotplugAction::None);
+    CHECK(m.tick(3200) == DpHotplugAction::Rejected);
+    CHECK(m.state() == DpHotplugState::Rejected);
+    CHECK_EQ(m.rejectCount(), 1u); CHECK_EQ(h.starts, 1);
+    // Back to DP_ONLY -> reconnect.
+    h.plug();
+    CHECK(m.tick(4000) == DpHotplugAction::None);
+    CHECK(m.tick(4200) == DpHotplugAction::Connected);
+    CHECK_EQ(h.starts, 2); CHECK_EQ(m.connectCount(), 2u);
+    // Connect failure: RetryWait backoff 500 -> 1000 -> 2000 -> 4000 ms.
+    h.unplug();
+    CHECK(m.tick(5000) == DpHotplugAction::None);
+    CHECK(m.tick(5020) == DpHotplugAction::Disconnected);
+    h.plug(); h.startOk = false;
+    CHECK(m.tick(5100) == DpHotplugAction::None);
+    CHECK(m.tick(5300) == DpHotplugAction::ConnectFailed);
+    CHECK(m.state() == DpHotplugState::RetryWait);
+    CHECK_EQ(m.retryAttempts(), 1u); CHECK_EQ(m.failureCount(), 1u);
+    CHECK_EQ(h.starts, 3);
+    CHECK(m.tick(5799) == DpHotplugAction::None);
+    CHECK(m.tick(5800) == DpHotplugAction::ConnectFailed);
+    CHECK_EQ(m.retryAttempts(), 2u); CHECK_EQ(h.starts, 4);
+    CHECK(m.tick(6799) == DpHotplugAction::None);
+    CHECK(m.tick(6800) == DpHotplugAction::ConnectFailed);
+    CHECK_EQ(m.retryAttempts(), 3u); CHECK_EQ(h.starts, 5);
+    CHECK(m.tick(8799) == DpHotplugAction::None);
+    CHECK(m.tick(8800) == DpHotplugAction::ConnectFailed);
+    CHECK_EQ(m.retryAttempts(), 4u); CHECK_EQ(h.starts, 6);
+    h.startOk = true;
+    CHECK(m.tick(12799) == DpHotplugAction::None);
+    CHECK(m.tick(12800) == DpHotplugAction::Connected);
+    CHECK_EQ(m.retryAttempts(), 0u); CHECK_EQ(h.starts, 7);
+    // EC read failure while streaming is treated as removal (fail-safe).
+    h.readOk = false;
+    CHECK(m.tick(13000) == DpHotplugAction::None);
+    CHECK(m.tick(13020) == DpHotplugAction::Disconnected);
+    CHECK_EQ(h.stops, 3); CHECK(!m.streaming());
+    // EC validity false behaves the same as not present.
+    h.readOk = true; h.ec.valid = false;
+    CHECK(m.tick(14000) == DpHotplugAction::None);
+
+    // EDID failure enters RetryWait as well; retry succeeds when EDID recovers.
+    HotplugHarness e; e.edidOk = false; e.plug();
+    DpHotplugManager em(e.ops(), cfg);
+    CHECK(em.tick(1000) == DpHotplugAction::None);
+    CHECK(em.tick(1200) == DpHotplugAction::ConnectFailed);
+    CHECK_EQ(e.edids, 1); CHECK_EQ(e.starts, 0); CHECK_EQ(em.failureCount(), 1u);
+    CHECK(em.tick(1699) == DpHotplugAction::None);
+    CHECK(em.tick(1700) == DpHotplugAction::ConnectFailed); // EDID retry fails
+    CHECK_EQ(e.edids, 2); CHECK_EQ(em.retryAttempts(), 2u);
+    e.edidOk = true; // next retry at 1700 + 1000
+    CHECK(em.tick(2699) == DpHotplugAction::None);
+    CHECK(em.tick(2700) == DpHotplugAction::Connected);
+    CHECK_EQ(e.edids, 3); CHECK_EQ(e.starts, 1);
+    CHECK_EQ(em.connectCount(), 1u); CHECK(em.streaming());
+    // reset() clears debounce/state without invoking stop.
+    em.reset();
+    CHECK(em.state() == DpHotplugState::Idle);
+    CHECK_EQ(e.stops, 0);
+    // Missing ops -> no action, no crash.
+    DpHotplugOps empty{}; DpHotplugManager nm(empty, cfg);
+    CHECK(nm.tick(1) == DpHotplugAction::None);
+}
+
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     std::printf("Gaokun DP M2/M3 host tests (link/SBU/ownership)\n");
@@ -2523,6 +2660,7 @@ int main() {
     testProviderBridge();
     testSession();
     testGlue();
+    testHotplug();
     if (gFails == 0) std::printf("ALL OK (%u checks)\n", gChecks);
     else std::printf("FAILED: %u of %u checks\n", gFails, gChecks);
     return gFails == 0 ? 0 : 1;
