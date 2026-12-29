@@ -5,7 +5,7 @@
 
 namespace GaokunDp {
 namespace {
-constexpr uint32_t kDispccBase = 0x0af00000u;
+constexpr uint32_t kStreamDispccBase = 0x0af00000u;
 constexpr uint32_t kAhbHwVersion = 0x000u;
 constexpr uint32_t kCfgCtrlLinkDefault = 0x00000000u;
 }
@@ -144,26 +144,26 @@ bool DpStream::enablePixelClock(const DpDisplayMode &mode, uint32_t rateKbps,
     if (!dpPixelClockMnd(rateKbps, mode.pixelClockKHz, m, n, d)) return false;
     const uint32_t cmd = port_.dispccPixel0CmdRcg;
     uint32_t oldCfg = 0;
-    if (!rwRead(kDispccBase, cmd + 4u, oldCfg)) return false;
+    if (!rwRead(kStreamDispccBase, cmd + 4u, oldCfg)) return false;
     // dpPixelClockMnd already produced the M/N/D register values; mode is
     // DUAL_EDGE (0x2000) whenever N != 0xffff (i.e. fractional ratio).
     uint32_t cfg = (oldCfg & 0xffu) | 0x0200u | ((n == 0xffffu) ? 0u : 0x2000u);
-    rwWrite(kDispccBase, cmd + 8u, m);
-    rwWrite(kDispccBase, cmd + 12u, n);
-    rwWrite(kDispccBase, cmd + 16u, d);
-    rwWrite(kDispccBase, cmd + 4u, cfg);
+    rwWrite(kStreamDispccBase, cmd + 8u, m);
+    rwWrite(kStreamDispccBase, cmd + 12u, n);
+    rwWrite(kStreamDispccBase, cmd + 16u, d);
+    rwWrite(kStreamDispccBase, cmd + 4u, cfg);
     uint32_t cmdVal = 0;
-    if (!rwRead(kDispccBase, cmd, cmdVal)) return false;
-    rwWrite(kDispccBase, cmd, cmdVal | 1u); // CMD update; preserve root enable etc
+    if (!rwRead(kStreamDispccBase, cmd, cmdVal)) return false;
+    rwWrite(kStreamDispccBase, cmd, cmdVal | 1u); // CMD update; preserve root enable etc
     // Poll update bit self-clear.
     for (uint32_t waited = 0;;) {
         uint32_t v = 0;
-        if (rwRead(kDispccBase, cmd, v) && (v & 1u) == 0u) break;
+        if (rwRead(kStreamDispccBase, cmd, v) && (v & 1u) == 0u) break;
         if (waited >= 10000u) return false;
         bus_.delayUs(bus_.ctx, 100u);
         waited += 100u;
     }
-    const uint32_t branchAddr = kDispccBase + port_.dispccPixel0Cbcr;
+    const uint32_t branchAddr = kStreamDispccBase + port_.dispccPixel0Cbcr;
     uint32_t bv = 0;
     if (bus_.read32(bus_.ctx, branchAddr) == kMmioReadInvalid) return false;
     bv = bus_.read32(bus_.ctx, branchAddr);
@@ -188,7 +188,7 @@ bool DpStream::enablePixelClock(const DpDisplayMode &mode, uint32_t rateKbps,
 void DpStream::disablePixelClock() {
     if (!pixelOn_) return;
     if (!pixelWasOn_) {
-        const uint32_t addr = kDispccBase + port_.dispccPixel0Cbcr;
+        const uint32_t addr = kStreamDispccBase + port_.dispccPixel0Cbcr;
         const uint32_t v = bus_.read32(bus_.ctx, addr);
         if (v != kMmioReadInvalid && (v & 1u) != 0u)
             bus_.write32(bus_.ctx, addr, v & ~1u);

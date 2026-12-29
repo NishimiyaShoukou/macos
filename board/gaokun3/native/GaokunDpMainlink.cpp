@@ -107,13 +107,13 @@ bool DpQmp::rwWrite(uint32_t off, uint32_t v) {
 bool DpQmp::rmwOr(uint32_t off, uint32_t mask) {
     uint32_t v = 0;
     if (!rwRead(off, v)) return false;
-    return rwWrite(off, v | mask);
+    return rwWrite(off, (v & 0xffu) | mask);
 }
 
 bool DpQmp::rmwAnd(uint32_t off, uint32_t mask) {
     uint32_t v = 0;
     if (!rwRead(off, v)) return false;
-    return rwWrite(off, v & mask);
+    return rwWrite(off, (v & 0xffu) & mask);
 }
 
 bool DpQmp::writeTable(uint32_t base, const DpRegVal *tbl, uint32_t count) {

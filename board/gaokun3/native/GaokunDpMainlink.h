@@ -219,12 +219,13 @@ class DpLinkHardware {
 public:
     DpLinkHardware(const MmioBus &bus, const DpPortMap &port, bool reverse,
                    const DpQmpConfig &qcfg = DpQmpConfig{})
-        : bus_(bus), port_(port), reverse_(reverse), qmp_(bus, port, qcfg),
+        : reverse_(reverse), qmp_(bus, port, qcfg),
           ctrl_(bus, port), clocks_(bus, port) {}
 
     // One-time host reset + COM/AUX init. AUX is ready after this; run EDID
     // probe/training next.
     bool prepare();
+    void markPrepared() { prepared_ = true; }
     DpLinkPhyOps phyOps();
 
     bool configure(uint32_t rateKbps, uint8_t lanes, bool enhanced, bool ssc);
@@ -244,8 +245,6 @@ private:
     static bool cbPattern(void *ctx, uint8_t stateBit);
     static void cbReset(void *ctx);
 
-    MmioBus bus_{};
-    const DpPortMap &port_;
     bool reverse_ = false;
     DpQmp qmp_;
     DpCtrl ctrl_;

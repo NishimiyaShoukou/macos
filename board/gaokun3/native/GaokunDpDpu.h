@@ -240,7 +240,6 @@ private:
     uint32_t iova_ = 0, stride_ = 0, color_ = 0;
     uint16_t width_ = 0, height_ = 0;
     uint32_t writeCount_ = 0;
-    uint32_t frameCounter_ = 0;
     bool twoLm_ = false;
     bool prepared_ = false;
     DpDpuDsiGuard guardBefore_{};
