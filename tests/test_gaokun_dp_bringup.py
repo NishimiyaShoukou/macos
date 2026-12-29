@@ -6,7 +6,7 @@ constraints (no FP, STL, IOKit, libc or kernel API), writes the embedded C++17
 harness to a temporary file, compiles it with the six new .cpp files and runs
 it. The M1 AUX suite (tests/test_gaokun_dp_aux.py) is separate and still runs.
 
-Covered by the embedded harness (1031 checks):
+Covered by the embedded harness (1069 checks):
   * DPCD CR/EQ link trainer: TPS1/2/3/4, voltage/pre-emphasis adjustment,
     HBR3->HBR2 rate fallback, RBR lane fallback, EQ lane fallback, exhausted
     CR/EQ, ASSR, enhanced-frame bit, stream vs standalone pattern handling;
@@ -48,12 +48,14 @@ SOURCES = [
     "GaokunDpStream.cpp",
     "GaokunDpProvider.cpp",
     "GaokunDpSession.cpp",
+    "GaokunDpGlue.cpp",
 ]
 HEADERS = [
     "GaokunDpAux.h", "GaokunDpPort.h", "GaokunDpLink.h", "GaokunDpOwnership.h",
     "GaokunDpSbu.h", "GaokunDpDisplay.h", "GaokunDpVideo.h", "GaokunDpDpu.h",
     "GaokunDpMainlink.h", "GaokunDpStream.h", "GaokunDpProvider.h",
     "GaokunDpSession.h",
+    "GaokunDpGlue.h",
 ]
 AUDIT_FILES = HEADERS + SOURCES + ["GaokunUsb.h", "GaokunUsbStoreCore.h"]
 
@@ -88,6 +90,7 @@ EMBEDDED_CPP = r"""// Host tests for GaokunDpLink / GaokunDpSbuMux / GaokunDpOwn
 #include "GaokunDpMainlink.h"
 #include "GaokunDpOwnership.h"
 #include "GaokunDpPort.h"
+#include "GaokunDpGlue.h"
 #include "GaokunDpProvider.h"
 #include "GaokunDpSbu.h"
 #include "GaokunDpSession.h"
@@ -1927,6 +1930,209 @@ static void testProviderBridge() {
     CHECK(!prov.registration().hotplug());
 }
 
+// --- Ported from tests/test_gaokun_dp_aux.py: polling AUX/DPCD mock ---
+struct Cmd {
+    bool native = false;
+    bool read = false;
+    uint32_t addr = 0;
+    uint8_t hdr[4] = {};
+    std::vector<uint8_t> payload;
+    uint32_t trans = 0;
+};
+
+class MockDpAuxDevice {
+public:
+    uint32_t nowUs = 0;
+    std::vector<Cmd> cmds;
+    std::vector<uint32_t> delays;
+    std::vector<uint32_t> phyClears;
+    std::vector<uint32_t> ahbWrites;
+    std::vector<uint32_t> transWrites;
+    std::vector<uint32_t> auxCtrlWrites;
+    std::vector<uint32_t> dataWriteWords;
+    std::vector<uint8_t> dpcd = std::vector<uint8_t>(16, 0);
+    std::vector<uint8_t> edid = std::vector<uint8_t>(256, 0);
+    uint32_t auxStatusReg = 0;
+    uint32_t hpdRefTimer = 0;
+    uint32_t timeoutCountReg = 0;
+    uint32_t limitsReg = 0;
+    int corruptFifoIndexAt = -1;
+    std::map<uint32_t, uint32_t> misc;
+    std::function<uint32_t(int, const Cmd &)> statusGen;
+
+    MockDpAuxDevice() {
+        statusGen = [](int, const Cmd &) { return kDpIntrAuxXferDone; };
+    }
+
+    uint32_t auxCtrl = 0;
+    uint32_t lastTrans = 0;
+    uint32_t ahbMasks = 0;
+    uint32_t pendingStatus = 0;
+    uint32_t pendingAtUs = 0;
+    bool hasPending = false;
+    int attemptIndex = 0;
+    std::vector<uint8_t> cmdBytes;
+    bool cmdOpen = false;
+    bool readPrimed = false;
+    int readDiscard = 0;
+    size_t fifoPos = 0;
+    std::vector<uint8_t> fifo;
+    size_t edidSeg = 0;
+    size_t edidOff = 0;
+
+    static uint32_t normAddr(uint32_t a) {
+        if (a >= kDp0AhbBase && a < kDp0AhbBase + kDp0AhbLen) return a - kDp0AhbBase;
+        if (a >= kDp0AuxBase && a < kDp0AuxBase + kDp0AuxLen) return a - kDp0AuxBase;
+        return a;
+    }
+
+    uint32_t read32(uint32_t addr) {
+        addr = normAddr(addr);
+        switch (addr) {
+            case kDpAhbRegIntrStatus:
+                return (hasPending && nowUs >= pendingAtUs ? pendingStatus : 0u) | ahbMasks;
+            case kDpAuxRegPhyIntStatus:
+                return 0;
+            case kDpAuxRegStatus:
+                return auxStatusReg;
+            case kDpAuxRegCtrl:
+                return auxCtrl;
+            case kDpAuxRegTransCtrl:
+                return lastTrans;
+            case kDpAuxRegHpdRefTimer:
+                return hpdRefTimer;
+            case kDpAuxRegData:
+                return readData();
+            default:
+                {
+                    auto it = misc.find(addr);
+                    return it == misc.end() ? 0u : it->second;
+                }
+        }
+    }
+
+    void write32(uint32_t addr, uint32_t val) {
+        addr = normAddr(addr);
+        switch (addr) {
+            case kDpAhbRegIntrStatus:
+                ahbWrites.push_back(val);
+                ahbMasks = val & kDpIntrAuxMaskBits;
+                if (hasPending) {
+                    const uint32_t ack = (val >> kDpIntrAckShift) & kDpIntrAuxAll;
+                    if ((ack & pendingStatus) != 0u) hasPending = false;
+                }
+                break;
+            case kDpAuxRegPhyIntClear:
+                phyClears.push_back(val);
+                break;
+            case kDpAuxRegCtrl:
+                auxCtrlWrites.push_back(val);
+                auxCtrl = val;
+                if ((val & kDpAuxCtrlReset) != 0u) hasPending = false;
+                break;
+            case kDpAuxRegHpdRefTimer:
+                hpdRefTimer = val;
+                break;
+            case kDpAuxRegTransCtrl:
+                transWrites.push_back(val);
+                lastTrans = val;
+                if ((val & kDpAuxTransCtrlGo) != 0u) onGo(val);
+                break;
+            case kDpAuxRegData:
+                onDataWrite(val);
+                break;
+            case kDpAuxRegTimeoutCount:
+                timeoutCountReg = val;
+                break;
+            case kDpAuxRegLimits:
+                limitsReg = val;
+                break;
+            default:
+                misc[addr] = val;
+                break;
+        }
+    }
+
+    void delayUs(uint32_t us) {
+        delays.push_back(us);
+        nowUs += us;
+    }
+
+private:
+    void onDataWrite(uint32_t val) {
+        if (val == (kDpAuxDataIndexWrite | kDpAuxDataRead)) {
+            readPrimed = true;
+            readDiscard = 1;
+            fifoPos = 0;
+            return;
+        }
+        dataWriteWords.push_back(val);
+        readPrimed = false;
+        const uint8_t b = (uint8_t)((val & kDpAuxDataMask) >> kDpAuxDataOffset);
+        if ((val & kDpAuxDataIndexWrite) != 0u) {
+            cmdBytes.clear();
+            cmdOpen = true;
+        }
+        if (cmdOpen) cmdBytes.push_back(b);
+    }
+
+    uint32_t readData() {
+        if (!readPrimed) return 0;
+        if (readDiscard > 0) { --readDiscard; return 0; }
+        if (fifoPos >= fifo.size()) return 0;
+        const uint32_t idx = (uint32_t)fifoPos;
+        const uint32_t b = fifo[fifoPos++];
+        uint32_t outIdx = idx;
+        if (corruptFifoIndexAt >= 0 && (int)idx == corruptFifoIndexAt) outIdx = idx + 1u;
+        return (b << kDpAuxDataOffset) | (outIdx << kDpAuxDataIndexOffset);
+    }
+
+    void onGo(uint32_t val) {
+        if (cmdBytes.size() < 4) return;
+        Cmd c;
+        c.trans = val;
+        for (int i = 0; i < 4; ++i) c.hdr[i] = cmdBytes[(size_t)i];
+        c.read = (c.hdr[0] & 0x10u) != 0u;
+        c.native = (val & kDpAuxTransCtrlI2c) == 0u;
+        c.addr = ((uint32_t)(c.hdr[0] & 0x0fu) << 16) | ((uint32_t)c.hdr[1] << 8) | c.hdr[2];
+        for (size_t i = 4; i < cmdBytes.size(); ++i) c.payload.push_back(cmdBytes[i]);
+        cmds.push_back(c);
+
+        const uint32_t len = (uint32_t)c.hdr[3] + 1u;
+        fifo.clear();
+        if (c.read) {
+            if (c.native) {
+                for (uint32_t i = 0; i < len; ++i) {
+                    const uint32_t a = c.addr + i;
+                    fifo.push_back(a < dpcd.size() ? dpcd[a] : 0u);
+                }
+            } else {
+                for (uint32_t i = 0; i < len; ++i) {
+                    const size_t a = edidSeg * 256u + edidOff + i;
+                    fifo.push_back(a < edid.size() ? edid[a] : 0u);
+                }
+            }
+        } else if (!c.native && c.payload.size() >= 1u) {
+            if (c.addr == 0x30u) edidSeg = c.payload[0];
+            else if (c.addr == 0x50u) edidOff = c.payload[0];
+        }
+
+        const uint32_t st = statusGen(attemptIndex++, c);
+        if (c.read && !c.native && (st & kDpIntrAuxXferDone) != 0u) {
+            // E-DDC auto-increment only after the read actually completes; a
+            // deferred/NACKed read leaves the sink's pointer where it was.
+            edidOff += len;
+        }
+        if (st != 0u) {
+            pendingStatus = st;
+            pendingAtUs = nowUs;
+            hasPending = true;
+        } else {
+            hasPending = false;
+        }
+    }
+};
+
 struct SessOps {
     BridgeEvents *ev = nullptr;
     int fail = 0; // 1 acquire,2 sbu,3 linkPrepare,4 linkTrain,5 dpuPrepare,6 streamProgram,7 dpuKickoff
@@ -2133,6 +2339,167 @@ static void testSession() {
     }
 }
 
+// Combined DPU + link + AUX/DPCD mock, matching real address ranges.
+struct GlueFabric {
+    MockDpAuxDevice aux;
+    MockRegs dpu;
+    MockLinkHw link;
+    uint32_t read32(uint32_t a) {
+        if (a >= 0x0ae01000u && a < 0x0ae6f000u) return dpu.read32(a);
+        if (a >= kTlmmBase && a < 0x0f300000u) return dpu.read32(a);
+        if (a >= 0x0ae90000u && a < 0x0ae90400u) {
+            if (a == kDp0AhbBase + kDpAhbRegIntrStatus2) return link.read32(a);
+            return aux.read32(a);
+        }
+        return link.read32(a);
+    }
+    void write32(uint32_t a, uint32_t v) {
+        if (a >= 0x0ae01000u && a < 0x0ae6f000u) { dpu.write32(a, v); return; }
+        if (a >= kTlmmBase && a < 0x0f300000u) { dpu.write32(a, v); return; }
+        if (a >= 0x0ae90000u && a < 0x0ae90400u) {
+            if (a == kDp0AhbBase + kDpAhbRegIntrStatus2) link.write32(a, v);
+            else aux.write32(a, v);
+            return;
+        }
+        link.write32(a, v);
+    }
+    void delayUs(uint32_t us) { aux.delayUs(us); }
+};
+static uint32_t glueRead(void *c, uint32_t a) { return static_cast<GlueFabric *>(c)->read32(a); }
+static void glueWrite(void *c, uint32_t a, uint32_t v) { static_cast<GlueFabric *>(c)->write32(a, v); }
+static void glueDelay(void *c, uint32_t us) { static_cast<GlueFabric *>(c)->delayUs(us); }
+
+struct GlueOwners {
+    uint32_t owner = 0;
+    static bool tryClaim(void *c, uint8_t) {
+        auto *o = static_cast<GlueOwners *>(c);
+        if (o->owner != 0u) return false;
+        o->owner = kDpOwnerValue; return true;
+    }
+    static bool release(void *c, uint8_t) {
+        auto *o = static_cast<GlueOwners *>(c);
+        const bool ok = (o->owner == kDpOwnerValue);
+        o->owner = 0; return ok;
+    }
+    static uint32_t get(void *c, uint8_t) {
+        return static_cast<GlueOwners *>(c)->owner;
+    }
+};
+static DpOwnerOps glueOwners(GlueOwners &o) {
+    DpOwnerOps ops{};
+    ops.ctx = &o; ops.tryClaim = &GlueOwners::tryClaim;
+    ops.release = &GlueOwners::release; ops.owner = &GlueOwners::get;
+    return ops;
+}
+static void glueDtd(uint8_t *d, uint16_t pclk10, uint16_t ha, uint16_t hb,
+                    uint16_t va, uint16_t vb, uint16_t hfp, uint16_t hsw,
+                    uint16_t vfp, uint16_t vsw, uint8_t flags = 0x1eu) {
+    d[0] = (uint8_t)(pclk10 & 0xffu); d[1] = (uint8_t)(pclk10 >> 8);
+    d[2] = (uint8_t)(ha & 0xffu); d[3] = (uint8_t)(hb & 0xffu);
+    d[4] = (uint8_t)((((ha >> 8) & 0x0fu) << 4) | ((hb >> 8) & 0x0fu));
+    d[5] = (uint8_t)(va & 0xffu); d[6] = (uint8_t)(vb & 0xffu);
+    d[7] = (uint8_t)((((va >> 8) & 0x0fu) << 4) | ((vb >> 8) & 0x0fu));
+    d[8] = (uint8_t)(hfp & 0xffu); d[9] = (uint8_t)(hsw & 0xffu);
+    d[10] = (uint8_t)(((vfp & 0x0fu) << 4) | (vsw & 0x0fu));
+    d[11] = (uint8_t)((((hfp >> 8) & 0x03u) << 6) |
+                      (((hsw >> 8) & 0x03u) << 4) |
+                      (((vfp >> 4) & 0x03u) << 2) | ((vsw >> 4) & 0x03u));
+    d[17] = flags;
+}
+static std::vector<uint8_t> glueEdid1080() {
+    std::vector<uint8_t> e(128, 0);
+    const uint8_t hdr[8] = {0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00};
+    for (int i = 0; i < 8; ++i) e[(size_t)i] = hdr[i];
+    e[8] = 0x10; e[9] = 0xac; e[10] = 0x34; e[11] = 0x12;
+    e[12] = 0xef; e[13] = 0xcd; e[14] = 0xab; e[15] = 0x89;
+    e[16] = 10; e[17] = 35; e[18] = 1; e[19] = 4; e[20] = 0x80;
+    e[21] = 51; e[22] = 29; e[23] = 0x78;
+    glueDtd(&e[54], 14850, 1920, 280, 1080, 45, 88, 44, 4, 5);
+    e[72 + 3] = 0xfc;
+    const char *name = "Glue Test";
+    for (int i = 0; name[i] != '\0' && i < 13; ++i) e[72 + 5 + i] = (uint8_t)name[i];
+    e[72 + 5 + 12] = 0x0a;
+    e[90 + 3] = 0x10; e[108 + 3] = 0x10;
+    e[126] = 0;
+    uint32_t sum = 0;
+    for (int i = 0; i < 127; ++i) sum += e[(size_t)i];
+    e[127] = (uint8_t)((0x100u - (sum & 0xffu)) & 0xffu);
+    return e;
+}
+
+static void testGlue() {
+    std::printf("[real DpSessionOps glue: AUX/EDID -> link -> DPU -> stream -> provider]\n");
+    GlueFabric f; seedDsiState(f.dpu);
+    // DPCD 1.4, HBR3/4 lanes, TPS4+TPS3+enhanced; link status reports CR/EQ
+    // complete for all lanes (sink model; writes to 0x100.. are accepted).
+    const uint8_t raw[16] = {0x14, 0x1e, 0xc4, 0x81, 0, 0, 0x03, 0x85,
+                             0x02, 0x10, 0x04, 0x08, 0x10, 0x03, 0x84, 0x03};
+    f.aux.dpcd.assign(0x300, 0);
+    for (int i = 0; i < 16; ++i) f.aux.dpcd[(size_t)i] = raw[i];
+    for (int i = 0; i < 6; ++i) f.aux.dpcd[0x202 + (size_t)i] = 0x77u;
+    f.aux.edid = glueEdid1080();
+    MmioBus bus{&f, &glueRead, &glueWrite, &glueDelay};
+    GlueOwners go;
+    DpGlueConfig gcfg;
+    gcfg.reverse = false;
+    DpGlue glue(bus, kDpPortC0, glueOwners(go), gcfg);
+    DpEdidReadResult edid;
+    DpDpcdInfo caps;
+    CHECK(glue.readEdidAndCaps(edid, caps));
+    CHECK(edidReadOk(edid));
+    CHECK(caps.valid); CHECK_EQ(caps.maxLinkRateKbps, 8100000u);
+    CHECK_EQ(edid.info.modeCount, 1u);
+    CHECK_EQ(edid.info.modes[0].hActive, 1920u);
+    CHECK(edid.info.modes[0].pixelClockKHz == 148500u);
+    CHECK_EQ(go.owner, 0u); // EDID read does not take the port
+
+    BridgeEvents ev; DpExtProviderCallbacks cb = sessCb(ev);
+    DpDisplayLimits lim; // default 1920x1080, link HBR2x4 to fit 1080p
+    lim.maxWidth = 1920u; lim.maxHeight = 1080u;
+    lim.linkRateKbps = kDpRateHbr2Kbps; lim.lanes = 4u;
+    DpSession session(glue.sessionOps(), cb, lim, false);
+    session.enable();
+    CHECK(session.onEdid(edid));
+    CHECK(session.connect(0xff224466u));
+    CHECK(session.streaming());
+    CHECK_EQ(go.owner, kDpOwnerValue);
+    CHECK(glue.linkTrained());
+    CHECK(glue.trainedRateKbps() == kDpRateHbr3Kbps ||
+          glue.trainedRateKbps() == kDpRateHbr2Kbps);
+    CHECK_EQ(glue.trainedLanes(), 4u);
+    CHECK(glue.linkResult().error == DpLinkError::Ok);
+    CHECK(glue.linkResult().attempts >= 1u);
+    CHECK(glue.linkResult().trainedRateKbps == glue.trainedRateKbps());
+    CHECK(glue.streamResult().videoSent);
+    CHECK(glue.videoActive());
+    CHECK(glue.dpuResult().active && glue.dpuResult().twoLm);
+    CHECK(glue.dpuResult().guardOk);
+    CHECK_EQ(f.dpu.regs[kDpDpuLm3Base + kLmOutSize], (1080u << 16) | 960u);
+    CHECK_EQ(f.dpu.regs[kDpDpuCtl2Base + kCtlMerge3dActive], 1u);
+    CHECK_EQ(ev.nodeOn, 1); CHECK_EQ(ev.hot1, 1);
+    CHECK_EQ(session.provider().registration().refFb(), 2u);
+    // The TX pattern was cleared at stream/program time (not before).
+    bool sawPatternZero = false, sawSendVideo = false;
+    for (auto &cmd : f.aux.cmds) {
+        if (cmd.native && !cmd.read && cmd.addr == 0x102u && cmd.payload.size() == 1u &&
+            cmd.payload[0] == 0u)
+            sawPatternZero = true;
+    }
+    for (auto &w : f.link.stateWrites) if (w == 0x80u) sawSendVideo = true;
+    CHECK(sawPatternZero && sawSendVideo);
+
+    session.disconnect();
+    CHECK(!session.streaming());
+    CHECK_EQ(go.owner, 0u);
+    CHECK(!glue.videoActive());
+    CHECK_EQ(ev.hot0, 1);
+    CHECK(session.provider().registration().published());
+    CHECK_EQ(session.provider().registration().refFb(), 2u);
+    session.shutdown();
+    CHECK_EQ(session.provider().registration().refFb(), 1u);
+    CHECK_EQ(ev.nodeOff, 1);
+}
+
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     std::printf("Gaokun DP M2/M3 host tests (link/SBU/ownership)\n");
@@ -2155,6 +2522,7 @@ int main() {
     testProviderModel();
     testProviderBridge();
     testSession();
+    testGlue();
     if (gFails == 0) std::printf("ALL OK (%u checks)\n", gChecks);
     else std::printf("FAILED: %u of %u checks\n", gFails, gChecks);
     return gFails == 0 ? 0 : 1;
