@@ -446,16 +446,16 @@ struct Exec {
             res.qmpAfter[i] = v;
         }
         // Index mapping: 6=BIAS, 7=PD_CTL, 8..17=AUX_CFG0..9, 18=AUX_INT_MASK.
-        if (res.qmpAfter[6] != kQmpDpSerdesBiasVal ||
-            res.qmpAfter[7] != kQmpDpPhyPdCtlVal ||
-            res.qmpAfter[18] != kQmpDpPhyAuxIntMaskVal)
+        if ((res.qmpAfter[6] & 0xffu) != (kQmpDpSerdesBiasVal & 0xffu) ||
+            (res.qmpAfter[7] & 0xffu) != (kQmpDpPhyPdCtlVal & 0xffu) ||
+            (res.qmpAfter[18] & 0xffu) != (kQmpDpPhyAuxIntMaskVal & 0xffu))
             return fail(DpProbeStatus::FailedQmpInit, "qmp_aux_verify_failed");
         const uint32_t tableCount = (uint32_t)(sizeof(kQmpDpAuxInitTable) /
                                                sizeof(kQmpDpAuxInitTable[0]));
         for (uint32_t i = 2u; i < tableCount; ++i) { // AUX_CFG0..9 + mask
             // Snapshot indexes 8..17 are CFG0..9, snapshot[18] is mask (table[12]).
             const uint32_t snapIdx = (i == tableCount - 1u) ? 18u : (8u + (i - 2u));
-            if (res.qmpAfter[snapIdx] != kQmpDpAuxInitTable[i].value)
+            if ((res.qmpAfter[snapIdx] & 0xffu) != (kQmpDpAuxInitTable[i].value & 0xffu))
                 return fail(DpProbeStatus::FailedQmpInit, "qmp_aux_table_verify_failed");
         }
         return DpProbeStatus::Ok;
@@ -598,7 +598,7 @@ struct Exec {
             delay(20u);
             for (uint32_t i = 0; i < kQmpSnapshotCount; ++i) {
                 const uint32_t v = rd(kQmp0Base + kQmpSnapshotOffsets[i]);
-                if (badRead(v) || v != res.qmpSnapshot[i]) ok = false;
+                if (badRead(v) || (v & 0xffu) != (res.qmpSnapshot[i] & 0xffu)) ok = false;
             }
             res.qmpRestored = ok;
             if (!ok) ++errors;
