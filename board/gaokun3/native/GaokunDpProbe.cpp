@@ -413,18 +413,20 @@ struct Exec {
         wr(kQmp0Base + kQmpComRegSwReset, wantSwReset);
 
         // Verify COM state before the DP AUX register table.
+        // SC8280XP QMP 8-bit registers replicate byte 0 across all 4 bytes
+        // on 32-bit MMIO reads (e.g. 0x02020202 for DP_ONLY=0x02).
         res.qmpModeAfter = rd(kQmp0Base + kQmpComRegPhyModeCtrl);
         res.qmpTypecAfter = rd(kQmp0Base + kQmpComRegTypecCtrl);
         res.qmpResetOverrideAfter = rd(kQmp0Base + kQmpComRegResetOvrdCtrl);
         if (badRead(res.qmpModeAfter) || badRead(res.qmpTypecAfter) ||
             badRead(res.qmpResetOverrideAfter) ||
-            res.qmpModeAfter != kQmpPhyModeDpOnly ||
+            (res.qmpModeAfter & 0xffu) != (kQmpPhyModeDpOnly & 0xffu) ||
             (res.qmpTypecAfter & 3u) != (wantTypec & 3u) ||
             (res.qmpResetOverrideAfter & kQmpComResetAllMask) !=
                 (wantResetOvrdB & kQmpComResetAllMask) ||
-            (rd(kQmp0Base + kQmpComRegPowerDownCtrl) != wantPowerDown) ||
-            (rd(kQmp0Base + kQmpComRegSwiCtrl) != wantSwi) ||
-            (rd(kQmp0Base + kQmpComRegSwReset) != wantSwReset))
+            ((rd(kQmp0Base + kQmpComRegPowerDownCtrl) & 0xffu) != (wantPowerDown & 0xffu)) ||
+            ((rd(kQmp0Base + kQmpComRegSwiCtrl) & 0xffu) != (wantSwi & 0xffu)) ||
+            ((rd(kQmp0Base + kQmpComRegSwReset) & 0xffu) != (wantSwReset & 0xffu)))
             return fail(DpProbeStatus::FailedQmpInit, "qmp_com_verify_failed");
 
         // [QMP] qmp_v4_dp_aux_init(): 13 exact writes (the only DP AUX analog
