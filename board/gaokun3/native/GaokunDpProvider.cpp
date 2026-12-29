@@ -239,8 +239,16 @@ DpExtRegError DpExtProvider::startVideo() {
 }
 
 void DpExtProvider::onDisconnect() {
+    beginDisconnect();
+    finishDisconnect();
+}
+
+void DpExtProvider::beginDisconnect() {
     broker_.onDisconnect();
     active_ = false;
+}
+
+void DpExtProvider::finishDisconnect() {
     if (reg_.published() && reg_.hotplug()) {
         (void)reg_.stopHotplug(reg_.generation());
         if (cb_.hotplugNotify) cb_.hotplugNotify(cb_.ctx, false);

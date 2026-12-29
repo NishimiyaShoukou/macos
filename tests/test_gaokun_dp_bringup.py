@@ -6,7 +6,7 @@ constraints (no FP, STL, IOKit, libc or kernel API), writes the embedded C++17
 harness to a temporary file, compiles it with the six new .cpp files and runs
 it. The M1 AUX suite (tests/test_gaokun_dp_aux.py) is separate and still runs.
 
-Covered by the embedded harness (828 checks):
+Covered by the embedded harness (1000 checks):
   * DPCD CR/EQ link trainer: TPS1/2/3/4, voltage/pre-emphasis adjustment,
     HBR3->HBR2 rate fallback, RBR lane fallback, EQ lane fallback, exhausted
     CR/EQ, ASSR, enhanced-frame bit, stream vs standalone pattern handling;
@@ -47,11 +47,13 @@ SOURCES = [
     "GaokunDpMainlink.cpp",
     "GaokunDpStream.cpp",
     "GaokunDpProvider.cpp",
+    "GaokunDpSession.cpp",
 ]
 HEADERS = [
     "GaokunDpAux.h", "GaokunDpPort.h", "GaokunDpLink.h", "GaokunDpOwnership.h",
     "GaokunDpSbu.h", "GaokunDpDisplay.h", "GaokunDpVideo.h", "GaokunDpDpu.h",
     "GaokunDpMainlink.h", "GaokunDpStream.h", "GaokunDpProvider.h",
+    "GaokunDpSession.h",
 ]
 AUDIT_FILES = HEADERS + SOURCES + ["GaokunUsb.h", "GaokunUsbStoreCore.h"]
 
@@ -88,6 +90,7 @@ EMBEDDED_CPP = r"""// Host tests for GaokunDpLink / GaokunDpSbuMux / GaokunDpOwn
 #include "GaokunDpPort.h"
 #include "GaokunDpProvider.h"
 #include "GaokunDpSbu.h"
+#include "GaokunDpSession.h"
 #include "GaokunDpStream.h"
 #include "GaokunDpVideo.h"
 #include "GaokunUsbStoreCore.h"
@@ -1874,6 +1877,212 @@ static void testProviderBridge() {
     CHECK(!prov.registration().hotplug());
 }
 
+struct SessOps {
+    BridgeEvents *ev = nullptr;
+    int fail = 0; // 1 acquire,2 sbu,3 linkPrepare,4 linkTrain,5 dpuPrepare,6 streamProgram,7 dpuKickoff
+    bool leased = false, sbu = false, linkPrepared = false, linkTrained = false;
+    bool stream = false, dpu = false;
+    bool lastReverse = false;
+    void log(const char *s) { ev->log.push_back(s); }
+    static bool acquire(void *c) {
+        auto *o = static_cast<SessOps *>(c); o->log("acquire");
+        if (o->fail == 1) return false;
+        o->leased = true; return true;
+    }
+    static void release(void *c) {
+        auto *o = static_cast<SessOps *>(c); o->log("release"); o->leased = false;
+    }
+    static bool sbuConfigure(void *c, bool rev) {
+        auto *o = static_cast<SessOps *>(c); o->log("sbu on"); o->lastReverse = rev;
+        if (o->fail == 2) return false;
+        o->sbu = true; return true;
+    }
+    static void sbuRestore(void *c) {
+        auto *o = static_cast<SessOps *>(c); o->log("sbu restore"); o->sbu = false;
+    }
+    static bool linkPrepare(void *c) {
+        auto *o = static_cast<SessOps *>(c); o->log("link prepare");
+        if (o->fail == 3) return false;
+        o->linkPrepared = true; return true;
+    }
+    static bool linkTrain(void *c, uint32_t &rate, uint8_t &lanes) {
+        auto *o = static_cast<SessOps *>(c); o->log("link train");
+        if (o->fail == 4) return false;
+        o->linkTrained = true; rate = kDpRateHbr2Kbps; lanes = 4u; return true;
+    }
+    static void linkReset(void *c) {
+        auto *o = static_cast<SessOps *>(c); o->log("link reset");
+        o->linkPrepared = o->linkTrained = false;
+    }
+    static bool streamProgram(void *c, const DpDisplayMode &, uint32_t, uint8_t) {
+        auto *o = static_cast<SessOps *>(c); o->log("stream program");
+        if (o->fail == 6) return false;
+        o->stream = true; return true;
+    }
+    static void streamStop(void *c) {
+        auto *o = static_cast<SessOps *>(c); o->log("stream stop"); o->stream = false;
+    }
+    static bool dpuPrepareSolid(void *c, const DpDisplayMode &, uint32_t) {
+        auto *o = static_cast<SessOps *>(c); o->log("dpu prepare");
+        if (o->fail == 5) return false;
+        o->dpu = true; return true;
+    }
+    static bool dpuKickoff(void *c) {
+        auto *o = static_cast<SessOps *>(c); o->log("dpu kickoff");
+        if (o->fail == 7) return false;
+        return true;
+    }
+    static void dpuStop(void *c) {
+        auto *o = static_cast<SessOps *>(c); o->log("dpu stop"); o->dpu = false;
+    }
+};
+static DpSessionOps sessOps(SessOps &o) {
+    DpSessionOps ops{};
+    ops.ctx = &o;
+    ops.acquire = &SessOps::acquire; ops.release = &SessOps::release;
+    ops.sbuConfigure = &SessOps::sbuConfigure; ops.sbuRestore = &SessOps::sbuRestore;
+    ops.linkPrepare = &SessOps::linkPrepare; ops.linkTrain = &SessOps::linkTrain;
+    ops.linkReset = &SessOps::linkReset;
+    ops.streamProgram = &SessOps::streamProgram; ops.streamStop = &SessOps::streamStop;
+    ops.dpuPrepareSolid = &SessOps::dpuPrepareSolid;
+    ops.dpuKickoff = &SessOps::dpuKickoff; ops.dpuStop = &SessOps::dpuStop;
+    return ops;
+}
+static int lastLog(const BridgeEvents &e, const char *s) {
+    int at = -1;
+    for (size_t i = 0; i < e.log.size(); ++i) if (e.log[i] == s) at = (int)i;
+    return at;
+}
+static int firstLog(const BridgeEvents &e, const char *s) {
+    for (size_t i = 0; i < e.log.size(); ++i) if (e.log[i] == s) return (int)i;
+    return -1;
+}
+static DpExtProviderCallbacks sessCb(BridgeEvents &ev) {
+    DpExtProviderCallbacks cb{};
+    cb.ctx = &ev;
+    cb.publishProperties = &beProps; cb.publishNodeAndService = &beNode;
+    cb.hotplugNotify = &beHot; cb.applyMode = &beApply; cb.modeChanged = &beMode;
+    cb.swapComplete = &beSwap; cb.vsync = &beVsync; cb.topologyChanged = &beTopo;
+    return cb;
+}
+
+static void testSession() {
+    std::printf("[session bring-up/teardown ordering, rollback, hotplug drain]\n");
+    BridgeEvents ev; SessOps so; so.ev = &ev;
+    DpExtProviderCallbacks cb = sessCb(ev);
+    DpDisplayLimits lim; lim.maxWidth = 1920u; lim.maxHeight = 1080u;
+    lim.linkRateKbps = kDpRateHbr2Kbps; lim.lanes = 4u;
+    DpSession s(sessOps(so), cb, lim, true);
+    s.enable();
+    CHECK(s.state() == DpSessionState::Off);
+    CHECK(s.onEdid(makeEdid2()));
+    CHECK(s.state() == DpSessionState::ModesReady);
+    CHECK_EQ(s.provider().registration().refFb(), 1u);
+    CHECK(ev.nodeOn == 0 && ev.hot1 == 0);
+    CHECK(s.connect(0xff112233u));
+    CHECK(s.streaming());
+    CHECK_EQ(s.provider().registration().refFb(), 2u);
+    CHECK_EQ(s.provider().registration().actFb(), 2u);
+    CHECK(ev.nodeOn == 1); CHECK(ev.hot1 == 1);
+    CHECK(so.lastReverse); // reverse CC passed to SBU
+    CHECK_EQ(so.fail, 0);
+    // Bring-up ordering: lease -> SBU -> link prep/train -> DPU prepare ->
+    // stream/SEND_VIDEO -> DPU kickoff -> node+service -> hotplug(1).
+    CHECK(firstLog(ev, "props") < firstLog(ev, "acquire"));
+    CHECK(lastLog(ev, "acquire") < lastLog(ev, "sbu on"));
+    CHECK(lastLog(ev, "sbu on") < lastLog(ev, "link prepare"));
+    CHECK(lastLog(ev, "link prepare") < lastLog(ev, "link train"));
+    CHECK(lastLog(ev, "link train") < lastLog(ev, "dpu prepare"));
+    CHECK(lastLog(ev, "dpu prepare") < lastLog(ev, "stream program"));
+    CHECK(lastLog(ev, "stream program") < lastLog(ev, "dpu kickoff"));
+    CHECK(lastLog(ev, "dpu kickoff") < lastLog(ev, "node+service on"));
+    CHECK(lastLog(ev, "node+service on") < lastLog(ev, "hotplug 1"));
+    // Unplug: pending swap fails first, then PUSH_IDLE -> timing off -> link
+    // reset -> SBU restore -> release, and only then hotplug(0).
+    DpSwapRequest sw{}; sw.sequence = 11; sw.width = 1920; sw.height = 1080;
+    sw.strideBytes = 7680; sw.format = kDpPixelFormatBgra8888;
+    CHECK(s.provider().submitSwap(sw));
+    s.disconnect();
+    CHECK(s.state() == DpSessionState::Off);
+    CHECK(!so.leased && !so.sbu && !so.linkPrepared && !so.linkTrained && !so.stream && !so.dpu);
+    CHECK_EQ(ev.swapsFail, 1); CHECK_EQ(ev.hot0, 1); CHECK_EQ(ev.nodeOff, 0);
+    CHECK(s.provider().registration().published());
+    CHECK_EQ(s.provider().registration().refFb(), 2u);
+    const int base = firstLog(ev, "swap fail");
+    CHECK(base >= 0 && base < lastLog(ev, "stream stop"));
+    CHECK(lastLog(ev, "stream stop") < lastLog(ev, "dpu stop"));
+    CHECK(lastLog(ev, "dpu stop") < lastLog(ev, "link reset"));
+    CHECK(lastLog(ev, "link reset") < lastLog(ev, "sbu restore"));
+    CHECK(lastLog(ev, "sbu restore") < lastLog(ev, "release"));
+    CHECK(lastLog(ev, "release") < lastLog(ev, "hotplug 0"));
+    // Replug: no second node/service, hotplug(1) again.
+    CHECK(s.onEdid(makeEdid2()));
+    CHECK(s.connect(0xff112233u));
+    CHECK(ev.nodeOn == 1); CHECK(ev.hot1 == 2);
+    CHECK_EQ(s.provider().registration().refFb(), 2u);
+    s.shutdown();
+    CHECK_EQ(ev.nodeOff, 1);
+    CHECK_EQ(s.provider().registration().refFb(), 1u);
+    CHECK_EQ(s.provider().registration().actFb(), 1u);
+    CHECK(s.state() == DpSessionState::Off);
+
+    // Fail-closed rollback at every hardware stage: no node/service/hotplug.
+    for (int stage = 1; stage <= 7; ++stage) {
+        BridgeEvents fe; SessOps fo; fo.ev = &fe; fo.fail = stage;
+        DpExtProviderCallbacks fcb = sessCb(fe);
+        DpSession fs(sessOps(fo), fcb, lim, false);
+        fs.enable();
+        CHECK(fs.onEdid(makeEdid2()));
+        CHECK(!fs.connect(0xff112233u));
+        CHECK(fs.state() == DpSessionState::Error);
+        CHECK(fe.nodeOn == 0 && fe.hot1 == 0);
+        CHECK_EQ(fs.provider().registration().refFb(), 1u);
+        CHECK(!fo.leased && !fo.sbu && !fo.linkPrepared && !fo.linkTrained &&
+              !fo.stream && !fo.dpu);
+        if (stage >= 2) CHECK(lastLog(fe, "release") >= 0);
+        if (stage == 2) {
+            CHECK(firstLog(fe, "sbu restore") >= 0);
+            CHECK(firstLog(fe, "link prepare") < 0);
+        } else if (stage == 3) {
+            CHECK(firstLog(fe, "link reset") >= 0);
+            CHECK(firstLog(fe, "dpu prepare") < 0);
+        } else if (stage == 4) {
+            CHECK(firstLog(fe, "link train") >= 0);
+            CHECK(firstLog(fe, "link reset") >= 0);
+            CHECK(firstLog(fe, "dpu prepare") < 0);
+        } else if (stage == 5) {
+            CHECK(firstLog(fe, "dpu stop") >= 0);
+            CHECK(firstLog(fe, "stream program") < 0);
+        } else if (stage == 6) {
+            CHECK(firstLog(fe, "stream stop") >= 0);
+            CHECK(lastLog(fe, "stream stop") < lastLog(fe, "dpu stop"));
+            CHECK(lastLog(fe, "dpu stop") < lastLog(fe, "link reset"));
+        } else if (stage == 7) {
+            CHECK(firstLog(fe, "dpu kickoff") >= 0);
+            CHECK(lastLog(fe, "dpu kickoff") < lastLog(fe, "dpu stop"));
+            CHECK(lastLog(fe, "stream stop") < lastLog(fe, "dpu stop"));
+        }
+        // After a failure, a fresh EDID + connect retries cleanly.
+        fo.fail = 0;
+        CHECK(fs.onEdid(makeEdid2()));
+        CHECK(fs.connect(0xff112233u));
+        CHECK(fe.nodeOn == 1 && fe.hot1 == 1);
+        fs.shutdown();
+        CHECK_EQ(fs.provider().registration().refFb(), 1u);
+    }
+    // Bad EDID and connect without modes fail without touching hardware.
+    {
+        BridgeEvents be; SessOps bo; bo.ev = &be;
+        DpExtProviderCallbacks bcb = sessCb(be);
+        DpSession bs(sessOps(bo), bcb, lim, false);
+        bs.enable();
+        CHECK(!bs.connect());
+        CHECK(bs.state() == DpSessionState::Error);
+        CHECK_EQ(bo.fail, 0);
+        CHECK(be.log.empty());
+    }
+}
+
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     std::printf("Gaokun DP M2/M3 host tests (link/SBU/ownership)\n");
@@ -1895,6 +2104,7 @@ int main() {
     testStream();
     testProviderModel();
     testProviderBridge();
+    testSession();
     if (gFails == 0) std::printf("ALL OK (%u checks)\n", gChecks);
     else std::printf("FAILED: %u of %u checks\n", gFails, gChecks);
     return gFails == 0 ? 0 : 1;

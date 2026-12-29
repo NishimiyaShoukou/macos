@@ -168,6 +168,13 @@ public:
     bool onEdid(const DpEdidReadResult &edid, bool allowFallback = true);
     DpExtRegError startVideo();
     void onDisconnect();
+    // Split disconnect for hardware teardown ordering: beginDisconnect()
+    // drains/fails pending swaps and stops new ones but does NOT send
+    // hotplug(0); the session then pushes PUSH_IDLE, stops DPU/link/SBU and
+    // finally calls finishDisconnect() to send hotplug(0) while keeping
+    // node/service registered (2/2) for fast replug.
+    void beginDisconnect();
+    void finishDisconnect();
     bool selectMode(uint32_t index);
     bool submitSwap(const DpSwapRequest &request);
     void onVsync(uint64_t timestampNs);
