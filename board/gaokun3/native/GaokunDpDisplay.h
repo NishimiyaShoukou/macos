@@ -90,6 +90,12 @@ DpDisplayMode dpMode1024x768p60();
 bool dpModeFitsLink(const DpDisplayMode &mode, uint32_t linkRateKbps,
                     uint8_t lanes, uint8_t bitsPerPixel = 24u);
 
+// CTA-861 VIC -> full mode for common progressive VICs (1/2/3/4/16/17/18/19/
+// 31/32/33/34/93/94/95/96/97). Interlaced VICs are deliberately not offered
+// (DPU pipe rejects interlaced; DPU timing is progressive). The mode's
+// refreshMilliHz is the nominal CTA rate (59.94/60, 50, ...).
+bool dpCtaVicMode(uint8_t vic, DpDisplayMode &out);
+
 enum class DpTopology : int32_t {
     Extended = 0,
     Mirror = 1,

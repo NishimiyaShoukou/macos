@@ -73,6 +73,81 @@ void finishPreferred(DpModeList &out) {
     out.preferredIndex = pi;
 }
 
+struct CtaVicEntry {
+    uint8_t vic;
+    uint16_t width, height;
+    uint16_t hTotal, vTotal;
+    uint16_t hFront, hSync, hBack;
+    uint16_t vFront, vSync, vBack;
+    uint32_t pixelClockKHz;
+    uint32_t refreshMilliHz;
+    bool hPositive, vPositive;
+};
+
+// CTA-861-G Table 1 progressive VICs (numeric timings from Linux
+// drm_display_mode / CTA tables). We intentionally omit interlaced VICs.
+constexpr CtaVicEntry kCtaVics[] = {
+    {1, 640, 480, 800, 525, 16, 96, 48, 10, 2, 33, 25175, 59940, false, false},
+    {2, 720, 480, 858, 525, 16, 62, 60, 9, 6, 30, 27000, 59940, false, false},
+    {3, 720, 480, 858, 525, 16, 62, 60, 9, 6, 30, 27000, 59940, false, false},
+    {4, 1280, 720, 1650, 750, 110, 40, 220, 5, 5, 20, 74250, 60000, true, true},
+    {16, 1920, 1080, 2200, 1125, 88, 44, 148, 4, 5, 36, 148500, 60000, true, true},
+    {17, 720, 576, 864, 625, 12, 64, 68, 5, 5, 39, 27000, 50000, false, false},
+    {18, 720, 576, 864, 625, 12, 64, 68, 5, 5, 39, 27000, 50000, false, false},
+    {19, 1280, 720, 1980, 750, 440, 40, 220, 5, 5, 20, 74250, 50000, true, true},
+    {31, 1920, 1080, 2640, 1125, 528, 44, 148, 4, 5, 36, 148500, 50000, true, true},
+    {32, 1920, 1080, 2750, 1125, 638, 44, 148, 4, 5, 36, 74250, 24000, true, true},
+    {33, 1920, 1080, 2640, 1125, 528, 44, 148, 4, 5, 36, 74250, 25000, true, true},
+    {34, 1920, 1080, 2200, 1125, 88, 44, 148, 4, 5, 36, 74250, 30000, true, true},
+    {93, 3840, 2160, 5500, 2250, 1276, 88, 296, 8, 10, 72, 297000, 24000, true, true},
+    {94, 3840, 2160, 5280, 2250, 1056, 88, 296, 8, 10, 72, 297000, 25000, true, true},
+    {95, 3840, 2160, 4400, 2250, 176, 88, 296, 8, 10, 72, 297000, 30000, true, true},
+    {96, 3840, 2160, 5280, 2250, 1056, 88, 296, 8, 10, 72, 594000, 50000, true, true},
+    {97, 3840, 2160, 4400, 2250, 176, 88, 296, 8, 10, 72, 594000, 60000, true, true},
+};
+
+void appendCtaModes(const DpEdidReadResult &edid, DpModeList &out,
+                    bool &havePreferred) {
+    // Only parse real extension data: readEdid() sets extensionIncluded and
+    // blocksRead when it fetched block 1; tests/builders may set either.
+    if (!edid.info.extensionIncluded && edid.blocksRead < 2u) return;
+    const uint8_t *ext = edid.raw + kEdidBlockBytes;
+    if (ext[0] != 0x02u) return; // CTA-861, not DisplayID/other
+    uint32_t dtdOff = ext[2];
+    if (dtdOff < 4u || dtdOff > kEdidBlockBytes) dtdOff = 127u;
+    uint32_t pos = 4u;
+    DpDisplayMode firstNative{}, firstAny{};
+    bool hasNative = false, hasAny = false;
+    while (pos < dtdOff) {
+        const uint8_t hdr = ext[pos];
+        const uint8_t tag = (uint8_t)(hdr >> 5);
+        const uint8_t len = (uint8_t)(hdr & 0x1fu);
+        if (pos + 1u + len > dtdOff) break;
+        if (tag == 2u) { // Video Data Block: 7-bit SVD VIC + native bit7
+            for (uint32_t i = 0; i < len; ++i) {
+                const uint8_t svd = ext[pos + 1u + i];
+                DpDisplayMode m{};
+                if (!dpCtaVicMode((uint8_t)(svd & 0x7fu), m)) continue;
+                addMode(out, m);
+                if (!hasAny) { firstAny = m; hasAny = true; }
+                if ((svd & 0x80u) != 0u && !hasNative) {
+                    firstNative = m; hasNative = true;
+                }
+            }
+        }
+        pos += 1u + len;
+    }
+    if (!havePreferred && hasAny) {
+        DpDisplayMode pick = hasNative ? firstNative : firstAny;
+        for (uint8_t i = 0; i < out.count; ++i)
+            if (sameMode(out.modes[i], pick)) {
+                out.modes[i].preferred = true;
+                havePreferred = true;
+                break;
+            }
+    }
+}
+
 } // namespace
 
 DpDisplayMode dpMode1080p60() {
@@ -111,6 +186,31 @@ DpDisplayMode dpMode1024x768p60() {
     return m;
 }
 
+bool dpCtaVicMode(uint8_t vic, DpDisplayMode &out) {
+    out = DpDisplayMode{};
+    for (const CtaVicEntry &e : kCtaVics) {
+        if (e.vic != vic) continue;
+        out.width = e.width;
+        out.height = e.height;
+        out.hFrontPorch = e.hFront;
+        out.hSyncWidth = e.hSync;
+        out.hBackPorch = e.hBack;
+        out.hTotal = e.hTotal;
+        out.vFrontPorch = e.vFront;
+        out.vSyncWidth = e.vSync;
+        out.vBackPorch = e.vBack;
+        out.vTotal = e.vTotal;
+        out.pixelClockKHz = e.pixelClockKHz;
+        out.refreshMilliHz = e.refreshMilliHz;
+        out.hSyncPositive = e.hPositive;
+        out.vSyncPositive = e.vPositive;
+        out.interlaced = false;
+        out.modeId = dpModeId(out.width, out.height, out.refreshMilliHz);
+        return true;
+    }
+    return false;
+}
+
 bool dpBuildModeList(const DpEdidReadResult &edid, bool allowFallback,
                      DpModeList &out) {
     out = DpModeList{};
@@ -140,6 +240,10 @@ bool dpBuildModeList(const DpEdidReadResult &edid, bool allowFallback,
             addMode(out, preferred);
         }
     }
+    // DTD-less CTA displays (many TVs) expose only SVD VICs; append those
+    // after DTD/preferred modes so monitors with rich DTD tables keep their
+    // order. Native SVD becomes preferred only when no DTD preferred exists.
+    appendCtaModes(edid, out, havePreferred);
     if (out.count == 0u) {
         if (!allowFallback) return false;
         addMode(out, dpMode1080p60());

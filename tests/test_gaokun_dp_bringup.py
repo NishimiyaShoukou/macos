@@ -6,7 +6,7 @@ constraints (no FP, STL, IOKit, libc or kernel API), writes the embedded C++17
 harness to a temporary file, compiles it with the six new .cpp files and runs
 it. The M1 AUX suite (tests/test_gaokun_dp_aux.py) is separate and still runs.
 
-Covered by the embedded harness (1000 checks):
+Covered by the embedded harness (1031 checks):
   * DPCD CR/EQ link trainer: TPS1/2/3/4, voltage/pre-emphasis adjustment,
     HBR3->HBR2 rate fallback, RBR lane fallback, EQ lane fallback, exhausted
     CR/EQ, ASSR, enhanced-frame bit, stream vs standalone pattern handling;
@@ -858,6 +858,56 @@ static void testDisplayModes() {
     CHECK_EQ(lb.modes().modes[0].width, 1024u);
     CHECK_EQ(lb.modes().modes[0].height, 768u);
     CHECK(lb.modes().usedFallback);
+
+    // CTA-861 Video Data Blocks: DTD-less TVs/adapters expose SVD VICs.
+    DpDisplayMode cv;
+    CHECK(dpCtaVicMode(16u, cv));
+    CHECK_EQ(cv.width, 1920u); CHECK_EQ(cv.height, 1080u);
+    CHECK_EQ(cv.hTotal, 2200u); CHECK_EQ(cv.vTotal, 1125u);
+    CHECK_EQ(cv.pixelClockKHz, 148500u); CHECK_EQ(cv.refreshMilliHz, 60000u);
+    CHECK(cv.hSyncPositive && cv.vSyncPositive);
+    CHECK(dpCtaVicMode(97u, cv));
+    CHECK_EQ(cv.width, 3840u); CHECK_EQ(cv.height, 2160u);
+    CHECK_EQ(cv.pixelClockKHz, 594000u); CHECK_EQ(cv.refreshMilliHz, 60000u);
+    CHECK(!dpCtaVicMode(5u, cv)); // interlaced VIC deliberately not offered
+    CHECK(!dpCtaVicMode(0u, cv));
+    // Native SVD16 first, SVD4 second, no DTD -> two modes, 1080p native pref.
+    DpEdidReadResult cta{};
+    cta.info.extensionIncluded = true;
+    cta.blocksRead = 2u;
+    cta.raw[128] = 0x02u; cta.raw[129] = 0x03u; cta.raw[130] = 8u;
+    cta.raw[132] = 0x42u; // tag2 (video), len2
+    cta.raw[133] = 0x90u; // native VIC16
+    cta.raw[134] = 0x04u; // VIC4
+    cta.raw[135] = 0x00u;
+    DpModeList cml;
+    CHECK(dpBuildModeList(cta, true, cml));
+    CHECK_EQ(cml.count, 2u);
+    CHECK_EQ(cml.modes[0].width, 1920u);
+    CHECK_EQ(cml.modes[1].width, 1280u);
+    CHECK(cml.modes[0].preferred); CHECK_EQ(cml.preferredIndex, 0u);
+    CHECK(!cml.usedFallback);
+    // VIC-only 720p display (no native bit): first VIC becomes preferred.
+    DpEdidReadResult cta720{};
+    cta720.info.extensionIncluded = true; cta720.blocksRead = 2u;
+    cta720.raw[128] = 0x02u; cta720.raw[129] = 0x03u; cta720.raw[130] = 8u;
+    cta720.raw[132] = 0x41u; cta720.raw[133] = 0x04u; // VIC4 only
+    DpModeList cm720;
+    CHECK(dpBuildModeList(cta720, false, cm720));
+    CHECK_EQ(cm720.count, 1u); CHECK_EQ(cm720.modes[0].width, 1280u);
+    CHECK(cm720.modes[0].preferred);
+    // Unknown/interlaced-only VIC list with no fallback is rejected.
+    DpEdidReadResult ctaBad = cta720;
+    ctaBad.raw[133] = 0x05u; // 1080i60 not offered
+    DpModeList cmb;
+    CHECK(!dpBuildModeList(ctaBad, false, cmb));
+    // 4K VIC97 survives list build; capacity limits decide if usable.
+    DpEdidReadResult cta4k = cta720;
+    cta4k.raw[133] = 0x61u; // VIC97
+    DpModeList cm4k;
+    CHECK(dpBuildModeList(cta4k, false, cm4k));
+    CHECK_EQ(cm4k.count, 1u); CHECK_EQ(cm4k.modes[0].width, 3840u);
+    CHECK(!dpCtaVicMode(98u, cv)); // 4096-wide not in table (TODO later)
 }
 
 static void testDisplayBroker() {
