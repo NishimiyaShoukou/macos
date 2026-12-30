@@ -30,6 +30,17 @@ src = src.replace("""const auto serr = tpgOk
 src = src.replace("serr = stream.program", "serr = scenario==4 ? GaokunDp::DpStreamError::Ok : stream.program")
 # The host has no XNU sysctl_req. Exercise dpRequest directly.
 src = src[:src.index("static int sysctlDpRun ")] + src[src.index("static int sysctlDpSwitch "):]
+# The Apple IOMobileFramebufferLegacy provider lives in the display archive;
+# the adapter test only links the kernel worker, so provide inert hooks here.
+src += """
+namespace GaokunDp {
+DesktopHooks nativeDesktopHooks(void *,bool (*)(void *,void *)) { return DesktopHooks{}; }
+bool nativeDesktopConnect(DpDesktop &,const NativeDesktopInput &) { return false; }
+bool nativeDesktopFrame(uint32_t,uint64_t,uint64_t) { return false; }
+bool nativeDesktopStopFetch() { return true; }
+bool nativeDesktopFinishDisconnect() { return true; }
+}
+"""
 shim = r"""
 #include <cstdint>
 #include <cstring>
@@ -69,7 +80,9 @@ static void sleepHook(unsigned);
 #define SYSCTL_OUT(r,b,n) (memcpy(r,b,n),0)
 #define SYSCTL_PROC(...)
 #define OSSafeReleaseNULL(p) p=nullptr
-enum {kIOMapAnywhere=1,kIOMapInhibitCache=2};
+static uint64_t mach_absolute_time(void){static uint64_t t=1000000;t+=1000;return t;}
+static uint64_t mach_continuous_time(void){return mach_absolute_time();}
+enum {kIOMapAnywhere=1,kIOMapInhibitCache=2,kIOMapWriteCombineCache=4};
 struct IOMemoryMap {
  uintptr_t getVirtualAddress(){return uintptr_t(zeroRegs);}
  unsigned getLength(){return sizeof(zeroRegs);}
@@ -206,7 +219,7 @@ int main(int argc,char**){
    assert(polls==((scenario>=2 && scenario<=4) ? 6 : 0));
    assert(strstr(buf,"detail=released"));
    if(scenario>=4){
-      assert(strstr(buf,"m2b_dpu=prep:ok"));
+      assert(strstr(buf,"m2b_dpu=linear:1") && strstr(buf,"prep:ok"));
       assert(dev.regs[kDpDpuCtl2Base+kCtlIntfActive]==0);
       assert(dev.regs[kDpDpuIntf0Base+kIntfTimingEngineEn]==0);
       assert(dev.regs[kDpDpuCtl0Base+kCtlIntfActive]==6);

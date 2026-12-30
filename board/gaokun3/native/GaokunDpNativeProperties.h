@@ -18,6 +18,11 @@ extern "C" OSObject *native_legacy_ioav_color(uint32_t,uint32_t,uint32_t,uint32_
     uint32_t,uint32_t,bool,const OSDictionary *,const OSDictionary *,const OSDictionary *,const OSSet *);
 
 namespace GaokunDp {
+// Original IOAVVideoTimingElement/IOAVVideoColorElement id and score fields
+// (verified against the pinned GopFramebuffer layouts).
+inline constexpr size_t kDpIoavElementIdOffset = 16u;
+inline constexpr size_t kDpIoavElementScoreOffset = 24u;
+
 // Supply the element setter from the target's verified IOAV ABI bindings.
 // No assumed offsets into opaque kernel objects.
 using DpSetElement = bool (*)(OSObject *,uint64_t,uint32_t);
@@ -37,7 +42,7 @@ inline OSDictionary *dpNativeProperties(const DpModeList &list,
     for (unsigned i=1;i<=6;++i) if (edid.raw[i]!=0xffu) return nullptr;
     for (unsigned i=0;i<edid.blocksRead;++i)
         if (!edidChecksumOk(edid.raw+i*kEdidBlockBytes)) return nullptr;
-    OSDictionary *root=OSDictionary::withCapacity(9);
+    OSDictionary *root=OSDictionary::withCapacity(10);
     if (!root) return nullptr;
     auto put=[](OSDictionary *d,const char *key,OSObject *v) {
         if (!v) return false;
@@ -60,10 +65,12 @@ inline OSDictionary *dpNativeProperties(const DpModeList &list,
     auto *transport=child(root,"Transport");
     auto *source=child(root,"IOMFBMaxSrcPixels");
     auto *scale=child(root,"IOMFBScalingLimits");
+    auto *layers=child(root,"IOMFBNumLayers");
     auto *colors=OSArray::withCapacity(1);
     auto *timings=OSArray::withCapacity(count);
     const auto &id=edid.info;
-    bool ok=attrs && product && transport && source && scale && colors && timings &&
+    bool ok=attrs && product && transport && source && scale && layers && colors && timings &&
+        number(layers,"MaxNumLayers",1) &&
         text(root,"IOMFBUUID",uuid) &&
         put(root,"NativeDisplayEDID",OSData::withBytes(edid.raw,edid.blocksRead*kEdidBlockBytes)) &&
         text(product,"ManufacturerID",id.manufacturer) &&
@@ -95,6 +102,11 @@ inline OSDictionary *dpNativeProperties(const DpModeList &list,
     ok=ok && active==1 && number(source,"MaxSrcBufferWidth",maxW) &&
        number(source,"MaxSrcBufferHeight",maxH) && number(source,"MaxSrcRectWidth",maxW) &&
        number(source,"MaxSrcRectTotal",0) && number(source,"IOMFBMaxCompressedSizeInBytes",0) &&
+       number(attrs,"ContinuousFrequencySupport",3) &&
+       number(attrs,"PreciseAspectRatio",
+              maxH ? (uint32_t)(((uint64_t)maxW << 16) / maxH) : 0u) &&
+       (!id.widthCm || number(attrs,"MaxHorizontalImageSize",id.widthCm)) &&
+       (!id.heightCm || number(attrs,"MaxVerticalImageSize",id.heightCm)) &&
        root->setObject("TimingElements",timings) && root->setObject("ColorElements",colors);
     if (timings) timings->release();
     if (colors) colors->release();

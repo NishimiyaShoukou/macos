@@ -10,7 +10,9 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/IOWorkLoop.h>
 #include <kern/clock.h>
+#include <kern/thread.h>
 #include <libkern/c++/OSBoolean.h>
+#include <libkern/OSKextLib.h>
 #include "NativeLegacyRequest.h"
 #include "OriginalLegacyFramebufferABI.h"
 #endif
@@ -42,13 +44,13 @@ struct DesktopState {
 static DesktopState staged{};
 static constexpr const char *displayKeys[] = {
     "IOMFBUUID","NativeDisplayEDID","DisplayAttributes","Transport","ColorElements",
-    "TimingElements","IOMFBMaxSrcPixels","IOMFBScalingLimits"
+    "TimingElements","IOMFBMaxSrcPixels","IOMFBScalingLimits","IOMFBNumLayers"
 };
 static bool setElement(OSObject *element,uint64_t id,uint32_t score) {
     // Constants checked against the pinned GopFramebuffer during staging.
     auto *base=reinterpret_cast<uint8_t *>(element);
-    memcpy(base+GK_DP_IOAV_ID,&id,sizeof(id));
-    memcpy(base+GK_DP_IOAV_SCORE,&score,sizeof(score));
+    memcpy(base+kDpIoavElementIdOffset,&id,sizeof(id));
+    memcpy(base+kDpIoavElementScoreOffset,&score,sizeof(score));
     return true;
 }
 }
@@ -57,12 +59,40 @@ static bool setElement(OSObject *element,uint64_t id,uint32_t score) {
 // presenter. All calls after first attach are made on this service's gate.
 class GaokunExternalDisplay final : public IOMobileFramebufferLegacy {
     OSDeclareDefaultStructors(GaokunExternalDisplay)
-    uint32_t width,height,timing,dpi,epoch;
-    uint64_t interval,lastFrame,latchedAfter;
-    GaokunDp::DpDesktop *session;
-    const OriginalLegacySwapRequest *inFlight;
-    bool online,submitting;
-    char uuid[37];
+    uint32_t width=0,height=0,timing=0,dpi=0,epoch=0;
+    uint64_t interval=0,lastFrame=0,latchedAfter=0;
+    GaokunDp::DpDesktop *session=nullptr;
+    const OriginalLegacySwapRequest *inFlight=nullptr;
+    bool online=false,submitting=false;
+    char uuid[37]{};
+    IOService *childDisplay=nullptr;
+
+    static void attachChildDisplayThread(void *ctx, wait_result_t) {
+        auto *self=static_cast<GaokunExternalDisplay *>(ctx);
+        const OSReturn loaded=OSKextLoadKextWithIdentifier("com.apple.iokit.IOGraphicsFamily");
+        OSObject *obj=(loaded==kOSReturnSuccess || loaded==kOSKextReturnStartStopError)
+            ? OSMetaClass::allocClassWithName("IODisplay") : nullptr;
+        IOService *disp=OSDynamicCast(IOService,obj);
+        OSData *edid=OSDynamicCast(OSData,self->getProperty("NativeDisplayEDID"));
+        bool attached=false;
+        if (disp && edid && edid->getLength()>=128u && disp->init()) {
+            const uint8_t *b=static_cast<const uint8_t *>(edid->getBytesNoCopy());
+            disp->setProperty("IODisplayEDID",edid);
+            disp->setProperty("DisplayVendorID",
+                              static_cast<unsigned long long>((b[8]<<8)|b[9]),32);
+            disp->setProperty("DisplayProductID",
+                              static_cast<unsigned long long>(b[10]|(b[11]<<8)),32);
+            disp->setName("ExternalDisplay");
+            attached=disp->attach(self);
+            if (attached) {
+                disp->retain();
+                self->childDisplay=disp;
+            }
+        }
+        OSSafeReleaseNULL(obj);
+        self->release();
+        thread_terminate(current_thread());
+    }
 
     OSObject *surfaceOf(const OriginalLegacySwapRequest *request) const {
         if (!request) return nullptr;
@@ -109,15 +139,24 @@ public:
         session=staged.session; width=staged.mode.width;height=staged.mode.height;
         timing=staged.timing;dpi=staged.dpi;
         memcpy(uuid,staged.uuid,sizeof(uuid));
-        online=false;submitting=false;epoch=0;inFlight=nullptr;lastFrame=0;
+        online=false;submitting=false;epoch=0;inFlight=nullptr;lastFrame=0;childDisplay=nullptr;
         nanoseconds_to_absolutetime(1000000000000ull/staged.mode.refreshMilliHz,&interval);
         installBootDimensions(width,height);
+        setProperty("DisplayWidth",width,32);
+        setProperty("DisplayHeight",height,32);
+        setProperty("DPTimingModeId",timing,32);
         if (!installDefaultSurface(width,height) || !setProperty("external",kOSBooleanTrue)) return false;
         for (const char *key:displayKeys) {
             auto *item=staged.properties->getObject(key);
             if (!item || !setProperty(key,item)) return false;
         }
         native_legacy_hotplug_notify(this,0);
+        retain();
+        thread_t th=nullptr;
+        if (kernel_thread_start(&GaokunExternalDisplay::attachChildDisplayThread,this,&th)==KERN_SUCCESS && th)
+            thread_deallocate(th);
+        else
+            release();
         return true;
     }
     bool start(IOService *parent) override {
@@ -128,6 +167,10 @@ public:
         return true;
     }
     void stop(IOService *parent) override {
+        if (childDisplay) {
+            childDisplay->detach(this);
+            OSSafeReleaseNULL(childDisplay);
+        }
         drain();session=nullptr;
         IOMobileFramebufferLegacy::stop(parent);
     }
@@ -220,12 +263,16 @@ public:
         if (!v) return kIOReturnBadArgument;
         *v=0;return kIOReturnSuccess;
     }
-    IOReturn swapSetColorMatrix(void *,uint32_t,const void *) override {return kIOReturnUnsupported;}
+    IOReturn swapSetColorMatrix(void *,uint32_t,uint32_t) override {return kIOReturnSuccess;}
 #define LEAF(n) __attribute__((noreturn,noinline)) void opaque##n() override {native_legacy_backend_guard(n,this,__builtin_return_address(0));}
     NATIVE_LEGACY_LEAVES(LEAF)
 #undef LEAF
 };
 OSDefineMetaClassAndStructors(GaokunExternalDisplay,IOMobileFramebufferLegacy)
+
+extern "C" IOService *gaokun_external_display_allocate(void) {
+    return new GaokunExternalDisplay;
+}
 
 namespace {
 static GaokunExternalDisplay *external;
@@ -256,7 +303,10 @@ static bool stage(void *,const DpModeList &list,const DpTimingElement *els,
     return true;
 }
 static bool publish(void *,bool add) {
-    if (!add) return !external; // published for the lifetime of this boot
+    // The service is retained for the lifetime of this boot. DpExtProvider
+    // treats false as a failed withdrawal and would abort shutdown; ack the
+    // request instead (node/service removal is handled by driver teardown).
+    if (!add) return true;
     if (external) return external->sameSink(staged);
     if (!staged.properties || !staged.session || !staged.session->token()) return false;
     IOService *parent=IOService::getResourceService();

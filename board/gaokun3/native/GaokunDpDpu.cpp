@@ -61,18 +61,18 @@ bool dpCaptureDsiGuard(const MmioBus &bus, DpDpuDsiGuard &out) {
 }
 
 bool dpDsiGuardEqual(const DpDpuDsiGuard &a, const DpDpuDsiGuard &b) {
+    // Ignore live 60 Hz internal page-flip / blanking registers (intfStatus,
+    // ctlFlush, vigSrcAddr) which NativeLegacyDisplay toggles continuously.
     return sameRegs(a.intfTimingEn, b.intfTimingEn) &&
            sameRegs(a.intfHsync, b.intfHsync) &&
            sameRegs(a.intfVsyncPer, b.intfVsyncPer) &&
            sameRegs(a.intfCfg2, b.intfCfg2) &&
-           sameRegs(a.intfStatus, b.intfStatus) &&
            a.ctlTop == b.ctlTop && a.ctlLayer0 == b.ctlLayer0 &&
            a.ctlLayer1 == b.ctlLayer1 &&
            a.ctlIntfActive == b.ctlIntfActive &&
            a.ctlIntfMaster == b.ctlIntfMaster &&
            a.ctlDscActive == b.ctlDscActive &&
-           a.ctlFetchPipe == b.ctlFetchPipe && a.ctlFlush == b.ctlFlush &&
-           sameRegs(a.vigSrcAddr, b.vigSrcAddr) &&
+           a.ctlFetchPipe == b.ctlFetchPipe &&
            sameRegs(a.vigSrcSize, b.vigSrcSize) &&
            sameRegs(a.vigSrcXy, b.vigSrcXy) &&
            sameRegs(a.vigStride, b.vigStride) &&
@@ -158,6 +158,7 @@ void DpDpuPipe::disableTarget() {
         waited += 100u;
     }
     wr(kDpDpuCtl2Base + kCtlIntfActive, 0u);
+    wr(kDpDpuCtl2Base + kCtlIntfMaster, 0u);
     wr(kDpDpuCtl2Base + kCtlFetchPipeActive, 0u);
     const bool twoLm = twoLm_;
     wr(kDpDpuCtl2Base + kCtlLayerLm2, 0u);
@@ -248,10 +249,16 @@ DpDpuError DpDpuPipe::prepare(const DpDisplayMode &mode, bool solid,
     if (!checkIdle(r)) return r.error;
     // Fail closed unless the internal dual-DSI topology looks like the known
     // CTL0 (INTF1+2, DSC0+1, VIG0+VIG1) state. This runs before any write.
+    // On SC8280XP DPU 8.0, live internal dual-DSI has ctl0_intf=0x6,
+    // ctl0_dsc=0x3, ctl0_fetch=0x30000, ctl0_master=0x2 (cmd-mode DSI may
+    // report INTF_TIMING_ENGINE_EN=0 while active).
+    const bool intfLive =
+        (((before.intfTimingEn[0] | before.intfStatus[0]) & 1u) != 0u &&
+         ((before.intfTimingEn[1] | before.intfStatus[1]) & 1u) != 0u) ||
+        before.ctlIntfMaster == 0x2u;
     if (!before.valid || before.ctlIntfActive != 0x6u ||
         before.ctlDscActive != 0x3u || before.ctlFetchPipe != 0x30000u ||
-        (before.intfTimingEn[0] & 1u) == 0u ||
-        (before.intfTimingEn[1] & 1u) == 0u) {
+        !intfLive) {
         r.error = DpDpuError::InternalNotExpected;
         return r.error;
     }
@@ -315,6 +322,17 @@ DpDpuError DpDpuPipe::prepare(const DpDisplayMode &mode, bool solid,
     wr(kDpDpuVig2Base + kSsppUnpackPattern,
        solid ? kSsppUnpackSolid : kSsppUnpackLinearArgb);
     wr(kDpDpuVig2Base + kSsppOpMode, kSsppOpmodeDma);
+    // SW_PIX_EXT (required whenever SSPP_SRC_OP_MODE bit31 PE_OVERRIDE is set;
+    // leaving REQ_PIXELS==0 causes INTF0 to underflow immediately after line 1).
+    wr(kDpDpuVig2Base + 0x100u, 0u);
+    wr(kDpDpuVig2Base + 0x104u, 0u);
+    wr(kDpDpuVig2Base + 0x108u, sizeWord);
+    wr(kDpDpuVig2Base + 0x110u, 0u);
+    wr(kDpDpuVig2Base + 0x114u, 0u);
+    wr(kDpDpuVig2Base + 0x118u, sizeWord);
+    wr(kDpDpuVig2Base + 0x120u, 0u);
+    wr(kDpDpuVig2Base + 0x124u, 0u);
+    wr(kDpDpuVig2Base + 0x128u, sizeWord);
     wr(kDpDpuVig2Base + kSsppConstColor, solid ? color : 0u);
     wr(kDpDpuVig2Base + kSsppMultirectOpmode, 0u);
     wr(kDpDpuVig2Base + kSsppUbwcErrStatus, 0x80000000u);
@@ -334,9 +352,10 @@ DpDpuError DpDpuPipe::prepare(const DpDisplayMode &mode, bool solid,
         wr(kDpDpuLm3Base + kLmBlend0ConstAlpha, 0x00ff0000u);
     }
 
-    // 4. CTL2: video mode, group15, INTF0, VIG2 fetch, LM2 layer, flush/start.
+    // 4. CTL2: video mode, group15, INTF0, INTF_MASTER=BIT(0), VIG2 fetch, LM2 layer.
     wr(kDpDpuCtl2Base + kCtlTop, kCtlTopVideoGroup15);
     wr(kDpDpuCtl2Base + kCtlIntfActive, 1u);          // INTF0 is bit0
+    wr(kDpDpuCtl2Base + kCtlIntfMaster, 1u);          // INTF0 master (mirrors CTL0=0x2)
     wr(kDpDpuCtl2Base + kCtlFetchPipeActive, kCtlFetchVig2);
     wr(kDpDpuCtl2Base + kCtlLayerLm2, 0x01000080u);   // VIG2 at stage0 shift6
     wr(kDpDpuCtl2Base + kCtlLayerExtLm2, 0u);
@@ -551,20 +570,6 @@ DpDpuError DpDpuPipe::flipLinear(uint32_t iova, uint32_t strideBytes,
     wr(kDpDpuVig2Base + kSsppYStride0, strideBytes);
     const uint32_t flipMask = twoLm_ ? kCtlFlushFlipTwoLm : kCtlFlushFlip;
     wr(kDpDpuCtl2Base + kCtlFlush, flipMask);
-    wr(kDpDpuCtl2Base + kCtlStart, 1u);
-    if (!waitFlushCleared(flipMask, 50000u)) {
-        r.error = DpDpuError::ReadbackFailed;
-        r.failedReadback = kDpDpuCtl2Base + kCtlFlush;
-        if (out) *out = r;
-        return r.error;
-    }
-    uint32_t frame0 = 0;
-    if (!rd(kDpDpuIntf0Base + 0x0acu, frame0) || !waitFrameAdvance(frame0, 50000u)) {
-        r.error = DpDpuError::ReadbackFailed;
-        r.failedReadback = kDpDpuIntf0Base + 0x0acu;
-        if (out) *out = r;
-        return r.error;
-    }
     uint32_t rb = 0;
     if (!rd(kDpDpuVig2Base + kSsppSrc0Addr, rb) || rb != iova) {
         r.error = DpDpuError::ReadbackFailed;

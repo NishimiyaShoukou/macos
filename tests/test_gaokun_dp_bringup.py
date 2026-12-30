@@ -1367,7 +1367,7 @@ static void testDpu() {
     CHECK_EQ(r.regs[kDpDpuLm2Base + kLmBlend0ConstAlpha], 0x00ff0000u);
     CHECK_EQ(r.regs[kDpDpuCtl2Base + kCtlTop], 0xf0000000u);
     CHECK_EQ(r.regs[kDpDpuCtl2Base + kCtlIntfActive], 1u);
-    CHECK(r.regs.find(kDpDpuCtl2Base + kCtlIntfMaster) == r.regs.end()); // solo: never written
+    CHECK_EQ(r.regs[kDpDpuCtl2Base + kCtlIntfMaster], 1u); // solo INTF0 master
     CHECK_EQ(r.regs[kDpDpuCtl2Base + kCtlFetchPipeActive], kCtlFetchVig2);
     CHECK_EQ(r.regs[kDpDpuCtl2Base + kCtlLayerLm2], 0x01000080u);
     CHECK_EQ(r.regs[kDpDpuCtl2Base + kCtlIntfFlush], 1u);
@@ -1407,13 +1407,20 @@ static void testDpu() {
     CHECK_EQ((int)dpu.flipLinear(0u, 4096u), (int)DpDpuError::BufferInvalid);
     CHECK_EQ((int)dpu.stop(), (int)DpDpuError::Ok);
 
-    // 2-LM path: 1080p60 uses LM2+LM3 halves, MERGE_3D_1 and the combined
-    // flush mask; a single VIG2 still sources the full 1920x1080 frame.
+    // 2-LM path: live HKC 2560x1440@60 uses LM2+LM3 halves, MERGE_3D_1 and
+    // the combined flush mask; a single VIG2 sources the full 2560x1440
+    // frame. (1080p now fits the DPU's 2560-max-mixer single-LM path.)
+    DpDisplayMode m2lm{};
+    m2lm.width=2560u; m2lm.height=1440u;
+    m2lm.hFrontPorch=48u; m2lm.hSyncWidth=32u; m2lm.hBackPorch=80u; m2lm.hTotal=2720u;
+    m2lm.vFrontPorch=3u; m2lm.vSyncWidth=5u; m2lm.vBackPorch=33u; m2lm.vTotal=1481u;
+    m2lm.pixelClockKHz=241700u; m2lm.refreshMilliHz=60000u;
+    m2lm.hSyncPositive=true; m2lm.vSyncPositive=true;
     for (uint32_t addr : {0x0ae3525cu, 0x0ae47000u, 0x0ae48000u}) {
         MockRegs bad; seedDsiState(bad);
         bad.regs[addr] = 0xffffffffu;
         DpDpuPipe pipe(bad.bus());
-        CHECK(pipe.prepareSolid(dpMode1080p60(), 0xff112233u) == DpDpuError::BusReadInvalid);
+        CHECK(pipe.prepareSolid(m2lm, 0xff112233u) == DpDpuError::BusReadInvalid);
         CHECK(bad.writes.empty());
     }
     static_assert(kDpDpuCtl2Base == 0x0ae18000u, "SC8280XP CTL2");
@@ -1427,18 +1434,18 @@ static void testDpu() {
     r2.regs[0x0ae48000u] = 0x20000000u;
     DpDpuPipe d2(bus2);
     DpDpuResult r2res;
-    CHECK_EQ((int)d2.startSolid(dpMode1080p60(), 0xffffffffu, &r2res),
+    CHECK_EQ((int)d2.startSolid(m2lm, 0xffffffffu, &r2res),
              (int)DpDpuError::Ok);
     CHECK(r2res.active && r2res.twoLm && r2res.guardOk);
-    CHECK_EQ(r2.regs[kDpDpuVig2Base + kSsppSrcSize], (1080u << 16) | 1920u);
-    CHECK_EQ(r2.regs[kDpDpuLm2Base + kLmOutSize], (1080u << 16) | 960u);
-    CHECK_EQ(r2.regs[kDpDpuLm3Base + kLmOutSize], (1080u << 16) | 960u);
+    CHECK_EQ(r2.regs[kDpDpuVig2Base + kSsppSrcSize], (1440u << 16) | 2560u);
+    CHECK_EQ(r2.regs[kDpDpuLm2Base + kLmOutSize], (1440u << 16) | 1280u);
+    CHECK_EQ(r2.regs[kDpDpuLm3Base + kLmOutSize], (1440u << 16) | 1280u);
     CHECK_EQ(r2.regs[kDpDpuLm3Base + 0x000u], 0x80000002u);
     CHECK_EQ(r2.regs[kDpDpuCtl2Base + kCtlLayerLm2], 0x01000080u);
     CHECK_EQ(r2.regs[kDpDpuCtl2Base + kCtlLayerLm3], 0x01000080u);
     CHECK_EQ(r2.regs[kDpDpuCtl2Base + kCtlMerge3dActive], 2u);
     CHECK_EQ(r2.regs[kDpDpuMerge3d1Base + 0x004u], 3u);
-    CHECK_EQ(r2.regs[kDpDpuIntf0Base + kIntfHsyncCtl], (2200u << 16) | 44u);
+    CHECK_EQ(r2.regs[kDpDpuIntf0Base + kIntfHsyncCtl], (2720u << 16) | 32u);
     bool sawMergedFlush = false;
     for (auto &w : r2.writes)
         if (w.first == kDpDpuCtl2Base + kCtlFlush && w.second == 0x80820304u)
@@ -1454,9 +1461,9 @@ static void testDpu() {
     CHECK_EQ(r2.regs[kDpDpuCtl2Base + kCtlLayerLm3], 0u);
     // 2-LM flip uses the merge3d bit in the pending flush mask.
     DpDpuResult fl2;
-    CHECK_EQ((int)d2.startLinear(dpMode1080p60(), 0xc7200000u, 7680u),
+    CHECK_EQ((int)d2.startLinear(m2lm, 0xc7200000u, 10240u),
              (int)DpDpuError::Ok);
-    CHECK_EQ((int)d2.flipLinear(0xc7300000u, 7680u, &fl2), (int)DpDpuError::Ok);
+    CHECK_EQ((int)d2.flipLinear(0xc7300000u, 10240u, &fl2), (int)DpDpuError::Ok);
     bool sawMergedFlip = false;
     for (auto &w : r2.writes)
         if (w.first == kDpDpuCtl2Base + kCtlFlush && w.second == 0x00820304u)
@@ -2872,10 +2879,11 @@ static void testGlue() {
     CHECK(glue.linkResult().trainedRateKbps == glue.trainedRateKbps());
     CHECK(glue.streamResult().videoSent);
     CHECK(glue.videoActive());
-    CHECK(glue.dpuResult().active && glue.dpuResult().twoLm);
+    CHECK(glue.dpuResult().active && !glue.dpuResult().twoLm);
     CHECK(glue.dpuResult().guardOk);
-    CHECK_EQ(f.dpu.regs[kDpDpuLm3Base + kLmOutSize], (1080u << 16) | 960u);
-    CHECK_EQ(f.dpu.regs[kDpDpuCtl2Base + kCtlMerge3dActive], 2u);
+    CHECK_EQ(f.dpu.regs[kDpDpuLm2Base + kLmOutSize], (1080u << 16) | 1920u);
+    CHECK_EQ(f.dpu.regs[kDpDpuLm3Base + kLmOutSize], 0u);
+    CHECK_EQ(f.dpu.regs[kDpDpuCtl2Base + kCtlMerge3dActive], 0u);
     CHECK_EQ(ev.nodeOn, 1); CHECK_EQ(ev.hot1, 1);
     CHECK_EQ(session.provider().registration().refFb(), 2u);
     // The TX pattern was cleared at stream/program time (not before).
@@ -2935,7 +2943,9 @@ static void testDesktopGlue() {
         CHECK(glue.desktopActive()); CHECK(glue.videoActive());
         CHECK_EQ(go.owner,kDpOwnerValue);
         CHECK(glue.linkTrained());
-        CHECK_EQ(glue.dpuResult().twoLm,true);
+        CHECK_EQ(glue.dpuResult().twoLm,false);
+        CHECK_EQ(f.dpu.regs[kDpDpuLm2Base + kLmOutSize], (1080u << 16) | 1920u);
+        CHECK_EQ(f.dpu.regs[kDpDpuCtl2Base + kCtlMerge3dActive], 0u);
         CHECK(glue.streamResult().videoSent);
         CHECK(desk.connect(edid,0,x,y,&ok,sync));
         const uint32_t token=desk.token();
@@ -3210,7 +3220,7 @@ static void testExtController() {
     CHECK_EQ(ext.caps().maxLinkRateKbps, 8100000u);
     CHECK_EQ(go.owner, kDpOwnerValue);
     CHECK(glue.videoActive());
-    CHECK(glue.dpuResult().twoLm);
+    CHECK(!glue.dpuResult().twoLm);
     CHECK_EQ(ev.nodeOn, 1); CHECK_EQ(ev.hot1, 1);
     CHECK_EQ(session.provider().registration().refFb(), 2u);
     CHECK_EQ(ext.hotplug().connectCount(), 1u);

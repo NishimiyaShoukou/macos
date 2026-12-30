@@ -8,6 +8,7 @@
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
+#include <kern/clock.h>
 #include <kern/thread.h>
 #include <pexpert/pexpert.h>
 #include <sys/errno.h>
@@ -38,6 +39,9 @@ static void dpTrainStep(unsigned step,const char *name) {
 #include "GaokunDpStream.cpp"
 #include "GaokunDpDpu.h"
 #include "GaokunDpDpu.cpp"
+#include "GaokunDpProvider.h"
+#include "GaokunDpProvider.cpp"
+#include "GaokunDpDesktop.h"
 
 namespace {
 
@@ -142,7 +146,7 @@ static uint32_t gDpSwitchEnabled = 0;
 static uint32_t gDpCommand=0, gDpAuxPassed=0, gDpPhase=0;
 static unsigned dpMode(unsigned r) {
     const auto token=__atomic_load_n(&gDpCommand,__ATOMIC_ACQUIRE);
-    return r && (token>>10)==(r>>10) ? token&3u : 0u;
+    return r && (token>>10)==(r>>10) ? token&7u : 0u;
 }
 static void dpPhase(unsigned id, const char *name) {
     __atomic_store_n(&gDpPhase,id,__ATOMIC_RELEASE);
@@ -302,7 +306,7 @@ static void dpProbeThread(void *, wait_result_t) {
 
     const unsigned modeBg=dpMode(gDpPendingRoute);
     GaokunDp::DpProbeRequest req{};
-    req.bootArgValue = (modeBg >= 1u && modeBg <= 3u) ? 1u : 0u;
+    req.bootArgValue = (modeBg >= 1u && modeBg <= 4u) ? 1u : 0u;
     req.ec = gDpPendingEc;
     req.usb3Owned = dpUsbBusy();
     if (!dpStillConnected(req.ec) || !req.bootArgValue) {
@@ -362,8 +366,8 @@ static void dpProbeThread(void *, wait_result_t) {
         const uint32_t probeEnd = pos;
         appendFmt(reportBuf, reportCap, pos, "mode_bg=%u\n", modeBg);
 
-        // Only mode 3 needs DPU access, after a successful preflight.
-        if (modeBg == 3u && res.status == GaokunDp::DpProbeStatus::Ok && dpStillConnected(req.ec)) {
+        // Only mode 3/4 needs DPU access, after a successful preflight.
+        if (modeBg >= 3u && res.status == GaokunDp::DpProbeStatus::Ok && dpStillConnected(req.ec)) {
             GaokunDp::DpDpuDsiGuard dg{};
             const bool dgOk = GaokunDp::dpCaptureDsiGuard(bus, dg);
             const uint32_t ctl1Act = bus.read32(bus.ctx, GaokunDp::kDpDpuCtl1Base + GaokunDp::kCtlIntfActive);
@@ -546,19 +550,228 @@ static void dpProbeThread(void *, wait_result_t) {
                     if (pixOk) stream.stop();
                     if (!dpUsbBusy()) hw.resetLink();
                     return started;
-                } else {
-                    // M2B: DPU CTL2/VIG2/LM2/PP2 -> INTF0 1024x768@60Hz solid emerald green
-                    const GaokunDp::DpDisplayMode mode = GaokunDp::dpMode1024x768p60();
-                    GaokunDp::DpDpuPipe dpu(bus);
+                } else if (modeBg == 4u) {
+                    // M3B: Native macOS WindowServer Dual-Display (/arm-io/dispext0)!
+                    // 800x600@60Hz DMT double-buffered inside the proven identity-mapped
+                    // UEFI Display Carveout tail (0xc8180000 + 0xc8380000 < 0xc8600000).
+                    GaokunDp::DpDisplayMode mode{};
+                    mode.width = 800u; mode.height = 600u;
+                    mode.hFrontPorch = 40u; mode.hSyncWidth = 128u; mode.hBackPorch = 88u;
+                    mode.hTotal = 1056u;
+                    mode.vFrontPorch = 1u; mode.vSyncWidth = 4u; mode.vBackPorch = 23u;
+                    mode.vTotal = 628u;
+                    mode.pixelClockKHz = 40000u;
+                    mode.refreshMilliHz = 60317u;
+                    mode.modeId = GaokunDp::dpModeId(800u, 600u, 60317u);
+                    mode.hSyncPositive = true;
+                    mode.vSyncPositive = true;
+                    mode.preferred = true;
+
+                    constexpr uint32_t kSlotCap = 0x200000u; // 2 MiB per slot
+                    constexpr uint32_t kFrontIova = 0xc8180000u;
+                    constexpr uint32_t kBackIova  = 0xc8380000u;
+                    constexpr uint32_t kStride    = 800u * 4u; // 3200 bytes
+
+                    static KernelDpBus *sLiveBus = nullptr;
+                    sLiveBus = &kbus;
+                    GaokunDp::MmioBus fwdBus{
+                        nullptr,
+                        [](void *, uint32_t addr) -> uint32_t {
+                            return sLiveBus ? KernelDpBus::sRead32(sLiveBus, addr) : GaokunDp::kMmioReadInvalid;
+                        },
+                        [](void *, uint32_t addr, uint32_t val) {
+                            if (sLiveBus) KernelDpBus::sWrite32(sLiveBus, addr, val);
+                        },
+                        &KernelDpBus::sDelayUs
+                    };
+                    static GaokunDp::DpDpuPipe *sDesktopPipe = nullptr;
+                    if (!sDesktopPipe) sDesktopPipe = new GaokunDp::DpDpuPipe(fwdBus);
+                    GaokunDp::DpDpuPipe &dpu = *sDesktopPipe;
+
+                    auto *frontMem = IODeviceMemory::withRange(kFrontIova, kSlotCap);
+                    auto *backMem  = IODeviceMemory::withRange(kBackIova,  kSlotCap);
+                    IOMemoryMap *frontMap = frontMem ? frontMem->map(kIOMapAnywhere | kIOMapWriteCombineCache) : nullptr;
+                    IOMemoryMap *backMap  = backMem  ? backMem->map(kIOMapAnywhere | kIOMapWriteCombineCache)  : nullptr;
+                    if (frontMem) frontMem->release();
+                    if (backMem)  backMem->release();
+
+                    const bool mapsOk = frontMap && backMap &&
+                        frontMap->getVirtualAddress() && backMap->getVirtualAddress() &&
+                        frontMap->getLength() >= kSlotCap && backMap->getLength() >= kSlotCap;
+
+                    if (mapsOk) {
+                        auto *fcpu = reinterpret_cast<uint8_t *>(frontMap->getVirtualAddress());
+                        auto *bcpu = reinterpret_cast<uint8_t *>(backMap->getVirtualAddress());
+                        GaokunDp::dpFillTestPattern(fcpu, 800u, 600u, kStride, GaokunDp::DpTestPattern::ColorBars8);
+                        GaokunDp::dpFillTestPattern(bcpu, 800u, 600u, kStride, GaokunDp::DpTestPattern::ColorBars8);
+                        __asm__ volatile("dsb sy" ::: "memory");
+                    }
+
                     GaokunDp::DpDpuResult dprep{}, dkick{};
-                    const auto perr = dpu.prepareSolid(mode, 0xff00cc44u, &dprep);
+                    dpPhase(83,"m3b-dpu-prep");
+                    const auto perr = mapsOk
+                        ? dpu.prepareLinear(mode, kFrontIova, kStride, &dprep)
+                        : GaokunDp::DpDpuError::BufferInvalid;
                     GaokunDp::DpStream stream(bus, GaokunDp::kDpPortC0, hw.ctrl());
                     GaokunDp::DpStreamResult sres{};
                     auto serr = GaokunDp::DpStreamError::BadMode;
                     auto kerr = GaokunDp::DpDpuError::NotActive;
                     if (perr == GaokunDp::DpDpuError::Ok) {
+                        dpPhase(84,"m3b-stream");
                         serr = stream.program(mode, lres.trainedRateKbps, lres.trainedLanes, &sres);
                         if (serr == GaokunDp::DpStreamError::Ok) {
+                            dpPhase(85,"m3b-kick");
+                            kerr = dpu.kickoff(&dkick);
+                        }
+                    }
+
+                    bool connected = false;
+                    uint32_t vsyncTicks = 0, vsyncOk = 0;
+                    static GaokunDp::DpDesktop *sDesktop = nullptr;
+                    if (kerr == GaokunDp::DpDpuError::Ok && dpStillConnected(req.ec)) {
+                        auto readyFn = [](void *, void *surface) -> bool {
+                            return surface != nullptr;
+                        };
+                        auto syncFn = [](void *, const GaokunDp::DpScanSlot &, size_t) -> bool {
+                            __asm__ volatile("dsb sy" ::: "memory");
+                            return true;
+                        };
+                        GaokunDp::DpDisplayLimits limits{};
+                        limits.maxWidth = 2560u; limits.maxHeight = 1440u;
+                        if (!sDesktop) {
+                            sDesktop = new GaokunDp::DpDesktop(dpu, GaokunDp::nativeDesktopHooks(nullptr, readyFn), limits);
+                        }
+                        // Build single-mode EDID view matching the programmed 800x600@60Hz
+                        // timing while preserving the real sink's raw EDID & identity.
+                        GaokunDp::DpEdidReadResult synthEdid = res.edid;
+                        GaokunDp::DpVideoMode vm{};
+                        vm.pixelClockKHz = mode.pixelClockKHz;
+                        vm.hActive = mode.width; vm.hBlank = mode.hTotal - mode.width;
+                        vm.hFrontPorch = mode.hFrontPorch; vm.hSyncWidth = mode.hSyncWidth;
+                        vm.hBackPorch = mode.hBackPorch; vm.hTotal = mode.hTotal;
+                        vm.vActive = mode.height; vm.vBlank = mode.vTotal - mode.height;
+                        vm.vFrontPorch = mode.vFrontPorch; vm.vSyncWidth = mode.vSyncWidth;
+                        vm.vBackPorch = mode.vBackPorch; vm.vTotal = mode.vTotal;
+                        vm.refreshMilliHz = mode.refreshMilliHz; vm.refreshHz = 60u;
+                        vm.hSyncPositive = true; vm.vSyncPositive = true;
+                        synthEdid.info.modes[0] = vm;
+                        synthEdid.info.preferredMode = vm;
+                        synthEdid.info.modeCount = 1u;
+                        synthEdid.info.preferredModeIndex = 0u;
+                        synthEdid.info.hasPreferredMode = true;
+                        synthEdid.info.valid = true;
+
+                        GaokunDp::NativeDesktopInput inp{};
+                        inp.edid = &synthEdid;
+                        inp.index = 0u;
+                        inp.front = { reinterpret_cast<uint8_t *>(frontMap->getVirtualAddress()), kSlotCap, kFrontIova, kStride };
+                        inp.back  = { reinterpret_cast<uint8_t *>(backMap->getVirtualAddress()),  kSlotCap, kBackIova,  kStride };
+                        inp.ctx = nullptr;
+                        inp.sync = syncFn;
+
+                        dpPhase(86,"m3b-connect");
+                        connected = sDesktop && GaokunDp::nativeDesktopConnect(*sDesktop, inp);
+                        const uint32_t tok = (connected && sDesktop) ? sDesktop->token() : 0u;
+                        IOLog("GK3DP-M3B: connect=%u tok=%u maps=%u prep=%s stream=%s kick=%s\n",
+                              unsigned(connected), tok, unsigned(mapsOk),
+                              GaokunDp::dpDpuErrorName(perr), GaokunDp::dpStreamErrorName(serr),
+                              GaokunDp::dpDpuErrorName(kerr));
+
+                        const uint32_t before = pos;
+                        appendFmt(reportBuf, reportCap, pos,
+                                  "m3b_desktop=connect:%u tok:%u maps:%u prep:%s stream:%s kick:%s\n",
+                                  unsigned(connected), tok, unsigned(mapsOk),
+                                  GaokunDp::dpDpuErrorName(perr), GaokunDp::dpStreamErrorName(serr),
+                                  GaokunDp::dpDpuErrorName(kerr));
+                        dpPublish(reportBuf);
+                        pos = before;
+                        reportBuf[pos] = 0;
+
+                        if (connected && tok) {
+                            dpPhase(9,"m3b-live");
+                            uint32_t lastFc = bus.read32(bus.ctx, GaokunDp::kDpDpuIntf0Base + 0x0acu);
+                            uint32_t hpdLowTicks = 0;
+                            uint32_t pollIter = 0;
+                            for (;;) {
+                                IOSleep(2);
+                                const uint32_t fc = bus.read32(bus.ctx, GaokunDp::kDpDpuIntf0Base + 0x0acu);
+                                if (fc != GaokunDp::kMmioReadInvalid && fc != lastFc) {
+                                    lastFc = fc;
+                                    ++vsyncTicks;
+                                    const uint64_t absT = mach_absolute_time();
+                                    const uint64_t contT = mach_continuous_time();
+                                    if (GaokunDp::nativeDesktopFrame(tok, absT, contT)) ++vsyncOk;
+                                }
+                                if ((++pollIter & 0x7fu) == 0u) { // every ~256 ms
+                                    const uint32_t cur = __atomic_load_n(&gDpLatest, __ATOMIC_ACQUIRE);
+                                    const unsigned curMux = (cur >> 2) & 3u;
+                                    const unsigned curHpd = (cur >> 8) & 1u;
+                                    const unsigned curCc = cur & 3u;
+                                    if (curMux != 2u || curCc != req.ec.cc || !dpMode(gDpPendingRoute)) break;
+                                    if (curHpd == 0u) {
+                                        if (++hpdLowTicks >= 6u) break;
+                                    } else {
+                                        hpdLowTicks = 0u;
+                                    }
+                                }
+                            }
+                        } else {
+                            waitDisconnect();
+                        }
+                    }
+
+                    appendFmt(reportBuf, reportCap, pos,
+                              "m3b_end=connect:%u vsync:%u/%u prep:%s stream:%s kick:%s\n",
+                              unsigned(connected), vsyncOk, vsyncTicks,
+                              GaokunDp::dpDpuErrorName(perr), GaokunDp::dpStreamErrorName(serr),
+                              GaokunDp::dpDpuErrorName(kerr));
+                    if (connected) {
+                        stopOk = GaokunDp::nativeDesktopStopFetch();
+                    } else {
+                        stopOk = dpu.stop() == GaokunDp::DpDpuError::Ok;
+                    }
+                    if (serr == GaokunDp::DpStreamError::Ok) stream.pushIdle();
+                    if (perr == GaokunDp::DpDpuError::Ok) stream.stop();
+                    if (!dpUsbBusy()) hw.resetLink();
+                    if (connected) GaokunDp::nativeDesktopFinishDisconnect();
+                    sLiveBus = nullptr;
+                    OSSafeReleaseNULL(frontMap);
+                    OSSafeReleaseNULL(backMap);
+                    return connected;
+                } else {
+                    // M3A: DPU CTL2/VIG2/LM2/PP2 -> INTF0 1280x720@60Hz linear BGRA
+                    // 8-bar color bars fetched by VIG2 DMA from carveout tail 0xc8180000
+                    // (internal UBWC double-buffer ends at 0xc8168000; carveout ends 0xc8600000).
+                    const GaokunDp::DpDisplayMode mode = GaokunDp::dpMode720p60();
+                    constexpr uint32_t kExtBufIova = 0xc8180000u;
+                    constexpr uint32_t kExtStride = 1280u * 4u;
+                    constexpr uint32_t kExtBytes = kExtStride * 720u; // 3,686,400 = 0x384000
+                    auto *fbMem = IODeviceMemory::withRange(kExtBufIova, kExtBytes);
+                    IOMemoryMap *fbMap = fbMem ? fbMem->map(kIOMapAnywhere | kIOMapWriteCombineCache) : nullptr;
+                    if (fbMem) fbMem->release();
+                    uint32_t filled = 0;
+                    if (fbMap && fbMap->getVirtualAddress() && fbMap->getLength() >= kExtBytes) {
+                        auto *dst = reinterpret_cast<uint8_t *>(fbMap->getVirtualAddress());
+                        filled = GaokunDp::dpFillTestPattern(dst, 1280u, 720u, kExtStride,
+                                                             GaokunDp::DpTestPattern::ColorBars8);
+                        __asm__ volatile("dsb sy" ::: "memory");
+                    }
+                    OSSafeReleaseNULL(fbMap);
+                    GaokunDp::DpDpuPipe dpu(bus);
+                    GaokunDp::DpDpuResult dprep{}, dkick{};
+                    dpPhase(83,"dpu-prep");
+                    const auto perr = (filled == kExtBytes)
+                        ? dpu.prepareLinear(mode, kExtBufIova, kExtStride, &dprep)
+                        : dpu.prepareSolid(mode, 0xff00cc44u, &dprep);
+                    GaokunDp::DpStream stream(bus, GaokunDp::kDpPortC0, hw.ctrl());
+                    GaokunDp::DpStreamResult sres{};
+                    auto serr = GaokunDp::DpStreamError::BadMode;
+                    auto kerr = GaokunDp::DpDpuError::NotActive;
+                    if (perr == GaokunDp::DpDpuError::Ok) {
+                        dpPhase(84,"dpu-stream");
+                        serr = stream.program(mode, lres.trainedRateKbps, lres.trainedLanes, &sres);
+                        if (serr == GaokunDp::DpStreamError::Ok) {
+                            dpPhase(85,"dpu-kick");
                             kerr = dpu.kickoff(&dkick);
                         }
                     }
@@ -567,7 +780,8 @@ static void dpProbeThread(void *, wait_result_t) {
                     const uint32_t intf1Fc = bus.read32(bus.ctx, GaokunDp::kDpDpuIntf1Base + 0x0acu);
                     const uint32_t intf2Fc = bus.read32(bus.ctx, GaokunDp::kDpDpuIntf2Base + 0x0acu);
                     appendFmt(reportBuf, reportCap, pos,
-                              "m2b_dpu=prep:%s stream:%s kick:%s guard:%u fail_rb:0x%x fc:%u/%u/%u\n",
+                              "m2b_dpu=linear:%u iova:0x%x prep:%s stream:%s kick:%s guard:%u fail_rb:0x%x fc:%u/%u/%u\n",
+                              (filled == kExtBytes) ? 1u : 0u, kExtBufIova,
                               GaokunDp::dpDpuErrorName(perr), GaokunDp::dpStreamErrorName(serr),
                               GaokunDp::dpDpuErrorName(kerr), dkick.guardOk ? 1u : 0u,
                               dkick.failedReadback, intf0Fc, intf1Fc, intf2Fc);
@@ -678,8 +892,8 @@ static int dpRequest(unsigned mode) {
     const auto r=__atomic_load_n(&gDpLatest,__ATOMIC_ACQUIRE);
     if (!mode) { __atomic_store_n(&gDpCommand,0u,__ATOMIC_RELEASE); return 0; }
     unsigned bg=0;
-    if (mode>3 || !PE_parse_boot_argn(GaokunDp::kDpProbeBootArg,&bg,sizeof(bg)) ||
-        bg<mode || bg>3) return EINVAL;
+    if (mode>4 || !PE_parse_boot_argn(GaokunDp::kDpProbeBootArg,&bg,sizeof(bg)) ||
+        bg<1 || bg>3 || (mode<=3 && bg<mode) || (mode==4 && bg<3)) return EINVAL;
     if ((r&3u)>1 || ((r>>2)&3u)!=2 || !(r&0x100u)) return ENXIO;
     const auto lane=__atomic_load_n(&gDpLane,__ATOMIC_ACQUIRE);
     if (lane==kLaneFault || lane==kLaneUsbPreparing || lane==kLaneVideo ||
@@ -704,7 +918,7 @@ static int sysctlDpRun SYSCTL_HANDLER_ARGS {
     return err?err:dpRequest(v);
 }
 SYSCTL_PROC(_kern, OID_AUTO, gaokun_dp_run, CTLTYPE_INT | CTLFLAG_RW,
-            nullptr,0,sysctlDpRun,"I","DP manual 0 cancel 1 AUX 2 TPG 3 DPU");
+            nullptr,0,sysctlDpRun,"I","DP manual 0 cancel 1 AUX 2 TPG 3 DPU 4 Desktop");
 static int sysctlDpSwitch SYSCTL_HANDLER_ARGS {
     (void)oidp; (void)arg1; (void)arg2;
     char msg[256] = {};
@@ -712,7 +926,7 @@ static int sysctlDpSwitch SYSCTL_HANDLER_ARGS {
     const char *name=lane==kLaneUsb?"usb":lane==kLaneVideo?"dp":
         lane==kLaneUsbPreparing?"transition":lane==kLaneIdle?"idle":"fault";
     const auto r=__atomic_load_n(&gDpLatest,__ATOMIC_ACQUIRE);
-    snprintf(msg,sizeof(msg),"R7 step=%u mode=%u phase=%u mux=%u hpd=%u aux_ok=%u enabled=%u lane=%s parked=%u route=%u parks=%u resumes=%u errors=%u\n",
+    snprintf(msg,sizeof(msg),"R12 step=%u mode=%u phase=%u mux=%u hpd=%u aux_ok=%u enabled=%u lane=%s parked=%u route=%u parks=%u resumes=%u errors=%u\n",
              __atomic_load_n(&gDpSubstep,__ATOMIC_ACQUIRE),dpMode(r),__atomic_load_n(&gDpPhase,__ATOMIC_ACQUIRE),(r>>2)&3u,(r>>8)&1u,
              unsigned(r && __atomic_load_n(&gDpAuxPassed,__ATOMIC_ACQUIRE)==r),
              __atomic_load_n(&gDpSwitchEnabled,__ATOMIC_ACQUIRE),name,
