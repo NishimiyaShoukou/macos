@@ -126,6 +126,7 @@ extern "C" OSObject *native_legacy_ioav_color(uint32_t,uint32_t,uint32_t,uint32_
     return OSObject::withCapacity(0);
 }
 #include "GaokunDpScanout.h"
+#include "GaokunDpDesktop.h"
 #include "GaokunDpSbu.h"
 #include "GaokunDpSession.h"
 #include "GaokunDpStream.h"
@@ -343,6 +344,7 @@ struct PhyCapture {
     std::vector<uint8_t> patterns;
     std::vector<std::pair<uint8_t, uint8_t>> swings;
     bool failConfigure = false;
+    int failPatternCalls = 0; // fail this many non-zero TPS arm calls first
 };
 
 static bool capConfigure(void *ctx, uint32_t rate, uint8_t lanes, bool enhanced, bool ssc) {
@@ -355,6 +357,10 @@ static bool capConfigure(void *ctx, uint32_t rate, uint8_t lanes, bool enhanced,
 static bool capPattern(void *ctx, uint8_t pattern) {
     auto *c = static_cast<PhyCapture *>(ctx);
     ++c->patternCalls; c->patterns.push_back(pattern);
+    if (pattern != 0u && c->failPatternCalls > 0) {
+        --c->failPatternCalls;
+        return false;
+    }
     return true;
 }
 static bool capSwing(void *ctx, uint8_t v, uint8_t p) {
@@ -586,6 +592,28 @@ static void testLinkFailures() {
         DpLinkResult out;
         CHECK_EQ((int)train(s, c, cfg, out), (int)DpLinkError::ConfigureLinkFailed);
         CHECK_EQ(out.attempts, 1u);
+    }
+    {
+        // Transient TPS arm failure: one controller retry recovers.
+        MockLinkSink s; PhyCapture c; c.failPatternCalls = 1;
+        DpLinkConfig cfg; cfg.shortTrainingDelays = true;
+        DpLinkResult out;
+        CHECK_EQ((int)train(s, c, cfg, out), (int)DpLinkError::Ok);
+        CHECK_EQ(out.attempts, 1u);
+        CHECK_EQ(out.patternRetries, 1u);
+        CHECK_EQ(out.configureCount, 1u);
+        CHECK_EQ(s.dpcd[kDpcdTrainingPatternSet] & 0x0f, 0u);
+    }
+    {
+        // Persistent TPS1 arm failure: bounded to 3 tries, terminal error.
+        MockLinkSink s; PhyCapture c; c.failPatternCalls = 99;
+        DpLinkConfig cfg; cfg.shortTrainingDelays = true;
+        DpLinkResult out;
+        CHECK_EQ((int)train(s, c, cfg, out), (int)DpLinkError::TrainingPatternFailed);
+        CHECK_EQ(out.patternRetries, 2u);
+        CHECK_EQ(out.attempts, 1u);
+        CHECK_EQ(c.resetCalls, 1);
+        CHECK_EQ(c.failPatternCalls, 96);
     }
     {
         // Bad caps/config.
@@ -2142,6 +2170,57 @@ static void testNativeScanout() {
     provider.shutdown();CHECK_EQ(ev.nodeOff,1);
 }
 
+static bool deskStage(void *ctx,const DpModeList &m,const DpTimingElement *els,
+                      uint8_t n,const char *uuid,const DpEdidReadResult *edid) {
+    return beProps(ctx,m,els,n,uuid,edid);
+}
+static bool deskPublish(void *ctx,bool add) { return beNode(ctx,add); }
+static void deskNotify(void *ctx,bool connected) { beHot(ctx,connected); }
+static bool deskReadyHook(void *,void *) { return true; }
+
+static void testDesktop() {
+    std::printf("[DpDesktop: connect / present / vsync / stop lifecycle]\n");
+    BridgeEvents ev;
+    DesktopHooks h{};
+    h.ctx=&ev; h.stage=&deskStage; h.publish=&deskPublish;
+    h.notify=&deskNotify; h.ready=&deskReadyHook;
+    DpDisplayLimits lim; lim.maxWidth=1920; lim.maxHeight=1080;
+    lim.linkRateKbps=kDpRateHbr2Kbps; lim.lanes=4;
+    MockRegs regs; seedDsiState(regs); DpDpuPipe pipe(regs.bus());
+    const DpEdidReadResult edid=makeEdid2();
+    DpDesktop desk(pipe,h,lim);
+    const unsigned stride=7680,n=stride*1080;
+    std::vector<uint8_t> a(n),b(n),src(n,0x37);
+    DpScanSlot x{a.data(),n,0xc7000000u,stride},y{b.data(),n,0xc8000000u,stride};
+    bool ok=true;
+    auto sync=[](void *ctx,const DpScanSlot&,size_t){return *static_cast<bool*>(ctx);};
+    CHECK_EQ(pipe.startLinear(dpMode1080p60(),x.iova,stride),DpDpuError::Ok);
+    CHECK(desk.connect(edid,0,x,y,&ok,sync));
+    const uint32_t token=desk.token();
+    CHECK(token!=0);
+    CHECK_EQ(ev.props,1); CHECK_EQ(ev.nodeOn,1); CHECK_EQ(ev.hot1,1);
+    CHECK(desk.ready(&ok)); CHECK(!desk.pending());
+    CHECK(!desk.present(0,&ok,stride,src.data(),src.size(),10));
+    CHECK(!desk.present(token,&ok,stride,src.data(),src.size(),0)); // stamp=0
+    CHECK(desk.present(token,&ok,stride,src.data(),src.size(),10));
+    CHECK(desk.pending()); CHECK(!desk.ready(&ok));
+    CHECK(!desk.frame(token,10)); // must be > lastSubmit
+    CHECK(!desk.frame(token+1,11));
+    CHECK(desk.frame(token,11));
+    CHECK(!desk.pending()); CHECK(desk.ready(&ok));
+    CHECK(desk.present(token,&ok,stride,src.data(),src.size(),12));
+    CHECK(desk.frame(token,13));
+    CHECK(!desk.frame(token,13));
+    CHECK(desk.stopFetch());
+    CHECK_EQ(desk.token(),0u);
+    CHECK(!desk.blocked());
+    CHECK_EQ(ev.hot0,0); // hotplug 0 waits for board stream/link stop
+    CHECK(desk.finishDisconnect());
+    CHECK_EQ(ev.hot0,1);
+    CHECK_EQ(ev.nodeOn,1); // node/service retained across disconnect
+    CHECK_EQ(ev.nodeOff,0);
+}
+
 static void testProviderBridge() {
     std::printf("[IOKit-adapter bridge: deferred publish, hotplug order, modes]\n");
     BridgeEvents ev;
@@ -3052,6 +3131,7 @@ int main() {
     testProviderModel();
     testProviderBridge();
     testNativeScanout();
+    testDesktop();
     testSession();
     testGlue();
     testHotplug();

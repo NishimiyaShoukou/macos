@@ -79,14 +79,29 @@ DpLinkError DpLinkTrainer::writePattern(uint8_t pattern, DpLinkResult &out) {
         value = (uint8_t)(pattern | kDpLinkScramblingDisable);
     // The controller state-bit API uses 1/2/3/4 (not the DPCD TPS4 value 7).
     const uint8_t stateBit = (pattern == kDpTrainingPattern4) ? 4u : pattern;
-    if (ops_.setPattern != nullptr && !ops_.setPattern(ops_.ctx, stateBit))
-        return DpLinkError::TrainingPatternFailed;
-    const DpAuxStatus rc = aux_.nativeWrite(kDpcdTrainingPatternSet, &value, 1u);
-    if (rc != DpAuxStatus::Ok) {
-        out.error = DpLinkError::TrainingPatternFailed;
-        return out.error;
+    // Live R6 saw a transient TPS1 arm failure immediately after a manual
+    // unplug/replug (controller READY bit/AUX NACK); one clean retry recovers
+    // without touching rate/lane negotiation. Disarm the controller between
+    // tries so a stale state bit cannot mask the next attempt.
+    const uint32_t maxTries = (pattern == kDpTrainingPatternDisable) ? 1u : 3u;
+    for (uint32_t attempt = 0; attempt < maxTries; ++attempt) {
+        bool ok = true;
+        if (ops_.setPattern != nullptr && !ops_.setPattern(ops_.ctx, stateBit))
+            ok = false;
+        if (ok && aux_.nativeWrite(kDpcdTrainingPatternSet, &value, 1u) != DpAuxStatus::Ok)
+            ok = false;
+        if (ok) {
+            out.error = DpLinkError::Ok;
+            return DpLinkError::Ok;
+        }
+        if (ops_.setPattern != nullptr) (void)ops_.setPattern(ops_.ctx, 0u);
+        if (attempt + 1u < maxTries) {
+            ++out.patternRetries;
+            delayUs(cfg_.shortTrainingDelays ? 1u : 500u);
+        }
     }
-    return DpLinkError::Ok;
+    out.error = DpLinkError::TrainingPatternFailed;
+    return out.error;
 }
 
 DpLinkError DpLinkTrainer::writeLinkConfig(uint32_t rateKbps, uint8_t lanes,
