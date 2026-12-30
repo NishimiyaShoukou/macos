@@ -108,6 +108,7 @@ public:
     // can be disabled afterward without touching unclocked P0/DPU registers;
     // call stop() after that to drop our PIXEL0 branch.
     void pushIdle();
+    bool idleConfirmed() const { return idleConfirmed_; }
 
     bool pixelClockOn() const { return pixelOn_; }
     uint32_t lastStep() const { return lastStep_; }
@@ -122,6 +123,7 @@ private:
     MmioBus bus_{};
     const DpPortMap &port_;
     DpCtrl &ctrl_;
+    bool idleSent_ = false, idleConfirmed_ = false;
     bool pixelOn_ = false;
     bool pixelWasOn_ = false;
     uint32_t pixelRateKbps_ = 0;

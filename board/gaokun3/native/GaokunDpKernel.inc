@@ -591,6 +591,9 @@ static void dpProbeThread(void *, wait_result_t) {
 
                 if (lerr != GaokunDp::DpLinkError::Ok || !dpStillConnected(req.ec)) {
                     appendFmt(reportBuf, reportCap, pos, "m2_abort=link:%s\n", GaokunDp::dpLinkErrorName(lerr));
+                    appendFmt(reportBuf,reportCap,pos,"train_fail=ctrl:%u aux:%u code:%d retries:%u cr:%u eq:%u\n",
+                              lres.patternCtrlFailures,lres.patternAuxFailures,int(lres.patternAuxError),
+                              lres.patternRetries,lres.crAttempts,lres.eqAttempts);
                     if (lerr == GaokunDp::DpLinkError::Ok && !dpUsbBusy()) hw.resetLink();
                     return false;
                 }
@@ -712,7 +715,7 @@ static void dpProbeThread(void *, wait_result_t) {
                         return false;
                     }
                     if (preview) {
-                        appendFmt(reportBuf, reportCap,pos,"qhd_preview=2560x1440 plane=1920x1080 xy=%u,%u bytes=4147200\n",scaled?0u:320u,scaled?0u:180u);
+                        appendFmt(reportBuf, reportCap,pos,"qhd_preview=2560x1440 plane=1920x1080 requested_xy=%u,%u bytes=4147200\n",scaled?0u:320u,scaled?0u:180u);
                         if (scaled) appendFmt(reportBuf,reportCap,pos,"qhd_scale=VIG2 1920x1080->2560x1440 bilinear\n");
                         dpPhase(80,"preview-map");
                         dpPublish(reportBuf);
@@ -771,7 +774,11 @@ static void dpProbeThread(void *, wait_result_t) {
                         }
                     }
 
+                    const unsigned activeMode=dprep.centeredFallback?7u:modeBg;
                     if (scaled) {
+                        appendFmt(reportBuf,reportCap,pos,"scale_op=ver:%x read:%x want:%x mode:%u exp:%x got:%x\n",
+                                  dprep.scalerVersion,dprep.scalerOpRead,dprep.scalerOpTarget,activeMode,
+                                  dkick.expectedReg,dkick.actualReg);
                         appendFmt(reportBuf,reportCap,pos,"scale_ready=prep:%s stream:%s kick:%s readback:%x guard:%u\n",
                                   GaokunDp::dpDpuErrorName(perr),GaokunDp::dpStreamErrorName(serr),
                                   GaokunDp::dpDpuErrorName(kerr),dkick.failedReadback,unsigned(dkick.guardOk));
@@ -885,7 +892,7 @@ static void dpProbeThread(void *, wait_result_t) {
                                     if (vsyncTicks == 1u || (vsyncTicks%60u)==0u) {
                                         const auto saved=pos;
                                         appendFmt(reportBuf,reportCap,pos,"preview_live=connect:1 frame:%u vsync:%u/%u submitted:%u completed:%u notify:%u active_mode:%u\n",
-                                                  fc,vsyncOk,vsyncTicks,stats.submitted,stats.completed,stats.notifications,modeBg);
+                                                  fc,vsyncOk,vsyncTicks,stats.submitted,stats.completed,stats.notifications,activeMode);
                                         dpPublish(reportBuf);
                                         pos=saved; reportBuf[pos]=0;
                                     }
@@ -928,7 +935,10 @@ static void dpProbeThread(void *, wait_result_t) {
                         stopOk = dpu.stop() == GaokunDp::DpDpuError::Ok;
                     }
                     if (serr == GaokunDp::DpStreamError::Ok) stream.pushIdle();
-                    if (perr == GaokunDp::DpDpuError::Ok) stream.stop();
+                    if (perr == GaokunDp::DpDpuError::Ok) {
+                        stream.stop();
+                        appendFmt(reportBuf,reportCap,pos,"idle_confirmed=%u\n",unsigned(stream.idleConfirmed()));
+                    }
                     if (!dpUsbBusy()) hw.resetLink();
                     if (connected && stopOk) stopOk=GaokunDp::nativeDesktopFinishDisconnect();
                     sLiveBus = nullptr;
@@ -1139,7 +1149,7 @@ static int sysctlDpSwitch SYSCTL_HANDLER_ARGS {
     const char *name=lane==kLaneUsb?"usb":lane==kLaneVideo?"dp":
         lane==kLaneUsbPreparing?"transition":lane==kLaneIdle?"idle":"fault";
     const auto r=__atomic_load_n(&gDpLatest,__ATOMIC_ACQUIRE);
-    snprintf(msg,sizeof(msg),"R30U step=%u mode=%u phase=%u mux=%u hpd=%u aux_ok=%u enabled=%u lane=%s parked=%u route=%u parks=%u resumes=%u errors=%u\n",
+    snprintf(msg,sizeof(msg),"R31 step=%u mode=%u phase=%u mux=%u hpd=%u aux_ok=%u enabled=%u lane=%s parked=%u route=%u parks=%u resumes=%u errors=%u\n",
              __atomic_load_n(&gDpSubstep,__ATOMIC_ACQUIRE),dpMode(r),__atomic_load_n(&gDpPhase,__ATOMIC_ACQUIRE),(r>>2)&3u,(r>>8)&1u,
              unsigned(r && __atomic_load_n(&gDpAuxPassed,__ATOMIC_ACQUIRE)==r),
              __atomic_load_n(&gDpSwitchEnabled,__ATOMIC_ACQUIRE),name,

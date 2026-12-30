@@ -188,6 +188,9 @@ struct DpDpuResult {
     uint32_t iova = 0, strideBytes = 0, colorArgb = 0;
     uint32_t writes = 0;
     uint32_t failedReadback = 0;
+    uint32_t scalerVersion = 0, scalerOpRead = 0, scalerOpTarget = 0;
+    uint32_t expectedReg = 0, actualReg = 0;
+    bool centeredFallback = false;
 };
 
 class DpDpuPipe {

@@ -315,6 +315,7 @@ DpDpuError DpDpuPipe::prepare(const DpDisplayMode &mode, bool solid,
     static_assert(sizeof(savedScale_)/sizeof(savedScale_[0])==kScaleCount,"scaler state");
     if (scale) {
         if (!preview) return r.error=DpDpuError::BadMode;
+        if (!rd(kScaler,r.scalerVersion)) return r.error=DpDpuError::BusReadInvalid;
         for (unsigned i=0; i<kScaleCount; ++i) {
             if (!rd(kScaler+kScaleRegs[i].offset,savedScale_[i]))
                 return r.error=DpDpuError::BusReadInvalid;
@@ -394,6 +395,46 @@ DpDpuError DpDpuPipe::prepare(const DpDisplayMode &mode, bool solid,
 
     if (scale) {
         for (const auto &reg : kScaleRegs) wr(kScaler+reg.offset,reg.value);
+        // R30U trained successfully but failed OP_MODE after kick. Check the
+        // shadow before enabling INTF0. Never ignore the enable/filter bits.
+        const uint32_t op=kScaler+4u;
+        r.scalerOpTarget=kScaleRegs[kScaleCount-1].value;
+        auto failScale = [&](DpDpuError error) {
+            r.failedReadback=op;
+            r.error=error;
+            disableTarget();
+            return error;
+        };
+        if (!rd(op,r.scalerOpRead)) return failScale(DpDpuError::BusReadInvalid);
+        uint32_t latched=r.scalerOpRead;
+        if ((latched ^ r.scalerOpTarget)==(1u<<31)) {
+            // Only the blend coefficient selector differs. Request the
+            // alternate selector explicitly, then verify the entire word.
+            r.scalerOpTarget &= ~(1u<<31);
+            wr(op,r.scalerOpTarget);
+            if (!rd(op,latched)) return failScale(DpDpuError::BusReadInvalid);
+        }
+        if (latched!=r.scalerOpTarget) {
+            // No CTL flush, video or DMA has started. Restore the idle
+            // scaler and all coefficients before selecting 1:1 placement.
+            wr(op,savedScale_[kScaleCount-1]);
+            for (unsigned i=0;i+1<kScaleCount;++i)
+                wr(kScaler+kScaleRegs[i].offset,savedScale_[i]);
+            for (unsigned i=0;i<kScaleCount;++i) {
+                uint32_t got=0;
+                if (!rd(kScaler+kScaleRegs[i].offset,got) || got!=savedScale_[i]) {
+                    failScale(DpDpuError::ReadbackFailed);
+                    r.failedReadback=kScaler+kScaleRegs[i].offset;
+                    r.expectedReg=savedScale_[i];
+                    r.actualReg=got;
+                    return r.error;
+                }
+            }
+            scale_=false;
+            r.centeredFallback=true;
+            wr(kDpDpuVig2Base+kSsppOutSize,kSource);
+            wr(kDpDpuVig2Base+kSsppOutXy,(180u<<16)|320u);
+        }
     }
 
     // 3. LM2: stage 0, foreground/before-background blend constants.
@@ -532,7 +573,10 @@ DpDpuError DpDpuPipe::kickoff(DpDpuResult *out) {
     }
     if (ok && scale_) {
         for (const auto &reg : kScaleRegs) {
-            if (!rd(kScaler+reg.offset,rb) || rb!=reg.value) {
+            const uint32_t expect=reg.offset==4u?r.scalerOpTarget:reg.value;
+            if (!rd(kScaler+reg.offset,rb) || rb!=expect) {
+                r.expectedReg=expect;
+                r.actualReg=rb;
                 ok=false;
                 r.failedReadback=kScaler+reg.offset;
                 break;

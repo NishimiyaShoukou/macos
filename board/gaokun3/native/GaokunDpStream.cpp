@@ -364,6 +364,7 @@ DpStreamError DpStream::program(const DpDisplayMode &mode, uint32_t rateKbps,
     rwWrite(port_.dpLinkBase, kDpLinkTu, r.tuSizeMinus1);
     rwWrite(port_.dpLinkBase, kDpLinkValidBoundary2, r.validBoundary2);
 
+    idleSent_=idleConfirmed_=false;
     // 11. Clear a stale READY_FOR_VIDEO latched bit, then SEND_VIDEO + wait.
     bus_.write32(bus_.ctx, port_.dpAhbBase + kDpAhbIntrStatus2, 1u << 1);
     if (!ctrl_.sendVideo()) {
@@ -381,7 +382,24 @@ DpStreamError DpStream::program(const DpDisplayMode &mode, uint32_t rateKbps,
 }
 
 void DpStream::pushIdle() {
+    if (idleSent_) return;
+    idleSent_=true;
+    // Linux msm_dp_ctrl_push_idle waits for IDLE_PATTERN_SENT (30ms).
+    // Poll its raw latch, acknowledging only this event, before PIXEL0 off.
+    const uint32_t status=port_.dpAhbBase+kDpAhbIntrStatus2;
+    constexpr uint32_t sent=1u<<3;
+    bus_.write32(bus_.ctx,status,sent<<1);
     rwWrite(port_.dpLinkBase, kDpLinkStateCtrl, 0x100u);
+    for (unsigned i=0;i<=300;++i) {
+        uint32_t v=bus_.read32(bus_.ctx,status);
+        if (v==kMmioReadInvalid) break;
+        if (v&sent) {
+            bus_.write32(bus_.ctx,status,sent<<1);
+            idleConfirmed_=true;
+            break;
+        }
+        if (i<300) bus_.delayUs(bus_.ctx,100u);
+    }
 }
 
 void DpStream::stop() {
