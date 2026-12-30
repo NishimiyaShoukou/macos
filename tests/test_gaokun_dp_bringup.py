@@ -98,6 +98,34 @@ EMBEDDED_CPP = r"""// Host tests for GaokunDpLink / GaokunDpSbuMux / GaokunDpOwn
 #include "GaokunDpGlue.h"
 #include "GaokunDpHotplug.h"
 #include "GaokunDpProvider.h"
+// Reference-counted IOKit stand-ins for the staged property builder.
+#define GK_DP_PROPERTY_TEST
+static int liveOS=0, allocFail=-1;
+struct OSObject {
+    int refs=1;
+    std::vector<OSObject*> children;
+    OSObject(){++liveOS;}
+    virtual ~OSObject(){for(auto *v:children)v->release();--liveOS;}
+    void release(){if(--refs==0)delete this;}
+    bool setObject(OSObject *o){++o->refs;children.push_back(o);return true;}
+    bool setObject(const char*,OSObject *o){return setObject(o);}
+    static OSObject* withCapacity(unsigned){return allocFail--==0?nullptr:new OSObject;}
+    static OSObject* withNumber(unsigned,unsigned){return withCapacity(0);}
+    static OSObject* withCString(const char*){return withCapacity(0);}
+    static OSObject* withBytes(const void*,unsigned){return withCapacity(0);}
+};
+using OSArray=OSObject;using OSNumber=OSObject;using OSDictionary=OSObject;
+using OSString=OSObject;using OSData=OSObject;using OSSet=OSObject;
+#include "GaokunDpNativeProperties.h"
+extern "C" OSObject *native_legacy_ioav_timing(const void*,uint32_t,uint32_t){
+    return OSObject::withCapacity(0);
+}
+extern "C" void native_legacy_ioav_timing_colors(OSObject *t,OSArray *c){t->setObject(c);}
+extern "C" OSObject *native_legacy_ioav_color(uint32_t,uint32_t,uint32_t,uint32_t,
+    uint32_t,uint32_t,bool,const OSDictionary*,const OSDictionary*,const OSDictionary*,const OSSet*){
+    return OSObject::withCapacity(0);
+}
+#include "GaokunDpScanout.h"
 #include "GaokunDpSbu.h"
 #include "GaokunDpSession.h"
 #include "GaokunDpStream.h"
@@ -436,6 +464,29 @@ static void testLinkSuccess() {
     CHECK_EQ(ss.dpcd[kDpcdTrainingPatternSet], 0x07u); // TPS4 still armed
 }
 
+static void testR5Diagnostic() {
+    DpLinkConfig cfg;
+    cfg.desiredRateKbps = kDpRateRbrKbps;
+    cfg.desiredLanes = 4;
+    cfg.allowTps3 = cfg.allowTps4 = false;
+    cfg.singleAttempt = true;
+    MockLinkSink s; PhyCapture c; DpLinkResult out;
+    CHECK_EQ(train(s,c,cfg,out),DpLinkError::Ok);
+    CHECK_EQ(out.trainedRateKbps,kDpRateRbrKbps);
+    CHECK_EQ(out.trainedLanes,4u);
+    CHECK_EQ(out.trainingPattern,kDpTrainingPattern2);
+    MockLinkSink bad; PhyCapture cap;
+    bad.statusGen=[](MockLinkSink &m,uint8_t st[6]) {
+        m.statusFailingCr(st,m.lastLanes);
+        st[4]=st[5]=(m.dpcdWrites.size()%2)?0x11:0x22;
+    };
+    cfg.desiredRateKbps=kDpRateHbr2Kbps;
+    CHECK_EQ(train(bad,cap,cfg,out),DpLinkError::ClockRecoveryFailed);
+    CHECK_EQ(out.attempts,1u);
+    CHECK_EQ(out.fallbacks,0u);
+    CHECK(out.crAttempts<=16);
+    CHECK_EQ(cap.resetCalls,1);
+}
 static void testLinkFallbackRate() {
     std::printf("[link fallback: HBR3 CR fail -> HBR2]\n");
     MockLinkSink s;
@@ -918,6 +969,21 @@ static void testDisplayModes() {
     CHECK(dpBuildModeList(cta4k, false, cm4k));
     CHECK_EQ(cm4k.count, 1u); CHECK_EQ(cm4k.modes[0].width, 3840u);
     CHECK(!dpCtaVicMode(98u, cv)); // 4096-wide not in table (TODO later)
+    // CTA VICs may live in a later extension block (live HKC declares two
+    // extensions: block1 non-CTA, block2 CTA with SVDs).
+    DpEdidReadResult cta2{};
+    cta2.info.extensionIncluded = true;
+    cta2.blocksRead = 3u; cta2.info.blocksParsed = 3u;
+    cta2.raw[128] = 0x70u; // first extension: DisplayID, not CTA
+    cta2.raw[256] = 0x02u; cta2.raw[257] = 0x03u; cta2.raw[258] = 8u;
+    cta2.raw[260] = 0x42u; cta2.raw[261] = 0x90u; // native VIC16
+    cta2.raw[262] = 0x61u; // VIC97
+    DpModeList cml2;
+    CHECK(dpBuildModeList(cta2, false, cml2));
+    CHECK_EQ(cml2.count, 2u);
+    CHECK_EQ(cml2.modes[0].width, 1920u);
+    CHECK_EQ(cml2.modes[1].width, 3840u);
+    CHECK(cml2.modes[0].preferred);
     // Live HKC "Warship S7W" base DTD: 2560x1440@60, 241.7 MHz, positive sync.
     DpDisplayMode m1440{};
     m1440.width = 2560u; m1440.height = 1440u;
@@ -1313,9 +1379,24 @@ static void testDpu() {
     CHECK_EQ((int)dpu.flipLinear(0u, 4096u), (int)DpDpuError::BufferInvalid);
     CHECK_EQ((int)dpu.stop(), (int)DpDpuError::Ok);
 
-    // 2-LM path: 1080p60 uses LM2+LM3 halves, MERGE_3D_0 and the combined
+    // 2-LM path: 1080p60 uses LM2+LM3 halves, MERGE_3D_1 and the combined
     // flush mask; a single VIG2 still sources the full 1920x1080 frame.
+    for (uint32_t addr : {0x0ae3525cu, 0x0ae47000u, 0x0ae48000u}) {
+        MockRegs bad; seedDsiState(bad);
+        bad.regs[addr] = 0xffffffffu;
+        DpDpuPipe pipe(bad.bus());
+        CHECK(pipe.prepareSolid(dpMode1080p60(), 0xff112233u) == DpDpuError::BusReadInvalid);
+        CHECK(bad.writes.empty());
+    }
+    static_assert(kDpDpuCtl2Base == 0x0ae18000u, "SC8280XP CTL2");
+    static_assert(kDpDpuMerge3d1Base == 0x0ae50000u, "PP2/3 merge");
+    for (auto &w : r.writes) {
+        CHECK(w.first / 4096 != 0xae48u && w.first / 4096 != 0xae50u);
+    }
     MockRegs r2; seedDsiState(r2); MmioBus bus2 = r2.bus();
+    r2.regs[0x0ae3525cu] = 0x1000fu;
+    r2.regs[0x0ae47000u] = 0x40000000u;
+    r2.regs[0x0ae48000u] = 0x20000000u;
     DpDpuPipe d2(bus2);
     DpDpuResult r2res;
     CHECK_EQ((int)d2.startSolid(dpMode1080p60(), 0xffffffffu, &r2res),
@@ -1327,8 +1408,8 @@ static void testDpu() {
     CHECK_EQ(r2.regs[kDpDpuLm3Base + 0x000u], 0x80000002u);
     CHECK_EQ(r2.regs[kDpDpuCtl2Base + kCtlLayerLm2], 0x01000080u);
     CHECK_EQ(r2.regs[kDpDpuCtl2Base + kCtlLayerLm3], 0x01000080u);
-    CHECK_EQ(r2.regs[kDpDpuCtl2Base + kCtlMerge3dActive], 1u);
-    CHECK_EQ(r2.regs[kDpDpuMerge3d0Base + 0x004u], 3u);
+    CHECK_EQ(r2.regs[kDpDpuCtl2Base + kCtlMerge3dActive], 2u);
+    CHECK_EQ(r2.regs[kDpDpuMerge3d1Base + 0x004u], 3u);
     CHECK_EQ(r2.regs[kDpDpuIntf0Base + kIntfHsyncCtl], (2200u << 16) | 44u);
     bool sawMergedFlush = false;
     for (auto &w : r2.writes)
@@ -1337,9 +1418,11 @@ static void testDpu() {
     CHECK(sawMergedFlush);
     CHECK_EQ((int)d2.stop(), (int)DpDpuError::Ok);
     CHECK_EQ(r2.regs[kDpDpuLm3Base + kLmOutSize], 0u);
-    CHECK_EQ(r2.regs[kDpDpuLm3Base + 0x000u], 0u);
+    CHECK_EQ(r2.regs[kDpDpuLm3Base + 0x000u], 0x20000000u);
+    CHECK_EQ(r2.regs[0x0ae3525cu], 0x1000fu);
+    CHECK_EQ(r2.regs[0x0ae47000u], 0x40000000u);
     CHECK_EQ(r2.regs[kDpDpuCtl2Base + kCtlMerge3dActive], 0u);
-    CHECK_EQ(r2.regs[kDpDpuMerge3d0Base + 0x004u], 0u);
+    CHECK_EQ(r2.regs[kDpDpuMerge3d1Base + 0x004u], 0u);
     CHECK_EQ(r2.regs[kDpDpuCtl2Base + kCtlLayerLm3], 0u);
     // 2-LM flip uses the merge3d bit in the pending flush mask.
     DpDpuResult fl2;
@@ -1351,6 +1434,10 @@ static void testDpu() {
         if (w.first == kDpDpuCtl2Base + kCtlFlush && w.second == 0x00820304u)
             sawMergedFlip = true;
     CHECK(sawMergedFlip);
+    CHECK_EQ(r2.regs[0x0ae18100u], 2u);
+    for (auto &w : r2.writes) {
+        CHECK(w.first / 4096 != 0xae17u && w.first / 4096 != 0xae4fu);
+    }
     CHECK_EQ((int)d2.stop(), (int)DpDpuError::Ok);
     CHECK_EQ((int)d2.startLinear(dpMode1024x768p60(), 0u, 4096u),
              (int)DpDpuError::BufferInvalid);
@@ -1381,7 +1468,7 @@ static void testDpu() {
     CHECK_EQ(r1440.regs[kDpDpuVig2Base + kSsppSrcSize], (1440u << 16) | 2560u);
     CHECK_EQ(r1440.regs[kDpDpuLm2Base + kLmOutSize], (1440u << 16) | 1280u);
     CHECK_EQ(r1440.regs[kDpDpuLm3Base + kLmOutSize], (1440u << 16) | 1280u);
-    CHECK_EQ(r1440.regs[kDpDpuCtl2Base + kCtlMerge3dActive], 1u);
+    CHECK_EQ(r1440.regs[kDpDpuCtl2Base + kCtlMerge3dActive], 2u);
     CHECK_EQ(r1440.regs[kDpDpuIntf0Base + kIntfHsyncCtl], (2720u << 16) | 32u);
     CHECK_EQ(r1440.regs[kDpDpuIntf0Base + kIntfDisplayHctl],
              (2720u - 1u) << 16 | (48u + 32u + 80u));
@@ -1608,6 +1695,7 @@ static void testMainlinkHw() {
     CHECK_EQ(hw.regs[q + 0x0414u], 0x3fu); // HBR/RBR swing v3,p0
     CHECK_EQ(hw.regs[q + 0x040cu], 0x24u); // HBR/RBR pre v3,p0
     link.resetLink();
+    CHECK_EQ(hw.regs[q + 0x2218u], 2u);
     CHECK_EQ(hw.regs[q + 0x001cu] & 0x03u, 0u); // resetLink does not rewrite COM
     CHECK_EQ(hw.regs[kDpPortC0.dpLinkBase + kDpLinkMainlinkCtrl] & 1u, 0u);
     CHECK_EQ(hw.regs[0x0af00000u + kDpPortC0.dispccLinkCbcr] & 1u, 0u);
@@ -1652,6 +1740,40 @@ static void testMainlinkHw() {
     CHECK_EQ(hw2.stateWrites.back(), 0u);
     CHECK_EQ(hw2.regs[kDpPortC0.dpLinkBase + kDpLinkStateCtrl], 0u);
 
+    // Exercise the R5 training profile through the hardware adapter and stream.
+    MockLinkHw rbrHw;
+    auto rbrBus = rbrHw.bus();
+    DpLinkHardware rbrLink(rbrBus,kDpPortC0,false);
+    rbrLink.markPrepared();
+    CHECK(rbrLink.configure(kDpRateRbrKbps,4,true,false));
+    CHECK_EQ(rbrHw.regs[q+0x2158u],5u);
+    CHECK_EQ(rbrHw.regs[q+0x2270u],1u);
+    CHECK_EQ(rbrHw.regs[q+0x2218u],0x7du);
+    bool earlySwing=false;
+    for (const auto &w:rbrHw.writes) {
+        if (w.first==q+0x2218u) break;
+        if (w.first==q+0x414u && w.second==0x28u) earlySwing=true;
+    }
+    CHECK(earlySwing);
+    DpStream rbrStream(rbrBus,kDpPortC0,rbrLink.ctrl());
+    DpStreamResult result{};
+    CHECK_EQ(rbrStream.program(dpMode1080p60(),kDpRateRbrKbps,4u,&result),DpStreamError::Ok);
+    CHECK(result.pixelClockEnabled && result.videoSent && result.mainlinkReady);
+    CHECK_EQ(result.pixelD,0xffc3u);
+    rbrStream.stop();
+    rbrLink.resetLink();
+    CHECK_EQ(rbrHw.regs[q+0x2218u],2u);
+    // A stuck LINK clock must never expose controller registers.
+    MockLinkHw stuck;
+    auto busFail=stuck.bus();
+    DpLinkHardware broken(busFail,kDpPortC0,false);
+    broken.markPrepared();
+    const auto clk=0x0af00000u+kDpPortC0.dispccLinkCbcr;
+    stuck.regs[clk]=0x80000000u;
+    CHECK(!broken.configure(kDpRateRbrKbps,4,true,false));
+    CHECK_EQ(stuck.regs[clk]&1u,0u);
+    CHECK_EQ(stuck.regs[q+0x2218u],2u);
+    CHECK(stuck.stateWrites.empty());
     // C1/QMP1 deltas: separate bases, TYPEC reverse 0x03, PD_CTL 2-lane reverse 0x6d.
     MockLinkHw hw3;
     MmioBus bus3 = hw3.bus();
@@ -1681,6 +1803,8 @@ static void testStream() {
     CHECK(dpPixelClockMnd(kDpRateHbr3Kbps, 148500u, m, n, d));
     CHECK_EQ(m, 0x000bu); CHECK_EQ(n, 0xffa6u); CHECK_EQ(d, 0xff9bu);
     CHECK(dpPixelClockMnd(kDpRateHbrKbps, 148500u, m, n, d));
+    CHECK_EQ(m, 0x000bu); CHECK_EQ(n, 0xffa6u); CHECK_EQ(d, 0xff9bu);
+    CHECK(dpPixelClockMnd(kDpRateRbrKbps, 148500u, m, n, d));
     CHECK_EQ(m, 0x000bu); CHECK_EQ(n, 0xffceu); CHECK_EQ(d, 0xffc3u);
     CHECK(!dpPixelClockMnd(kDpRateHbr2Kbps, 0u, m, n, d));
     uint32_t mvid = 0, nvid = 0;
@@ -1733,12 +1857,30 @@ static void testStream() {
     CHECK_EQ(hw.regs[kDpPortC0.dpLinkBase + kDpLinkNvid], r.nvid);
     CHECK(r.mvid != 0u && r.nvid != 0u);
     CHECK_EQ(hw.regs[kDpPortC0.dpLinkBase + kDpLinkTu], r.tuSizeMinus1);
-    CHECK_EQ(hw.regs[kDpPortC0.dpLinkBase + kDpLinkValidBoundary], r.validBoundary);
+    CHECK_EQ(hw.regs[kDpPortC0.dpLinkBase + kDpLinkValidBoundary],
+             (r.delayStartLink << 16) | r.validBoundary);
+    CHECK_EQ(hw.regs[kDpPortC0.dpLinkBase + kDpLinkValidBoundary] >> 16,
+             r.delayStartLink);
+    CHECK(r.delayStartLink >= 1u);
     CHECK_EQ(hw.regs[kDpPortC0.dpLinkBase + kDpLinkValidBoundary2], 0u);
     CHECK_EQ(hw.regs[kDpPortC0.dpP0Base + 0x07cu], 0u);
     CHECK_EQ(hw.regs[kDpPortC0.dpP0Base + 0x014u] & (1u << 4), 0u); // widebus OFF
     CHECK_EQ(hw.regs[kDpPortC0.dpLinkBase + kDpLinkStateCtrl], 0x80u);
     CHECK_EQ(hw.regs[kDpPortC0.dpAhbBase + kDpAhbIntrStatus2] & 1u, 0u);
+    // PIXEL0 idempotence: same mode/rate succeeds without touching RCG; a
+    // different mode or link rate must be rejected while the clock is on.
+    DpStreamResult ri;
+    CHECK(st.startPixelClock(dpMode1024x768p60(), kDpRateHbr2Kbps, &ri));
+    CHECK_EQ(ri.pixelM, 0x000du); CHECK_EQ(ri.pixelN, 0xfefeu);
+    CHECK(!st.startPixelClock(dpMode1024x768p60(), kDpRateRbrKbps, &ri));
+    CHECK(!st.startPixelClock(dpMode1080p60(), kDpRateHbr2Kbps, &ri));
+    CHECK_EQ(hw.regs[0x0af00000u + pc + 8u], 0x000du); // old RCG untouched
+    st.pushIdle();
+    CHECK_EQ(hw.regs[kDpPortC0.dpLinkBase + kDpLinkStateCtrl], 0x100u);
+    CHECK_EQ(hw.regs[0x0af00000u + kDpPortC0.dispccPixel0Cbcr] & 1u, 1u); // clock still on
+    st.stop();
+    CHECK_EQ(hw.regs[0x0af00000u + kDpPortC0.dispccPixel0Cbcr] & 1u, 0u);
+    CHECK(st.startPixelClock(dpMode1080p60(), kDpRateHbr2Kbps, &ri));
     // 1080p60 (needs 2-LM DPU, but the DP controller MSA path is independent).
     DpStreamResult r2;
     CHECK_EQ((int)st.program(dpMode1080p60(), kDpRateHbr2Kbps, 4u, &r2),
@@ -1844,9 +1986,9 @@ struct BridgeEvents {
     bool applyOk = true;
     std::vector<std::string> log;
 };
-static void beProps(void *ctx, const DpModeList &modes,
+static bool beProps(void *ctx, const DpModeList &modes,
                     const DpTimingElement *els, uint8_t n, const char *uuid,
-                    const DpEdidInfo *) {
+                    const DpEdidReadResult *) {
     auto *e = static_cast<BridgeEvents *>(ctx);
     ++e->props; e->propCount = n;
     std::strncpy(e->lastUuid, uuid, 36); e->lastUuid[36] = 0;
@@ -1856,11 +1998,13 @@ static void beProps(void *ctx, const DpModeList &modes,
     }
     (void)modes;
     e->log.push_back("props");
+    return true;
 }
-static void beNode(void *ctx, bool present) {
+static bool beNode(void *ctx, bool present) {
     auto *e = static_cast<BridgeEvents *>(ctx);
     if (present) { ++e->nodeOn; e->log.push_back("node+service on"); }
     else { ++e->nodeOff; e->log.push_back("node+service off"); }
+    return true;
 }
 static void beHot(void *ctx, bool connected) {
     auto *e = static_cast<BridgeEvents *>(ctx);
@@ -1889,6 +2033,113 @@ static void beVsync(void *ctx, uint64_t) {
 static void beTopo(void *ctx, DpTopology) {
     auto *e = static_cast<BridgeEvents *>(ctx);
     ++e->topo; e->log.push_back("topology");
+}
+
+static void testNativeScanout() {
+    BridgeEvents ev;
+    DpExtProviderCallbacks cb{};
+    cb.ctx=&ev; cb.publishProperties=beProps;cb.publishNodeAndService=beNode;
+    cb.hotplugNotify=beHot;cb.swapComplete=beSwap;
+    DpDisplayLimits lim;lim.maxWidth=1920;lim.maxHeight=1080;
+    lim.linkRateKbps=kDpRateHbr2Kbps;lim.lanes=4;
+    const auto edid=makeEdid2();
+    auto raw=edid;
+    for(int i=1;i<=6;++i)raw.raw[i]=255;
+    raw.raw[127]=6;
+    DpModeList list{};list.count=1;list.modes[0]=dpMode1080p60();
+    DpTimingElement e{};
+    CHECK(dpBuildTimingElement(list.modes[0],0,0,e));
+    auto setter=[](OSObject*,uint64_t,uint32_t){return true;};
+    int successes=0;
+    for(int i=0;i<40;++i){
+        allocFail=i;
+        auto *dict=dpNativeProperties(list,&e,1,"external",raw,setter);
+        if(dict){++successes;dict->release();}
+        CHECK_EQ(liveOS,0);
+    }
+    allocFail=-1;CHECK(successes>0 && successes<40);
+    // Live-like two-extension EDID: base + ext1 (non-CTA) + ext2 (CTA), all
+    // checksums valid, raw[126]=2 -> blocksRead=3 must pass.
+    {
+        DpEdidReadResult multi = raw;
+        multi.blocksRead = 3u;
+        multi.raw[126] = 2u;
+        multi.raw[127] = 4u; // sum(base 0..126 now 252) -> 256
+        for (int b = 1; b <= 2; ++b) {
+            uint8_t *x = multi.raw + b * 128;
+            for (int i = 0; i < 128; ++i) x[i] = 0;
+            x[0] = 0x02u; x[1] = 0x03u;
+            x[127] = (uint8_t)((0x100u - 5u) & 0xffu);
+        }
+        auto *md = dpNativeProperties(list, &e, 1, "external", multi, setter);
+        CHECK(md != nullptr);
+        if (md) md->release();
+        multi.raw[126] = 3u; // declared 4 blocks but only 3 read -> reject
+        auto *badMulti = dpNativeProperties(list, &e, 1, "external", multi, setter);
+        CHECK(badMulti == nullptr);
+    }
+    raw.raw[127]^=1;
+    CHECK(!dpNativeProperties(list,&e,1,"external",raw,setter));
+    auto bad=cb;
+    bad.publishProperties=[](void*,const DpModeList&,const DpTimingElement*,
+                                 uint8_t,const char*,const DpEdidReadResult*){return false;};
+    DpExtProvider noProps(bad,lim);
+    CHECK(!noProps.onEdid(edid));
+    CHECK(noProps.startVideo()==DpExtRegError::ModesNotReady);
+    bad=cb;
+    bad.publishNodeAndService=[](void*,bool){return false;};
+    DpExtProvider noService(bad,lim);
+    CHECK(noService.onEdid(edid));
+    CHECK(noService.startVideo()==DpExtRegError::PublishFailed);
+    CHECK(noService.registration().refFb()==1 && !noService.registration().hotplug());
+    CHECK(!ev.hot1);
+    DpExtProvider provider(cb,lim);provider.enable();
+    MockRegs regs;seedDsiState(regs);DpDpuPipe pipe(regs.bus());
+    DpScanout out(provider,pipe);
+    const unsigned stride=7680,n=stride*1080;
+    std::vector<uint8_t> a(n),b(n),src(n+4*1080,0x37);
+    DpScanSlot x{a.data(),n,0xc7000000u,stride},y{b.data(),n,0xc8000000u,stride};
+    bool ok=true;
+    auto sync=[](void *ctx,const DpScanSlot&,size_t){return *static_cast<bool*>(ctx);};
+    uint32_t last=0;
+    for (int cycle=0;cycle<2;++cycle) {
+        CHECK(provider.onEdid(edid));
+        CHECK(pipe.startLinear(dpMode1080p60(),x.iova,stride)==DpDpuError::Ok);
+        CHECK(!out.bind(x,x,&ok,sync));
+        auto overflow=y;overflow.iova=0xffff0000u;
+        CHECK(!out.bind(x,overflow,&ok,sync));
+        CHECK(out.bind(x,y,&ok,sync));
+        CHECK(provider.startVideo()==DpExtRegError::Ok);
+        CHECK(provider.startVideo()==DpExtRegError::Ok);
+        CHECK_EQ(ev.hot1,cycle+1);
+        const auto token=out.epoch();
+        DpSwapRequest r{};r.width=1920;r.height=1080;r.strideBytes=stride+4;
+        r.sequence=1;r.surfaceId=42;
+        CHECK(!out.present(last,r,src.data(),src.size()));
+        CHECK(!out.present(token,r,src.data(),n));
+        CHECK(out.present(token,r,src.data(),src.size()));
+        CHECK_EQ(regs.regs[kDpDpuVig2Base+kSsppSrc0Addr],y.iova);
+        CHECK(b.back()==0x37 && a.back()==0);
+        CHECK(!provider.selectMode(1));
+        CHECK(!out.vsync(last,1));
+        CHECK(out.vsync(token,2));
+        CHECK(!out.vsync(token,2));
+        CHECK_EQ(ev.swapsOk,cycle+1);
+        r.sequence=2;ok=false;
+        CHECK(!out.present(token,r,src.data(),src.size()));
+        CHECK(out.blocked() && provider.broker().status().pendingSequence==0);
+        CHECK_EQ(ev.swapsFail,cycle+1);
+        regs.regs[kDpDpuIntf0Base+kIntfStatus]=1;
+        CHECK(!out.detach() && out.blocked());
+        CHECK_EQ(regs.regs[kDpDpuVig2Base+kSsppSrc0Addr],y.iova);
+        regs.regs[kDpDpuIntf0Base+kIntfStatus]=0;
+        CHECK(out.detach());provider.finishDisconnect();
+        CHECK(!out.vsync(token,3));
+        last=token;ok=true;
+        a.back()=0;
+    }
+    CHECK_EQ(ev.nodeOn,1);CHECK_EQ(ev.hot0,2);
+    provider.shutdown();CHECK_EQ(ev.nodeOff,1);
 }
 
 static void testProviderBridge() {
@@ -2523,7 +2774,7 @@ static void testGlue() {
     CHECK(glue.dpuResult().active && glue.dpuResult().twoLm);
     CHECK(glue.dpuResult().guardOk);
     CHECK_EQ(f.dpu.regs[kDpDpuLm3Base + kLmOutSize], (1080u << 16) | 960u);
-    CHECK_EQ(f.dpu.regs[kDpDpuCtl2Base + kCtlMerge3dActive], 1u);
+    CHECK_EQ(f.dpu.regs[kDpDpuCtl2Base + kCtlMerge3dActive], 2u);
     CHECK_EQ(ev.nodeOn, 1); CHECK_EQ(ev.hot1, 1);
     CHECK_EQ(session.provider().registration().refFb(), 2u);
     // The TX pattern was cleared at stream/program time (not before).
@@ -2783,6 +3034,7 @@ int main() {
     std::printf("Gaokun DP M2/M3 host tests (link/SBU/ownership)\n");
     testPureLinkHelpers();
     testLinkSuccess();
+    testR5Diagnostic();
     testLinkFallbackRate();
     testLinkFallbackLaneCr();
     testLinkFallbackLaneEq();
@@ -2799,6 +3051,7 @@ int main() {
     testStream();
     testProviderModel();
     testProviderBridge();
+    testNativeScanout();
     testSession();
     testGlue();
     testHotplug();

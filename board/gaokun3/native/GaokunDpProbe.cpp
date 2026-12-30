@@ -88,22 +88,11 @@ inline bool badRead(uint32_t v) { return v == kMmioReadInvalid; }
 // --------------------------------------------------------------------------
 // Exec: one probe attempt + rollback state.
 // --------------------------------------------------------------------------
-struct Exec {
+struct Exec : DpProbeResources {
     const MmioBus &bus;
     const DpProbeRequest &req;
     DpProbeResult &res;
     DpAux *aux = nullptr;
-
-    bool sbuTouched = false;
-    bool auxClockAcquired = false;
-    bool gccAuxAcquired = false;
-    bool gccComAcquired = false;
-    bool gccRefAcquired = false;
-    bool gccPipeAcquired = false;
-    bool dpTouched = false;
-    bool bcrTouched = false;
-    bool qmpTouched = false;
-    bool auxInited = false;
 
     Exec(const MmioBus &b, const DpProbeRequest &r, DpProbeResult &o)
         : bus(b), req(r), res(o) {}
@@ -142,7 +131,7 @@ struct Exec {
         if (!ok) return fail(DpProbeStatus::FailedPreflight, "mmio_read_invalid");
         res.sbuSaved = true;
 
-        // [clocks-power-sbu.md §3.4/§5.4] Shared-resource preconditions.
+        // [clocks-power-sbu.md 搂3.4/搂5.4] Shared-resource preconditions.
         // Never repair these here: they gate the internal panel and USB2/3.
         if ((res.xoCbcr & kCbcrClockEnable) == 0u)
             return fail(DpProbeStatus::FailedPreflight, "xo_clock_off");
@@ -671,6 +660,8 @@ struct Exec {
         res.status = status;
         const bool success = (status == DpProbeStatus::Ok);
         if (success && req.keepConfigured) {
+            res.held = static_cast<const DpProbeResources &>(*this);
+            res.releasePending = true;
             setDetail(res, "ok_kept");
             if (auxObj != nullptr) res.auxStats = auxObj->stats();
             return status;
@@ -768,6 +759,21 @@ DpProbeStatus gaokunDpProbeRun(const MmioBus &bus, const DpProbeRequest &request
     DpAux aux(bus, cfg);
     s = ex.runAux(aux);
     return ex.finish(s, &aux);
+}
+
+bool gaokunDpProbeRelease(const MmioBus &bus, DpProbeResult &out) {
+    if (!out.releasePending)
+        return out.rollbackAttempted && out.rollbackOk;
+    if (!bus.read32 || !bus.write32 || !bus.delayUs) return false;
+    DpProbeRequest request{};
+    Exec ex(bus, request, out);
+    static_cast<DpProbeResources &>(ex) = out.held;
+    DpAux aux(bus);
+    ex.aux = &aux;
+    out.releasePending = false;
+    ex.rollback();
+    setDetail(out, out.rollbackOk ? "released" : "release_failed");
+    return out.rollbackOk;
 }
 
 DpProbeStatus gaokunDpProbeTryOnce(const MmioBus &bus, const DpProbeRequest &request,

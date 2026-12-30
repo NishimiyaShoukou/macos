@@ -45,10 +45,10 @@ bool dpPixelClockMnd(uint32_t rateKbps, uint32_t targetPixelKHz,
           rateKbps == kDpRateHbr2Kbps || rateKbps == kDpRateHbr3Kbps) ||
         targetPixelKHz == 0u)
         return false;
-    // qmp_v3_configure_dp_clocks: dp_pixel_hw = 810 MHz for RBR/HBR,
-    // 1350 MHz for HBR2/HBR3.
+    // qmp_v3_configure_dp_clocks: dp_pixel_hw = 810 MHz for RBR,
+    // 1350 MHz for HBR/HBR2/HBR3.
     const uint32_t parentKHz =
-        (rateKbps == kDpRateRbrKbps || rateKbps == kDpRateHbrKbps)
+        (rateKbps == kDpRateRbrKbps)
             ? 810000u : 1350000u;
     uint32_t bestNum = 0, bestDen = 0;
     dpRationalBestApproximation(parentKHz, targetPixelKHz, 0xffffu, 0xffffu,
@@ -138,8 +138,37 @@ void DpStream::rwWrite(uint32_t base, uint32_t off, uint32_t v) {
     bus_.write32(bus_.ctx, base + off, v);
 }
 
+bool DpStream::startPixelClock(const DpDisplayMode &mode, uint32_t rateKbps,
+                               DpStreamResult *out) {
+    DpStreamResult r;
+    if (mode.width == 0u || mode.height == 0u || mode.interlaced) {
+        r.error = DpStreamError::BadMode;
+        if (out) *out = r;
+        return false;
+    }
+    const bool ok = enablePixelClock(mode, rateKbps, r);
+    if (!ok) {
+        r.error = DpStreamError::PixelClockFailed;
+        lastStep_ = 601;
+    }
+    if (out) *out = r;
+    return ok;
+}
+
 bool DpStream::enablePixelClock(const DpDisplayMode &mode, uint32_t rateKbps,
                                 DpStreamResult &r) {
+    if (pixelOn_) {
+        // Idempotent only for the exact clock currently programmed. Changing
+        // mode/link rate must stop the stream and reset PIXEL0 first; silently
+        // returning the old clock would show a mode with the wrong pclk.
+        if (rateKbps != pixelRateKbps_ || mode.pixelClockKHz != pixelClockKHz_)
+            return false;
+        uint32_t m = 0, n = 0, d = 0;
+        if (!dpPixelClockMnd(rateKbps, mode.pixelClockKHz, m, n, d)) return false;
+        r.pixelM = m; r.pixelN = n; r.pixelD = d;
+        r.pixelClockEnabled = true;
+        return true;
+    }
     uint32_t m = 0, n = 0, d = 0;
     if (!dpPixelClockMnd(rateKbps, mode.pixelClockKHz, m, n, d)) return false;
     const uint32_t cmd = port_.dispccPixel0CmdRcg;
@@ -182,6 +211,8 @@ bool DpStream::enablePixelClock(const DpDisplayMode &mode, uint32_t rateKbps,
     r.pixelM = m; r.pixelN = n; r.pixelD = d; r.pixelCfg = cfg;
     r.pixelClockEnabled = true;
     pixelOn_ = true;
+    pixelRateKbps_ = rateKbps;
+    pixelClockKHz_ = mode.pixelClockKHz;
     return true;
 }
 
@@ -194,6 +225,8 @@ void DpStream::disablePixelClock() {
             bus_.write32(bus_.ctx, addr, v & ~1u);
     }
     pixelOn_ = false;
+    pixelRateKbps_ = 0u;
+    pixelClockKHz_ = 0u;
 }
 
 bool DpStream::mainlinkReadyPoll() {
@@ -308,8 +341,20 @@ DpStreamError DpStream::program(const DpDisplayMode &mode, uint32_t rateKbps,
                     r.tuSizeMinus1, r.validBoundary)) {
         r.error = DpStreamError::BadMode; if (out) *out = r; return r.error;
     }
+    // Linux _dp_ctrl_calc_tu(): REG_DP_VALID_BOUNDARY packs
+    // valid_boundary_link[15:0] | (delay_start_link[31:16]), where
+    // delay_start_link = filler_size + ceil(4 * lclk / pclk). Leaving
+    // delay_start_link == 0 causes immediate line FIFO underrun on real sinks.
+    const uint32_t tuSize = r.tuSizeMinus1 + 1u;
+    const uint32_t fillerSize = (tuSize > r.validBoundary) ? (tuSize - r.validBoundary) : 0u;
+    const uint32_t lclkKHz = rateKbps / 10u;
+    const uint32_t extraBufMargin =
+        (uint32_t)(((uint64_t)4u * lclkKHz + mode.pixelClockKHz - 1u) / mode.pixelClockKHz);
+    const uint32_t delayStartLink = fillerSize + extraBufMargin;
+    r.delayStartLink = delayStartLink;
     r.validBoundary2 = 0u; // no boundary moderation / delay in this first cut
-    rwWrite(port_.dpLinkBase, kDpLinkValidBoundary, r.validBoundary);
+    rwWrite(port_.dpLinkBase, kDpLinkValidBoundary,
+            (delayStartLink << 16) | (r.validBoundary & 0xffffu));
     rwWrite(port_.dpLinkBase, kDpLinkTu, r.tuSizeMinus1);
     rwWrite(port_.dpLinkBase, kDpLinkValidBoundary2, r.validBoundary2);
 
@@ -329,9 +374,13 @@ DpStreamError DpStream::program(const DpDisplayMode &mode, uint32_t rateKbps,
     return DpStreamError::Ok;
 }
 
+void DpStream::pushIdle() {
+    rwWrite(port_.dpLinkBase, kDpLinkStateCtrl, 0x100u);
+}
+
 void DpStream::stop() {
     // Best-effort PUSH_IDLE then release the pixel branch if we enabled it.
-    rwWrite(port_.dpLinkBase, kDpLinkStateCtrl, 0x100u);
+    pushIdle();
     disablePixelClock();
 }
 

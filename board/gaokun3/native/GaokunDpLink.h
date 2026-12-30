@@ -138,6 +138,7 @@ struct DpLinkConfig {
     bool clearPatternOnSuccess = true;
     // Host tests use 1 us delays; real callers keep false (DP spec min delays).
     bool shortTrainingDelays = false;
+    bool singleAttempt = false;
 };
 
 struct DpLinkResult {

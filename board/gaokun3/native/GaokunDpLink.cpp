@@ -12,6 +12,9 @@
 
 #include "GaokunDpLink.h"
 
+#ifndef GK_DP_STEP
+#define GK_DP_STEP(n,s) ((void)0)
+#endif
 namespace GaokunDp {
 namespace {
 
@@ -163,6 +166,7 @@ DpLinkError DpLinkTrainer::trainOnce(const DpDpcdInfo &caps, uint32_t rateKbps,
     out.voltageLevel = 0;
     out.preEmphasisLevel = 0;
 
+    GK_DP_STEP(623, "dpcd-write");
     DpLinkError err = writeLinkConfig(rateKbps, lanes, enhanced, ssc, out);
     if (err != DpLinkError::Ok) return err;
     // drm_dp_alternate_scrambler_reset_cap(): DPCD 0x00d bit0; enable via
@@ -179,6 +183,7 @@ DpLinkError DpLinkTrainer::trainOnce(const DpDpcdInfo &caps, uint32_t rateKbps,
     // ---------------- Clock recovery (TPS1) ----------------
     // dp_catalog_ctrl_state_ctrl(0); set_pattern_state_bit(1); TPS1+scramble off.
     // writePattern() arms both the controller state bit and DPCD 0x102.
+    GK_DP_STEP(624, "tps1");
     err = writePattern(kDpTrainingPattern1, out);
     if (err != DpLinkError::Ok) return err;
 
@@ -188,7 +193,8 @@ DpLinkError DpLinkTrainer::trainOnce(const DpDpcdInfo &caps, uint32_t rateKbps,
 
     bool crOk = false;
     uint8_t oldV = voltage;
-    for (uint32_t tries = 0; tries < kClockRecoveryTries; ++tries) {
+    for (uint32_t tries = 0, total = 0; tries < kClockRecoveryTries && total < 4u*kClockRecoveryTries; ++tries, ++total) {
+        GK_DP_STEP(625, "cr-status");
         ++out.crAttempts;
         delayUs(clockRecoveryDelayUs(caps));
         err = readLinkStatus(out.finalLinkStatus);
@@ -221,9 +227,11 @@ DpLinkError DpLinkTrainer::trainOnce(const DpDpcdInfo &caps, uint32_t rateKbps,
     // ---------------- Channel equalization (TPS2/TPS3/TPS4) ----------------
     // dp_ctrl_link_train_2(): re-arm the controller/sink pattern; TPS4 keeps
     // scrambling enabled, TPS2/TPS3 set DP_LINK_SCRAMBLING_DISABLE (writePattern).
+    GK_DP_STEP(626, "eq-pattern");
     err = writePattern(eqPattern, out);
     if (err != DpLinkError::Ok) return err;
     for (uint32_t tries = 0; tries < kChannelEqTries; ++tries) {
+        GK_DP_STEP(627, "eq-status");
         ++out.eqAttempts;
         delayUs(channelEqDelayUs(caps));
         err = readLinkStatus(out.finalLinkStatus);
@@ -282,6 +290,7 @@ DpLinkError DpLinkTrainer::run(const DpDpcdInfo &caps, DpLinkResult &out) {
             out.error = DpLinkError::ConfigureLinkFailed;
             return out.error;
         }
+        GK_DP_STEP(600, "configure");
         ++out.configureCount;
         if (!ops_.configureLink(ops_.ctx, rate, lanes, enhanced, ssc)) {
             out.error = DpLinkError::ConfigureLinkFailed;
@@ -298,9 +307,11 @@ DpLinkError DpLinkTrainer::run(const DpDpcdInfo &caps, DpLinkResult &out) {
             out.ssc = ssc;
             out.trainingPattern = eqPattern;
             if (cfg_.clearPatternOnSuccess) {
+                GK_DP_STEP(628, "clear-pattern");
                 const DpLinkError ce = clearTrainingPattern(&out);
                 if (ce != DpLinkError::Ok) {
                     out.error = ce;
+                    if (ops_.resetLink) ops_.resetLink(ops_.ctx);
                     return ce;
                 }
             }
@@ -318,6 +329,11 @@ DpLinkError DpLinkTrainer::run(const DpDpcdInfo &caps, DpLinkResult &out) {
         // Best-effort pattern shutdown before changing the link configuration.
         (void)clearTrainingPattern(nullptr);
 
+        if (cfg_.singleAttempt) {
+            if (ops_.resetLink) ops_.resetLink(ops_.ctx);
+            out.error = err;
+            return err;
+        }
         if (crFailed) {
             // dp_ctrl_on_link(): first downshift the rate; at RBR only, if
             // the reduced lane set shows clock recovery, reduce lanes and

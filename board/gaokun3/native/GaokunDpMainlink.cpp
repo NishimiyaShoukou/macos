@@ -3,6 +3,9 @@
 
 #include "GaokunDpMainlink.h"
 
+#ifndef GK_DP_STEP
+#define GK_DP_STEP(n,s) ((void)0)
+#endif
 namespace GaokunDp {
 namespace {
 
@@ -184,13 +187,18 @@ bool DpQmp::configureMainlink(uint32_t rateKbps, uint8_t lanes, bool reverse,
     const DpRegVal *rt = rateTable(rateKbps);
     if (rt == nullptr) return false;
 
+    GK_DP_STEP(601, "serdes");
     lastStep_ = 200;
     if (!writeTable(kQmpDpSerdesOff, kSerdesTbl, kSerdesTblCount)) return false;
+    GK_DP_STEP(602, "pll-rate");
     lastStep_ = 201;
     if (!writeTable(kQmpDpSerdesOff, rt, kRateTblCount)) return false;
+    GK_DP_STEP(603, "tx-a");
     lastStep_ = 202;
     if (!writeTable(kQmpTxaOff, kTxTbl, kTxTblCount)) return false;
+    GK_DP_STEP(604, "tx-b");
     if (!writeTable(kQmpTxbOff, kTxTbl, kTxTblCount)) return false;
+    GK_DP_STEP(605, "tx-default");
     lastStep_ = 203;
     for (uint32_t tx = 0; tx < 2u; ++tx) {
         const uint32_t b = tx ? kQmpTxbOff : kQmpTxaOff;
@@ -198,15 +206,21 @@ bool DpQmp::configureMainlink(uint32_t rateKbps, uint8_t lanes, bool reverse,
         rwWrite(b + kQmpTxEmpPost1Lvl, 0x20u);
     }
 
+    // qmp_v4_configure_dp_tx applies the initial swing before PLL startup.
+    if (!setSwing(rateKbps,0,0)) return false;
+
     // qmp_combo_configure_dp_mode (corrected PD_CTL values).
+    GK_DP_STEP(606, "phy-power");
     lastStep_ = 204;
     uint32_t pd = 0x65u;
     if (lanes == 4u || reverse) pd |= 0x08u;
     if (lanes == 4u || !reverse) pd |= 0x10u;
     if (!rwWrite(kQmpDpPhyOff + kQmpDpPhyPdCtl, pd)) return false;
+    GK_DP_STEP(607, "orientation");
     lastStep_ = 205;
     if (!rwWrite(kQmpDpPhyOff + kQmpDpPhyMode, reverse ? 0x4cu : 0x5cu))
         return false;
+    GK_DP_STEP(608, "lane-control");
     lastStep_ = 206;
     if (!rwWrite(kQmpDpPhyOff + kQmpDpPhyAuxCfg1, 0x13u)) return false;
     if (!rwWrite(kQmpDpPhyOff + kQmpDpPhyAuxCfg2, 0xa4u)) return false;
@@ -217,10 +231,12 @@ bool DpQmp::configureMainlink(uint32_t rateKbps, uint8_t lanes, bool reverse,
     if (rateKbps == kDpRateRbrKbps || rateKbps == kDpRateHbrKbps) vco = 1u;
     else if (rateKbps == kDpRateHbr2Kbps) vco = 2u;
     else vco = 0u;
+    GK_DP_STEP(609, "vco");
     lastStep_ = 207;
     if (!rwWrite(kQmpDpPhyOff + kQmpDpPhyVcoDiv, vco)) return false;
 
     const uint32_t phyCfg = kQmpDpPhyOff + kQmpDpPhyCfg;
+    GK_DP_STEP(610, "phy-start");
     lastStep_ = 208;
     rwWrite(phyCfg, 0x01u);
     rwWrite(phyCfg, 0x05u);
@@ -228,10 +244,12 @@ bool DpQmp::configureMainlink(uint32_t rateKbps, uint8_t lanes, bool reverse,
     rwWrite(phyCfg, 0x09u);
     rwWrite(kQmpDpSerdesOff + kQmpSerdesResetSmCntrl, 0x20u);
 
+    GK_DP_STEP(611, "pll-lock");
     lastStep_ = 209;
     if (!pollSet(kQmpDpSerdesOff + kQmpSerdesCReadyStatus, 1u, 210)) return false;
     if (!pollSet(kQmpDpSerdesOff + kQmpSerdesCmnStatus, 1u, 211)) return false;
     if (!pollSet(kQmpDpSerdesOff + kQmpSerdesCmnStatus, 2u, 212)) return false;
+    GK_DP_STEP(612, "phy-ready");
     rwWrite(phyCfg, 0x19u);
     if (!pollSet(kQmpDpPhyOff + kQmpDpPhyStatus, 1u, 213)) return false;
     if (!pollSet(kQmpDpPhyOff + kQmpDpPhyStatus, 2u, 214)) return false;
@@ -245,17 +263,20 @@ bool DpQmp::configureMainlink(uint32_t rateKbps, uint8_t lanes, bool reverse,
         if (reverse) { bias0 = 0x3f; bias1 = 0x15; }
         else { bias0 = 0x15; bias1 = 0x3f; }
     }
+    GK_DP_STEP(613, "bias");
     lastStep_ = 215;
     rwWrite(kQmpTxaOff + kQmpTxHighzDrvrEn, drvr0);
     rwWrite(kQmpTxaOff + kQmpTxTransceiverBiasEn, bias0);
     rwWrite(kQmpTxbOff + kQmpTxHighzDrvrEn, drvr1);
     rwWrite(kQmpTxbOff + kQmpTxTransceiverBiasEn, bias1);
 
+    GK_DP_STEP(614, "settle");
     lastStep_ = 216;
     rwWrite(phyCfg, 0x18u);
     bus_.delayUs(bus_.ctx, cfg_.phyCfg18SettleUs);
     rwWrite(phyCfg, 0x19u);
     if (!pollSet(kQmpDpPhyOff + kQmpDpPhyStatus, 2u, 217)) return false;
+    GK_DP_STEP(615, "polarity");
     rwWrite(kQmpTxaOff + kQmpTxPolInv, 0x0au);
     rwWrite(kQmpTxbOff + kQmpTxPolInv, 0x0au);
     rwWrite(kQmpTxaOff + kQmpTxDrvLvl, 0x27u);
@@ -285,10 +306,8 @@ bool DpQmp::setSwing(uint32_t rateKbps, uint8_t v, uint8_t p) {
 }
 
 bool DpQmp::powerDown() {
-    // Best-effort analog power-down: close the DP PHY power-down control
-    // back to the AUX-init value and stop the DP mainlink (caller does the
-    // LINK mainlink disable first). Exact DP off-table is TODO(verify) on E Go.
-    rwWrite(kQmpDpPhyOff + kQmpDpPhyPdCtl, 0x67u);
+    // Android qmp_combo_dp_power_off: PSR_PWRDN alone. 0x67 is AUX init.
+    rwWrite(kQmpDpPhyOff + kQmpDpPhyPdCtl, 0x02u);
     comReady_ = false;
     return true;
 }
@@ -460,14 +479,17 @@ bool DpLinkClocks::enableBranch(uint32_t off) {
 bool DpLinkClocks::enable(uint32_t rateKbps) {
     if (!validRate(rateKbps)) return false;
     const uint32_t cmd = port_.dispccLinkCmdRcg;
+    GK_DP_STEP(616, "link-rcg");
     if (!updateRcg(cmd, cmd + 4u, 0x101u)) {
         lastStep_ = 401;
         return false;
     }
+    GK_DP_STEP(617, "link-clock");
     if (!enableBranch(port_.dispccLinkCbcr)) {
         lastStep_ = 402;
         return false;
     }
+    GK_DP_STEP(618, "interface-clock");
     if (!enableBranch(port_.dispccLinkIntfCbcr)) {
         lastStep_ = 403;
         disable();
@@ -510,27 +532,38 @@ bool DpLinkHardware::prepare() {
 
 bool DpLinkHardware::configure(uint32_t rateKbps, uint8_t lanes, bool enhanced,
                                bool ssc) {
+    if (configured_) resetLink();
     if (!prepared_ && !prepare()) return false;
     if (!qmp_.configureMainlink(rateKbps, lanes, reverse_, ssc)) {
         lastStep_ = 510 + qmp_.lastStep();
+        qmp_.powerDown();
         return false;
     }
     if (!clocks_.enable(rateKbps)) {
         lastStep_ = 520 + clocks_.lastStep();
+        clocks_.disable();
+        qmp_.powerDown();
         return false;
     }
     // Linux config_ctrl_link + config_ctrl_streams run at the start of every
     // training attempt (fork dp_ctrl.c:1713-1714), before mainlink enable.
     // ASSR is currently not plumbed through DpLinkPhyOps; leave bit10 clear
     // here (DPCD 0x10a ASSR still follows the sink capability).
+    GK_DP_STEP(619, "source");
     if (!ctrl_.configureSource(lanes, enhanced, false)) {
         lastStep_ = 525;
+        clocks_.disable();
+        qmp_.powerDown();
         return false;
     }
+    GK_DP_STEP(620, "mainlink");
     if (!ctrl_.enableMainlink()) {
         lastStep_ = 530;
+        clocks_.disable();
+        qmp_.powerDown();
         return false;
     }
+    GK_DP_STEP(621, "configured");
     currentRate_ = rateKbps;
     currentLanes_ = lanes;
     configured_ = true;
@@ -548,6 +581,7 @@ bool DpLinkHardware::setPattern(uint8_t stateBit) {
 }
 
 void DpLinkHardware::resetLink() {
+    if (!configured_) return;
     ctrl_.setPattern(0u);
     ctrl_.disableMainlink();
     clocks_.disable();

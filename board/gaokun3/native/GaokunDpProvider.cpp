@@ -189,6 +189,8 @@ void DpExtProvider::enable() {
 }
 
 bool DpExtProvider::onEdid(const DpEdidReadResult &edid, bool allowFallback) {
+    if (active_ || reg_.hotplug()) return false;
+    propertiesReady_ = false;
     if (!broker_.onEdid(edid, allowFallback, &limits_)) return false;
     identity_ = edid.info;
     elementCount_ = broker_.modes().count;
@@ -204,15 +206,17 @@ bool DpExtProvider::onEdid(const DpEdidReadResult &edid, bool allowFallback) {
     if (!dpFormatDisplayUuid(uuid_, pnp, identity_.productCode,
                              identity_.serialNumber, domain))
         uuid_[0] = '\0';
+    if (cb_.publishProperties &&
+        !cb_.publishProperties(cb_.ctx, broker_.modes(), elements_, elementCount_,
+                               uuid_, &edid)) return false;
+    propertiesReady_ = true;
     reg_.noteModesReady();
-    if (cb_.publishProperties)
-        cb_.publishProperties(cb_.ctx, broker_.modes(), elements_, elementCount_,
-                              uuid_, &identity_);
     return true;
 }
 
 DpExtRegError DpExtProvider::startVideo() {
-    if (broker_.modes().count == 0u) return DpExtRegError::ModesNotReady;
+    if (active_) return DpExtRegError::Ok;
+    if (!propertiesReady_ || broker_.modes().count == 0u) return DpExtRegError::ModesNotReady;
     const DpDisplayError be = broker_.startVideo();
     if (be != DpDisplayError::Ok) {
         if (be == DpDisplayError::AlreadyStreaming) {
@@ -226,7 +230,12 @@ DpExtRegError DpExtProvider::startVideo() {
         reg_.noteModesReady();
         const DpExtRegError pub = reg_.publish();
         if (pub != DpExtRegError::Ok) return pub;
-        if (cb_.publishNodeAndService) cb_.publishNodeAndService(cb_.ctx, true);
+        if (cb_.publishNodeAndService && !cb_.publishNodeAndService(cb_.ctx, true)) {
+            (void)reg_.unpublish();
+            broker_.onDisconnect();
+            propertiesReady_ = false;
+            return DpExtRegError::PublishFailed;
+        }
     }
     active_ = true;
     const DpExtRegError hp = reg_.startHotplug(reg_.generation());
@@ -244,8 +253,9 @@ void DpExtProvider::onDisconnect() {
 }
 
 void DpExtProvider::beginDisconnect() {
-    broker_.onDisconnect();
     active_ = false;
+    propertiesReady_ = false;
+    broker_.onDisconnect();
 }
 
 void DpExtProvider::finishDisconnect() {
@@ -257,7 +267,7 @@ void DpExtProvider::finishDisconnect() {
 }
 
 bool DpExtProvider::selectMode(uint32_t index) {
-    if (index >= broker_.modes().count) return false;
+    if (!propertiesReady_ || broker_.status().pendingSequence || index >= broker_.modes().count) return false;
     const DpDisplayMode &m = broker_.modes().modes[index];
     if (cb_.applyMode && !cb_.applyMode(cb_.ctx, m, index)) return false;
     if (!broker_.selectMode(index)) return false;
@@ -267,7 +277,7 @@ bool DpExtProvider::selectMode(uint32_t index) {
 }
 
 bool DpExtProvider::submitSwap(const DpSwapRequest &request) {
-    return broker_.submitSwap(request);
+    return active_ && broker_.submitSwap(request);
 }
 
 void DpExtProvider::onVsync(uint64_t timestampNs) {
@@ -281,8 +291,8 @@ bool DpExtProvider::setTopology(DpTopology topology) {
 void DpExtProvider::shutdown() {
     onDisconnect();
     if (reg_.published()) {
+        if (cb_.publishNodeAndService && !cb_.publishNodeAndService(cb_.ctx, false)) return;
         (void)reg_.unpublish();
-        if (cb_.publishNodeAndService) cb_.publishNodeAndService(cb_.ctx, false);
     }
     reg_.disable();
     active_ = false;

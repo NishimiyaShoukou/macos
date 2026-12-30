@@ -30,11 +30,13 @@
 namespace GaokunDp {
 
 constexpr uint32_t kDpDpuBase = 0x0ae01000u;
-constexpr uint32_t kDpDpuCtl2Base = 0x0ae17000u;
+constexpr uint32_t kDpDpuCtl1Base = kDpDpuBase + 0x16000u;
+constexpr uint32_t kDpDpuCtl2Base = kDpDpuBase + 0x17000u;
 constexpr uint32_t kDpDpuVig2Base = 0x0ae09000u; // kDpDpuBase + 0x8000
 constexpr uint32_t kDpDpuLm2Base = 0x0ae47000u;  // +0x46000
 constexpr uint32_t kDpDpuLm3Base = 0x0ae48000u;  // +0x47000 (2-LM only)
-constexpr uint32_t kDpDpuMerge3d0Base = 0x0ae4f000u; // +0x4e000
+constexpr uint32_t kDpDpuMerge3d1Base = kDpDpuBase + 0x4f000u; // PP2/PP3
+constexpr uint32_t kDpMerge1Mask = 1u << 1;
 constexpr uint32_t kDpDpuPp2Base = 0x0ae6c000u;  // +0x6b000
 constexpr uint32_t kDpDpuIntf0Base = 0x0ae35000u; // +0x34000
 
@@ -240,6 +242,8 @@ private:
     uint32_t iova_ = 0, stride_ = 0, color_ = 0;
     uint16_t width_ = 0, height_ = 0;
     uint32_t writeCount_ = 0;
+    uint32_t savedMux_ = 0, savedLm2_ = 0, savedLm3_ = 0;
+    bool stopPending_ = false;
     bool twoLm_ = false;
     bool prepared_ = false;
     DpDpuDsiGuard guardBefore_{};

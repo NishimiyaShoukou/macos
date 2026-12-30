@@ -691,6 +691,42 @@ static void testEdid() {
         CHECK_EQ(res.info.preferredMode.refreshHz, 60u);
     }
     {
+        // Two declared extensions (live HKC Warship S7W): read all blocks up
+        // to kEdidMaxBlocks, parse DTDs from every CTA extension.
+        MockDpAuxDevice dev;
+        dev.edid = makeEdid(true, true, false);
+        dev.edid[126] = 2;
+        setChecksum(dev.edid, 0);
+        std::vector<uint8_t> x(128, 0);
+        x[0] = 0x02; x[1] = 0x03; x[2] = 4;
+        writeDtd(&x[4], 7425, 1280, 370, 720, 30, 110, 40, 5, 5);
+        setChecksum(x, 0);
+        dev.edid.insert(dev.edid.end(), x.begin(), x.end());
+        DpAux aux(mockBus(dev));
+        CHECK_EQ((int)aux.init(), (int)DpAuxStatus::Ok);
+        DpEdidReadResult res;
+        CHECK_EQ((int)aux.readEdid(true, res), (int)DpAuxStatus::Ok);
+        CHECK(edidReadOk(res));
+        CHECK_EQ(res.blocksRead, 3u);
+        CHECK_EQ(res.declaredExtensions, 2u);
+        CHECK_EQ(res.info.extensionCount, 2u);
+        CHECK_EQ(res.info.blocksParsed, 3u);
+        CHECK_EQ(res.info.modeCount, 2u);
+        CHECK_EQ(res.info.modes[1].hActive, 1280u);
+        CHECK(edidChecksumOk(res.raw));
+        CHECK(edidChecksumOk(res.raw + 128));
+        CHECK(edidChecksumOk(res.raw + 256));
+        DpEdidReadResult base;
+        CHECK_EQ((int)aux.readEdid(false, base), (int)DpAuxStatus::Ok);
+        CHECK_EQ(base.blocksRead, 1u);
+        dev.edid[256 + 127] ^= 1;
+        DpEdidReadResult bad;
+        CHECK_EQ((int)aux.readEdid(true, bad), (int)DpAuxStatus::Ok);
+        CHECK_EQ((int)bad.parse, (int)EdidError::ExtensionChecksum);
+        CHECK_EQ(bad.blocksRead, 3u);
+        CHECK(!edidReadOk(bad));
+    }
+    {
         // Bad base checksum: transport succeeds but parse fails; no extension attempted.
         MockDpAuxDevice dev;
         dev.edid = makeEdid(true, true, false);
@@ -1249,6 +1285,17 @@ static void testProbeFailuresAndRollback() {
         CHECK((dev.regs[tlmmGpioCtlAddr(kTlmmGpioSbuC0)] & kSbuGpioCtlValueMask) == kSbuGpioCtlDesired);
         CHECK_EQ(dev.regs[kQmp0Base + kQmpComRegPhyModeCtrl], 0x02u);
         CHECK((dev.aux.auxCtrl & kDpAuxCtrlEnable) != 0u);
+        CHECK(out.releasePending);
+        CHECK(!gaokunDpProbeRelease(MmioBus{}, out));
+        CHECK(out.releasePending);
+        CHECK(gaokunDpProbeRelease(probeMockBus(dev), out));
+        CHECK(!out.releasePending && out.rollbackAttempted && out.restorePerformed);
+        CHECK(out.sbuRestored && out.qmpRestored && out.bcrRestored);
+        CHECK(out.dpRestored && out.clocksRestored && out.auxDisabled);
+        CHECK((dev.aux.auxCtrl & kDpAuxCtrlEnable) == 0u);
+        const auto count = dev.writes.size();
+        CHECK(gaokunDpProbeRelease(probeMockBus(dev), out));
+        CHECK_EQ(dev.writes.size(), count);
     }
 }
 

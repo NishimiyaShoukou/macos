@@ -71,6 +71,7 @@ enum class DpExtRegError : int32_t {
     NotPublished = 4,
     StaleGeneration = 5,
     NotConnected = 6,
+    PublishFailed = 7,
 };
 
 inline const char *dpExtRegErrorName(DpExtRegError e) {
@@ -81,6 +82,7 @@ inline const char *dpExtRegErrorName(DpExtRegError e) {
         case DpExtRegError::AlreadyPublished: return "already_published";
         case DpExtRegError::NotPublished: return "not_published";
         case DpExtRegError::StaleGeneration: return "stale_generation";
+        case DpExtRegError::PublishFailed: return "publish_failed";
         case DpExtRegError::NotConnected: return "not_connected";
     }
     return "unknown";
@@ -136,13 +138,14 @@ struct DpExtProviderCallbacks {
     // Materialise TimingElements (2000+i), DisplayAttributes, colorimetry=1
     // ColorElements, IOMFBMaxSrcPixels/ScalingLimits, UUID and EDID properties
     // BEFORE registerService.
-    void (*publishProperties)(void *ctx, const DpModeList &modes,
+    bool (*publishProperties)(void *ctx, const DpModeList &modes,
                               const DpTimingElement *elements,
                               uint8_t elementCount,
                               const char *uuid,
-                              const DpEdidInfo *identity) = nullptr;
+                              const DpEdidReadResult *edid) = nullptr;
     // Create/destroy /arm-io/dispext0 and call registerService together.
-    void (*publishNodeAndService)(void *ctx, bool publish) = nullptr;
+    // Failure must leave both registry objects in their previous state.
+    bool (*publishNodeAndService)(void *ctx, bool publish) = nullptr;
     // native_legacy_hotplug_notify(this, connected ? 1 : 0).
     void (*hotplugNotify)(void *ctx, bool connected) = nullptr;
     // Reconfigure DPU/link/stream for a new mode (called before the broker
@@ -204,6 +207,7 @@ private:
     char uuid_[37] = {};
     DpEdidInfo identity_{};
     bool active_ = false;
+    bool propertiesReady_ = false;
 };
 
 } // namespace GaokunDp

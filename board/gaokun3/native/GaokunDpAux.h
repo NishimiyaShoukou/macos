@@ -254,7 +254,10 @@ inline void parseDpcd(const uint8_t raw[16], DpDpcdInfo &out) {
 // EDID (base block + optional first extension) and integer-only parsing
 // --------------------------------------------------------------------------
 constexpr uint32_t kEdidBlockBytes = 128u;
-constexpr uint32_t kEdidMaxBlocks = 2u; // base + first extension (M1)
+// Base + up to 3 extensions. The live E Go monitor (HKC Warship S7W) declares
+// two extensions; M1 only read base+first and a strict provider check then
+// rejected that EDID. readEdidBlock() already supports E-DDC segment 1.
+constexpr uint32_t kEdidMaxBlocks = 4u;
 constexpr uint32_t kEdidChunkBytes = 16u; // DP_AUX_MAX_PAYLOAD_BYTES
 constexpr uint32_t kEdidMaxModes = 8u;
 constexpr uint8_t kEdidI2cAddr = 0x50u;
@@ -416,8 +419,9 @@ inline EdidError parseEdid(const uint8_t *raw, size_t len, DpEdidInfo &out) {
 
     const uint32_t blocks = (uint32_t)(len / kEdidBlockBytes);
     const uint32_t parseBlocks = (blocks > kEdidMaxBlocks) ? kEdidMaxBlocks : blocks;
-    if (parseBlocks >= 2u && !edidChecksumOk(raw + kEdidBlockBytes)) {
-        return EdidError::ExtensionChecksum;
+    for (uint32_t b = 1u; b < parseBlocks; ++b) {
+        if (!edidChecksumOk(raw + b * kEdidBlockBytes))
+            return EdidError::ExtensionChecksum;
     }
 
     uint16_t mfg = (uint16_t)(((uint16_t)raw[8] << 8) | raw[9]);
@@ -464,14 +468,15 @@ inline EdidError parseEdid(const uint8_t *raw, size_t len, DpEdidInfo &out) {
     }
 
     if (parseBlocks >= 2u) {
-        const uint8_t *ext = raw + kEdidBlockBytes;
         out.extensionIncluded = true;
-        out.extensionTag = ext[0];
-        out.extensionRevision = ext[1];
-        // CTA-861 extension: DTDs start at ext[2] when that offset is in the
-        // data block area. Only DTDs are parsed; CTA VIC-only displays have
-        // no DTD and will simply report hasPreferredMode=false in M1.
-        if (ext[0] == 0x02u) {
+        out.extensionTag = raw[kEdidBlockBytes];
+        out.extensionRevision = raw[kEdidBlockBytes + 1u];
+        // Parse DTDs from every CTA-861 extension (monitors commonly declare
+        // two: CTA + another CTA/DisplayID). CTA VIC-only blocks are handled
+        // by the display layer; DpEdidInfo carries only DTDs.
+        for (uint32_t b = 1u; b < parseBlocks; ++b) {
+            const uint8_t *ext = raw + b * kEdidBlockBytes;
+            if (ext[0] != 0x02u) continue;
             const uint32_t dtdOff = ext[2];
             if (dtdOff >= 4u && dtdOff + 18u <= kEdidBlockBytes) {
                 for (uint32_t off = dtdOff; off + 18u <= kEdidBlockBytes; off += 18u) {
@@ -645,9 +650,13 @@ public:
         if (outBlock == nullptr || blockIndex >= 4u) return DpAuxStatus::InvalidArgument;
         const uint8_t segment = (uint8_t)(blockIndex >> 1);
         const uint32_t baseOffset = ((blockIndex & 1u) != 0u) ? 128u : 0u;
-        if (segment != 0u) {
+        // E-DDC segment pointer persists across reads. Track our last value
+        // and explicitly return to segment 0 after a block-2/3 read so a
+        // retry (or provider re-reading EDID) starts from the base block.
+        if (segment != edidSegment_) {
             const DpAuxStatus rc = i2cWrite(kEdidSegmentI2cAddr, &segment, 1u);
             if (rc != DpAuxStatus::Ok) return rc;
+            edidSegment_ = segment;
         }
         for (uint32_t pos = 0; pos < kEdidBlockBytes; pos += kEdidChunkBytes) {
             const uint8_t offset = (uint8_t)(baseOffset + pos);
@@ -662,7 +671,7 @@ public:
     }
 
     // Read EDID base block and, if declared by base[126] and readExtension is
-    // true, the first extension block. Transport and parse results are kept
+    // true, every declared extension up to kEdidMaxBlocks. Transport and parse results are kept
     // separately so diagnostics can distinguish "no AUX answer" from "bad
     // checksum/header". On a transport failure the partially filled raw
     // buffer and block count are still returned.
@@ -684,9 +693,13 @@ public:
         if (readExtension && baseErr == EdidError::Ok && out.declaredExtensions > 0u) {
             out.extensionRequested = true;
             out.extensionAttempted = true;
-            out.transport = readEdidBlock(1u, out.raw + kEdidBlockBytes);
-            if (out.transport != DpAuxStatus::Ok) return out.transport;
-            out.blocksRead = 2u;
+            uint32_t want = (uint32_t)out.declaredExtensions + 1u;
+            if (want > kEdidMaxBlocks) want = kEdidMaxBlocks;
+            for (uint32_t b = 1u; b < want; ++b) {
+                out.transport = readEdidBlock((uint8_t)b, out.raw + b * kEdidBlockBytes);
+                if (out.transport != DpAuxStatus::Ok) return out.transport;
+                out.blocksRead = (uint8_t)(b + 1u);
+            }
         }
 
         out.parse = parseEdid(out.raw, (size_t)out.blocksRead * kEdidBlockBytes, out.info);
@@ -698,6 +711,7 @@ private:
     DpAuxConfig cfg_{};
     DpAuxStats stats_{};
     bool initialized_ = false;
+    uint8_t edidSegment_ = 0;
     uint32_t lastIsr_ = 0;
     uint32_t lastAuxStatus_ = 0;
 

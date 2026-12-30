@@ -114,9 +114,25 @@ struct DpProbeRequest {
     uint32_t pollTimeoutUs = 0;
 };
 
+// Preserve acquisition flags, never pointers to the temporary probe objects.
+struct DpProbeResources {
+    bool sbuTouched = false;
+    bool auxClockAcquired = false;
+    bool gccAuxAcquired = false;
+    bool gccComAcquired = false;
+    bool gccRefAcquired = false;
+    bool gccPipeAcquired = false;
+    bool dpTouched = false;
+    bool bcrTouched = false;
+    bool qmpTouched = false;
+    bool auxInited = false;
+};
+
 // Filled even for skips/failures where possible. Raw register snapshots are
 // included so a read-only sysctl/GK3DP log can show exactly where we stopped.
 struct DpProbeResult {
+    DpProbeResources held{};
+    bool releasePending = false;
     DpProbeStatus status = DpProbeStatus::SkippedBootArg;
     char detail[96] = {};
     GkDpEcState ec{};
@@ -210,6 +226,10 @@ DpProbeStatus gaokunDpProbeGate(uint32_t bootArgValue, const GkDpEcState &ec,
 // Always writes *out (reset at entry). Returns out->status.
 DpProbeStatus gaokunDpProbeRun(const MmioBus &bus, const DpProbeRequest &request,
                                DpProbeResult &out);
+
+// Single-owner release after stopping downstream video. Use the original bus
+// and result. A second call never writes MMIO, even after a failed readback.
+bool gaokunDpProbeRelease(const MmioBus &bus, DpProbeResult &out);
 
 // One-shot wrapper for the future kernel hook: gate first, then claim an
 // atomic "attempted" slot. Skips due to gate do NOT consume the slot.

@@ -109,33 +109,38 @@ constexpr CtaVicEntry kCtaVics[] = {
 void appendCtaModes(const DpEdidReadResult &edid, DpModeList &out,
                     bool &havePreferred) {
     // Only parse real extension data: readEdid() sets extensionIncluded and
-    // blocksRead when it fetched block 1; tests/builders may set either.
+    // blocksRead when it fetched extensions; tests/builders may set either.
     if (!edid.info.extensionIncluded && edid.blocksRead < 2u) return;
-    const uint8_t *ext = edid.raw + kEdidBlockBytes;
-    if (ext[0] != 0x02u) return; // CTA-861, not DisplayID/other
-    uint32_t dtdOff = ext[2];
-    if (dtdOff < 4u || dtdOff > kEdidBlockBytes) dtdOff = 127u;
-    uint32_t pos = 4u;
+    uint32_t blocks = edid.blocksRead;
+    if (blocks < 2u) blocks = edid.info.blocksParsed;
+    if (blocks > kEdidMaxBlocks) blocks = kEdidMaxBlocks;
     DpDisplayMode firstNative{}, firstAny{};
     bool hasNative = false, hasAny = false;
-    while (pos < dtdOff) {
-        const uint8_t hdr = ext[pos];
-        const uint8_t tag = (uint8_t)(hdr >> 5);
-        const uint8_t len = (uint8_t)(hdr & 0x1fu);
-        if (pos + 1u + len > dtdOff) break;
-        if (tag == 2u) { // Video Data Block: 7-bit SVD VIC + native bit7
-            for (uint32_t i = 0; i < len; ++i) {
-                const uint8_t svd = ext[pos + 1u + i];
-                DpDisplayMode m{};
-                if (!dpCtaVicMode((uint8_t)(svd & 0x7fu), m)) continue;
-                addMode(out, m);
-                if (!hasAny) { firstAny = m; hasAny = true; }
-                if ((svd & 0x80u) != 0u && !hasNative) {
-                    firstNative = m; hasNative = true;
+    for (uint32_t b = 1u; b < blocks; ++b) {
+        const uint8_t *ext = edid.raw + b * kEdidBlockBytes;
+        if (ext[0] != 0x02u) continue; // CTA-861, not DisplayID/other
+        uint32_t dtdOff = ext[2];
+        if (dtdOff < 4u || dtdOff > kEdidBlockBytes) dtdOff = 127u;
+        uint32_t pos = 4u;
+        while (pos < dtdOff) {
+            const uint8_t hdr = ext[pos];
+            const uint8_t tag = (uint8_t)(hdr >> 5);
+            const uint8_t len = (uint8_t)(hdr & 0x1fu);
+            if (pos + 1u + len > dtdOff) break;
+            if (tag == 2u) { // Video Data Block: 7-bit SVD VIC + native bit7
+                for (uint32_t i = 0; i < len; ++i) {
+                    const uint8_t svd = ext[pos + 1u + i];
+                    DpDisplayMode m{};
+                    if (!dpCtaVicMode((uint8_t)(svd & 0x7fu), m)) continue;
+                    addMode(out, m);
+                    if (!hasAny) { firstAny = m; hasAny = true; }
+                    if ((svd & 0x80u) != 0u && !hasNative) {
+                        firstNative = m; hasNative = true;
+                    }
                 }
             }
+            pos += 1u + len;
         }
-        pos += 1u + len;
     }
     if (!havePreferred && hasAny) {
         DpDisplayMode pick = hasNative ? firstNative : firstAny;
@@ -349,6 +354,7 @@ void DpDisplayBroker::onDisconnect() {
         const uint32_t seq = pendingSeq_;
         swapPending_ = false;
         pendingSeq_ = 0;
+        status_.pendingSequence = 0;
         if (callbacks_.onSwapComplete) callbacks_.onSwapComplete(callbacks_.ctx, seq, false);
     }
     if (status_.published || callbacks_.onHotplug)

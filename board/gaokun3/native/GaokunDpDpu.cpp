@@ -117,30 +117,20 @@ bool DpDpuPipe::wr(uint32_t addr, uint32_t v) {
 }
 
 bool DpDpuPipe::checkIdle(DpDpuResult &r) const {
-    uint32_t v = 0;
-    if (!rd(kDpDpuIntf0Base + kIntfTimingEngineEn, v) ||
-        !rd(kDpDpuCtl2Base + kCtlIntfActive, v) ||
-        !rd(kDpDpuCtl2Base + kCtlFetchPipeActive, v) ||
-        !rd(kDpDpuVig2Base + kSsppSrcSize, v) ||
-        !rd(kDpDpuVig2Base + kSsppSrc0Addr, v) ||
-        !rd(kDpDpuLm2Base + kLmOutSize, v) ||
-        !rd(kDpDpuLm3Base + kLmOutSize, v) ||
-        !rd(kDpDpuCtl2Base + kCtlMerge3dActive, v) ||
-        !rd(kDpDpuMerge3d0Base + 0x004u, v)) {
+    uint32_t en = 0, intf = 0, fetch = 0, size = 0, addr = 0, lm = 0, lm3 = 0;
+    uint32_t mrgAct = 0, mrgMode = 0;
+    if (!rd(kDpDpuIntf0Base + kIntfTimingEngineEn, en) ||
+        !rd(kDpDpuCtl2Base + kCtlIntfActive, intf) ||
+        !rd(kDpDpuCtl2Base + kCtlFetchPipeActive, fetch) ||
+        !rd(kDpDpuVig2Base + kSsppSrcSize, size) ||
+        !rd(kDpDpuVig2Base + kSsppSrc0Addr, addr) ||
+        !rd(kDpDpuLm2Base + kLmOutSize, lm) ||
+        !rd(kDpDpuLm3Base + kLmOutSize, lm3) ||
+        !rd(kDpDpuCtl2Base + kCtlMerge3dActive, mrgAct) ||
+        !rd(kDpDpuMerge3d1Base + 0x004u, mrgMode)) {
         r.error = DpDpuError::BusReadInvalid;
         return false;
     }
-    uint32_t en = 0, intf = 0, fetch = 0, size = 0, addr = 0, lm = 0, lm3 = 0;
-    uint32_t mrgAct = 0, mrgMode = 0;
-    rd(kDpDpuIntf0Base + kIntfTimingEngineEn, en);
-    rd(kDpDpuCtl2Base + kCtlIntfActive, intf);
-    rd(kDpDpuCtl2Base + kCtlFetchPipeActive, fetch);
-    rd(kDpDpuVig2Base + kSsppSrcSize, size);
-    rd(kDpDpuVig2Base + kSsppSrc0Addr, addr);
-    rd(kDpDpuLm2Base + kLmOutSize, lm);
-    rd(kDpDpuLm3Base + kLmOutSize, lm3);
-    rd(kDpDpuCtl2Base + kCtlMerge3dActive, mrgAct);
-    rd(kDpDpuMerge3d0Base + 0x004u, mrgMode);
     // CTL_START is a trigger bit (self-clearing on hardware), so it is not
     // evidence that the pipe is busy; INTF0 timing-en/CTL2 masks/VIG2/LM2 are.
     if ((en & 1u) != 0u || intf != 0u || fetch != 0u ||
@@ -154,16 +144,16 @@ bool DpDpuPipe::checkIdle(DpDpuResult &r) const {
 }
 
 void DpDpuPipe::disableTarget() {
+    stopPending_ = true;
     // Stop INTF0 first, then tear down CTL2/VIG2/LM2 state. CTL0/CTL1/INTF1/2,
     // VIG0/1 and LM0/1 are never referenced in this function.
     wr(kDpDpuIntf0Base + kIntfTimingEngineEn, 0u);
     // Wait for the INTF status is_en bit to drop (up to 50 ms) before
-    // dismantling the CTL path; if a mock/hardware keeps it set we still
-    // tear down after the bounded wait.
+    // dismantling the CTL path. Retain mappings if DMA may still be live.
     for (uint32_t waited = 0;;) {
         uint32_t st = 0;
         if (rd(kDpDpuIntf0Base + kIntfStatus, st) && (st & 1u) == 0u) break;
-        if (waited >= 50000u) break;
+        if (waited >= 50000u) return;
         bus_.delayUs(bus_.ctx, 100u);
         waited += 100u;
     }
@@ -172,33 +162,39 @@ void DpDpuPipe::disableTarget() {
     const bool twoLm = twoLm_;
     wr(kDpDpuCtl2Base + kCtlLayerLm2, 0u);
     wr(kDpDpuCtl2Base + kCtlLayerExtLm2, 0u);
-    wr(kDpDpuCtl2Base + kCtlLayerLm3, 0u);
-    wr(kDpDpuCtl2Base + kCtlLayerExtLm3, 0u);
+    if (twoLm) {
+        wr(kDpDpuCtl2Base + kCtlLayerLm3, 0u);
+        wr(kDpDpuCtl2Base + kCtlLayerExtLm3, 0u);
+    }
     wr(kDpDpuCtl2Base + kCtlMerge3dActive, 0u);
-    if (twoLm) wr(kDpDpuCtl2Base + kCtlMerge3dFlush, 1u);
+    if (twoLm) wr(kDpDpuCtl2Base + kCtlMerge3dFlush, kDpMerge1Mask);
     wr(kDpDpuCtl2Base + kCtlIntfFlush, 1u);
     const uint32_t flushMask = twoLm ? kCtlFlushTwoLmIntf : kCtlFlushOneLmIntf;
     wr(kDpDpuCtl2Base + kCtlFlush, flushMask);
     wr(kDpDpuCtl2Base + kCtlStart, 1u);
-    (void)waitFlushCleared(flushMask, 50000u);
+    if (!waitFlushCleared(flushMask, 50000u)) return;
     wr(kDpDpuVig2Base + kSsppSrcSize, 0u);
     wr(kDpDpuVig2Base + kSsppSrc0Addr, 0u);
+    wr(kDpDpuLm2Base, savedLm2_);
     wr(kDpDpuLm2Base + kLmOutSize, 0u);
     wr(kDpDpuLm2Base + kLmBlend0Op, 0u);
     wr(kDpDpuLm2Base + kLmBlend0ConstAlpha, 0u);
-    wr(kDpDpuLm3Base + kLmOutSize, 0u);
-    wr(kDpDpuLm3Base + 0x000u, 0u);
-    wr(kDpDpuLm3Base + kLmBlend0Op, 0u);
-    wr(kDpDpuLm3Base + kLmBlend0ConstAlpha, 0u);
-    wr(kDpDpuMerge3d0Base + 0x004u, 0u);
-    // Restore INTF_MUX to PP0 (0) while preserving upper bits.
+    if (twoLm) {
+        wr(kDpDpuLm3Base + kLmOutSize, 0u);
+        wr(kDpDpuLm3Base, savedLm3_);
+        wr(kDpDpuLm3Base + kLmBlend0Op, 0u);
+        wr(kDpDpuLm3Base + kLmBlend0ConstAlpha, 0u);
+        wr(kDpDpuMerge3d1Base + 0x004u, 0u);
+    }
+    // Restore original INTF_MUX selection while preserving upper bits.
     {
         uint32_t mux = 0;
         if (rd(kDpDpuIntf0Base + 0x25cu, mux))
-            wr(kDpDpuIntf0Base + 0x25cu, mux & ~0x0fu);
+            wr(kDpDpuIntf0Base + 0x25cu, (mux & ~0x0fu) | (savedMux_ & 0x0fu));
     }
     wr(kDpDpuCtl2Base + kCtlTop, 0u);
     twoLm_ = false;
+    stopPending_ = false;
 }
 
 DpDpuError DpDpuPipe::prepare(const DpDisplayMode &mode, bool solid,
@@ -234,12 +230,12 @@ DpDpuError DpDpuPipe::prepare(const DpDisplayMode &mode, bool solid,
     if (!solid) {
         if (iova == 0u || (iova & 3u) != 0u ||
             stride < (uint32_t)mode.width * 4u || (stride & 3u) != 0u ||
-            stride > 0xffffu) {
+            stride > 0xffffu || uint64_t(iova)+uint64_t(stride)*mode.height > (1ull<<32)) {
             r.error = DpDpuError::BufferInvalid;
             return r.error;
         }
     }
-    if (active_ || prepared_) {
+    if (active_ || prepared_ || stopPending_) {
         r.error = DpDpuError::TargetBusy;
         return r.error;
     }
@@ -263,6 +259,13 @@ DpDpuError DpDpuPipe::prepare(const DpDisplayMode &mode, bool solid,
     const uint32_t w = mode.width, h = mode.height;
     const uint32_t sizeWord = (h << 16) | w;
     const uint32_t lmSizeWord = twoLm ? ((h << 16) | (w >> 1)) : sizeWord;
+    // Read every RMW operand before touching the target, including LM3.
+    if (!rd(kDpDpuIntf0Base + 0x25cu, savedMux_) ||
+        !rd(kDpDpuLm2Base, savedLm2_) ||
+        (twoLm && !rd(kDpDpuLm3Base, savedLm3_))) {
+        r.error = DpDpuError::BusReadInvalid;
+        return r.error;
+    }
     const uint32_t startWrites = writeCount_;
     r.twoLm = twoLm;
     twoLm_ = twoLm;
@@ -294,14 +297,7 @@ DpDpuError DpDpuPipe::prepare(const DpDisplayMode &mode, bool solid,
     wr(kDpDpuIntf0Base + kIntfFrameLineCountEn, kIntfFrameLineCountEnValue);
     wr(kDpDpuIntf0Base + kIntfConfig, t.config);
     wr(kDpDpuIntf0Base + kIntfPanelFormat, kIntfPanelFormatArgb8888);
-    {
-        uint32_t mux = 0;
-        if (!rd(kDpDpuIntf0Base + 0x25cu, mux)) {
-            r.error = DpDpuError::BusReadInvalid;
-            return r.error;
-        }
-        wr(kDpDpuIntf0Base + 0x25cu, (mux & ~0x0fu) | 2u); // PP2, RMW low nibble
-    }
+    wr(kDpDpuIntf0Base + 0x25cu, (savedMux_ & ~0x0fu) | 2u);
 
     // 2. VIG2 source rectangle + format.
     wr(kDpDpuVig2Base + kSsppSrcSize, sizeWord);
@@ -324,28 +320,15 @@ DpDpuError DpDpuPipe::prepare(const DpDisplayMode &mode, bool solid,
     wr(kDpDpuVig2Base + kSsppUbwcErrStatus, 0x80000000u);
 
     // 3. LM2: stage 0, foreground/before-background blend constants.
-    {
-        uint32_t lmOld = 0;
-        if (!rd(kDpDpuLm2Base + 0x000u, lmOld)) {
-            r.error = DpDpuError::BusReadInvalid;
-            return r.error;
-        }
-        wr(kDpDpuLm2Base + 0x000u, (lmOld & 0xc0000000u) | kLmOpModeStage0);
-    }
+    wr(kDpDpuLm2Base, (savedLm2_ & 0xc0000000u) | kLmOpModeStage0);
     wr(kDpDpuLm2Base + kLmOutSize, lmSizeWord);
     wr(kDpDpuLm2Base + kLmBlend0Op, 0x00000100u);
     wr(kDpDpuLm2Base + kLmBlend0ConstAlpha, 0x00ff0000u);
     if (twoLm) {
-        uint32_t lm3Old = 0;
-        if (!rd(kDpDpuLm3Base + 0x000u, lm3Old)) {
-            r.error = DpDpuError::BusReadInvalid;
-            disableTarget();
-            return r.error;
-        }
         // Right mixer = bit31, stage0 enable = bit1. Both LMs get half of the
         // line width; a single VIG2 feeds both via the mixer split.
         wr(kDpDpuLm3Base + 0x000u,
-           (lm3Old & 0xc0000000u) | 0x80000000u | kLmOpModeStage0);
+           (savedLm3_ & 0xc0000000u) | 0x80000000u | kLmOpModeStage0);
         wr(kDpDpuLm3Base + kLmOutSize, lmSizeWord);
         wr(kDpDpuLm3Base + kLmBlend0Op, 0x00000100u);
         wr(kDpDpuLm3Base + kLmBlend0ConstAlpha, 0x00ff0000u);
@@ -364,9 +347,9 @@ DpDpuError DpDpuPipe::prepare(const DpDisplayMode &mode, bool solid,
         wr(kDpDpuCtl2Base + kCtlLayerExtLm3, 0u);
         wr(kDpDpuCtl2Base + kCtlLayerExt2Lm3, 0u);
         wr(kDpDpuCtl2Base + kCtlLayerExt3Lm3, 0u);
-        wr(kDpDpuCtl2Base + kCtlMerge3dActive, 1u);
-        wr(kDpDpuCtl2Base + kCtlMerge3dFlush, 1u);
-        wr(kDpDpuMerge3d0Base + 0x004u, kMerge3dModeH);
+        wr(kDpDpuCtl2Base + kCtlMerge3dActive, kDpMerge1Mask);
+        wr(kDpDpuCtl2Base + kCtlMerge3dFlush, kDpMerge1Mask);
+        wr(kDpDpuMerge3d1Base + 0x004u, kMerge3dModeH);
     } else {
         wr(kDpDpuCtl2Base + kCtlMerge3dActive, 0u);
     }
@@ -418,7 +401,7 @@ DpDpuError DpDpuPipe::kickoff(DpDpuResult *out) {
     uint32_t frame0 = 0;
     (void)rd(kDpDpuIntf0Base + 0x0acu, frame0);
 
-    if (twoLm) wr(kDpDpuCtl2Base + kCtlMerge3dFlush, 1u);
+    if (twoLm) wr(kDpDpuCtl2Base + kCtlMerge3dFlush, kDpMerge1Mask);
     wr(kDpDpuCtl2Base + kCtlIntfFlush, 1u);
     const uint32_t flushMask = twoLm ? kCtlFlushTwoLmIntf : kCtlFlushOneLmIntf;
     wr(kDpDpuCtl2Base + kCtlFlush, flushMask);
@@ -466,7 +449,7 @@ DpDpuError DpDpuPipe::kickoff(DpDpuResult *out) {
         if (!ok) r.failedReadback = kDpDpuLm3Base + kLmOutSize;
     }
     if (ok && twoLm) {
-        ok = rd(kDpDpuCtl2Base + kCtlMerge3dActive, rb) && (rb & 1u) != 0u;
+        ok = rd(kDpDpuCtl2Base + kCtlMerge3dActive, rb) && (rb & kDpMerge1Mask) != 0u;
         if (!ok) r.failedReadback = kDpDpuCtl2Base + kCtlMerge3dActive;
     }
     if (!ok) {
@@ -552,7 +535,8 @@ DpDpuError DpDpuPipe::flipLinear(uint32_t iova, uint32_t strideBytes,
         return r.error;
     }
     if (iova == 0u || (iova & 3u) != 0u || strideBytes < (uint32_t)width_ * 4u ||
-        (strideBytes & 3u) != 0u || strideBytes > 0xffffu) {
+        (strideBytes & 3u) != 0u || strideBytes > 0xffffu ||
+        uint64_t(iova)+uint64_t(strideBytes)*height_ > (1ull<<32)) {
         r.error = DpDpuError::BufferInvalid;
         if (out) *out = r;
         return r.error;
@@ -575,8 +559,7 @@ DpDpuError DpDpuPipe::flipLinear(uint32_t iova, uint32_t strideBytes,
         return r.error;
     }
     uint32_t frame0 = 0;
-    (void)rd(kDpDpuIntf0Base + 0x0acu, frame0);
-    if (!waitFrameAdvance(frame0, 50000u)) {
+    if (!rd(kDpDpuIntf0Base + 0x0acu, frame0) || !waitFrameAdvance(frame0, 50000u)) {
         r.error = DpDpuError::ReadbackFailed;
         r.failedReadback = kDpDpuIntf0Base + 0x0acu;
         if (out) *out = r;
@@ -586,6 +569,12 @@ DpDpuError DpDpuPipe::flipLinear(uint32_t iova, uint32_t strideBytes,
     if (!rd(kDpDpuVig2Base + kSsppSrc0Addr, rb) || rb != iova) {
         r.error = DpDpuError::ReadbackFailed;
         r.failedReadback = kDpDpuVig2Base + kSsppSrc0Addr;
+        if (out) *out = r;
+        return r.error;
+    }
+    if (!rd(kDpDpuVig2Base + kSsppYStride0, rb) || rb != strideBytes) {
+        r.error = DpDpuError::ReadbackFailed;
+        r.failedReadback = kDpDpuVig2Base + kSsppYStride0;
         if (out) *out = r;
         return r.error;
     }
@@ -609,7 +598,7 @@ DpDpuError DpDpuPipe::flipLinear(uint32_t iova, uint32_t strideBytes,
 DpDpuError DpDpuPipe::stop(DpDpuResult *out) {
     DpDpuResult r = last_;
     r.error = DpDpuError::Ok;
-    if (!active_ && !prepared_) {
+    if (!active_ && !prepared_ && !stopPending_) {
         r.active = false;
         if (out) *out = r;
         return DpDpuError::Ok;
@@ -622,6 +611,14 @@ DpDpuError DpDpuPipe::stop(DpDpuResult *out) {
     }
     const uint32_t startWrites = writeCount_;
     disableTarget();
+    if (stopPending_) {
+        active_ = false;
+        r.active = false;
+        r.error = DpDpuError::ReadbackFailed;
+        last_ = r;
+        if (out) *out = r;
+        return r.error;
+    }
     prepared_ = false;
     r.writes = writeCount_ - startWrites;
     active_ = false;
