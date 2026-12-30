@@ -3379,9 +3379,13 @@ def main() -> int:
         cpp = td_path / "gaokun_dp_bringup_host.cpp"
         cpp.write_text(EMBEDDED_CPP, encoding="utf-8")
         exe = td_path / ("gaokun_dp_bringup_host.exe" if os.name == "nt" else "gaokun_dp_bringup_host")
+        ver = subprocess.run([cxx, "--version"], capture_output=True, text=True,
+                             encoding="utf-8", errors="replace", timeout=20)
+        is_clang = "clang" in (ver.stdout + ver.stderr).lower()
+        warn_flags = [] if is_clang else ["-Wno-class-memaccess"]
         cmd = [
             cxx, "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror",
-            "-Wno-class-memaccess", "-fno-exceptions", "-fno-rtti",
+            *warn_flags, "-fno-exceptions", "-fno-rtti",
             "-I", str(NATIVE), str(cpp),
             *[str(NATIVE / s) for s in SOURCES], "-o", str(exe),
         ]

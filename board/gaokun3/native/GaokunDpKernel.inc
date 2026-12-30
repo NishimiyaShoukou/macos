@@ -644,6 +644,13 @@ static void dpProbeThread(void *, wait_result_t) {
                         // Build single-mode EDID view matching the programmed 800x600@60Hz
                         // timing while preserving the real sink's raw EDID & identity.
                         GaokunDp::DpEdidReadResult synthEdid = res.edid;
+                        if (synthEdid.blocksRead >= 1u &&
+                            uint32_t(synthEdid.raw[126]) + 1u != synthEdid.blocksRead) {
+                            const uint8_t oldExt = synthEdid.raw[126];
+                            const uint8_t newExt = uint8_t(synthEdid.blocksRead - 1u);
+                            synthEdid.raw[126] = newExt;
+                            synthEdid.raw[127] = uint8_t(synthEdid.raw[127] + oldExt - newExt);
+                        }
                         GaokunDp::DpVideoMode vm{};
                         vm.pixelClockKHz = mode.pixelClockKHz;
                         vm.hActive = mode.width; vm.hBlank = mode.hTotal - mode.width;
@@ -926,7 +933,7 @@ static int sysctlDpSwitch SYSCTL_HANDLER_ARGS {
     const char *name=lane==kLaneUsb?"usb":lane==kLaneVideo?"dp":
         lane==kLaneUsbPreparing?"transition":lane==kLaneIdle?"idle":"fault";
     const auto r=__atomic_load_n(&gDpLatest,__ATOMIC_ACQUIRE);
-    snprintf(msg,sizeof(msg),"R12 step=%u mode=%u phase=%u mux=%u hpd=%u aux_ok=%u enabled=%u lane=%s parked=%u route=%u parks=%u resumes=%u errors=%u\n",
+    snprintf(msg,sizeof(msg),"R18 step=%u mode=%u phase=%u mux=%u hpd=%u aux_ok=%u enabled=%u lane=%s parked=%u route=%u parks=%u resumes=%u errors=%u\n",
              __atomic_load_n(&gDpSubstep,__ATOMIC_ACQUIRE),dpMode(r),__atomic_load_n(&gDpPhase,__ATOMIC_ACQUIRE),(r>>2)&3u,(r>>8)&1u,
              unsigned(r && __atomic_load_n(&gDpAuxPassed,__ATOMIC_ACQUIRE)==r),
              __atomic_load_n(&gDpSwitchEnabled,__ATOMIC_ACQUIRE),name,

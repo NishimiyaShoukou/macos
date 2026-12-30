@@ -14,10 +14,12 @@
 #include <libkern/c++/OSBoolean.h>
 #include <libkern/OSKextLib.h>
 #include "NativeLegacyRequest.h"
+#include "NativeHalfCodes.h"
 #include "OriginalLegacyFramebufferABI.h"
 #endif
 
 extern "C" {
+void flush_dcache64(addr64_t addr, unsigned count, int phys);
 IOMemoryDescriptor *native_legacy_surface_descriptor(OSObject *);
 uint64_t native_legacy_surface_width(OSObject *);
 uint64_t native_legacy_surface_height(OSObject *);
@@ -46,6 +48,27 @@ static constexpr const char *displayKeys[] = {
     "IOMFBUUID","NativeDisplayEDID","DisplayAttributes","Transport","ColorElements",
     "TimingElements","IOMFBMaxSrcPixels","IOMFBScalingLimits","IOMFBNumLayers"
 };
+static uint8_t *extHalfTable() {
+    static uint8_t *table = nullptr;
+    if (table) return table;
+    auto *made = static_cast<uint8_t *>(IOMalloc(32768));
+    if (!made) return nullptr;
+    unsigned code = 0;
+    for (unsigned bits = 0; bits < 32768; ++bits) {
+        while (code < 255 && bits >= native_half::kLinear[code]) ++code;
+        made[bits] = (bits >= 0x7c00) ? (bits == 0x7c00 ? 255 : 0) : uint8_t(code);
+    }
+    if (!__sync_bool_compare_and_swap(&table, static_cast<uint8_t *>(nullptr), made))
+        IOFree(made, 32768);
+    return table;
+}
+static inline bool extIsBgra(uint32_t fmt, uint32_t planes) {
+    return (fmt == GaokunDp::kDpPixelFormatBgra8888 && planes == 0) ||
+           (fmt == 0x26424741u && planes <= 1); // '&BGA'
+}
+static inline bool extIsHalf(uint32_t fmt, uint32_t planes) {
+    return fmt == 0x52476841u && planes == 0; // 'RGhA'
+}
 static bool setElement(OSObject *element,uint64_t id,uint32_t score) {
     // Constants checked against the pinned GopFramebuffer during staging.
     auto *base=reinterpret_cast<uint8_t *>(element);
@@ -94,7 +117,7 @@ class GaokunExternalDisplay final : public IOMobileFramebufferLegacy {
         thread_terminate(current_thread());
     }
 
-    OSObject *surfaceOf(const OriginalLegacySwapRequest *request) const {
+    OSObject *surfaceOf(const OriginalLegacySwapRequest *request, bool logReject = false) const {
         if (!request) return nullptr;
         const auto *p=reinterpret_cast<const uint8_t *>(request);
         auto word=[p](unsigned off){ uint32_t n=0;memcpy(&n,p+off,4);return n; };
@@ -104,18 +127,45 @@ class GaokunExternalDisplay final : public IOMobileFramebufferLegacy {
         if (!surface || layers[1] || layers[2] || layers[3] || !surface->metaCast("IOSurface") ||
             !native_legacy_single_layer_state(word(kRequestMasks),word(kRequestMasks+4),word(kRequestMasks+8)) ||
             word(kRequestDims)!=width || word(kRequestDims+4)!=height ||
-            word(kRequestOptions) || word(kRequestOptions+4) || word(kRequestOptions+8)) return nullptr;
+            word(kRequestOptions) || word(kRequestOptions+4) || word(kRequestOptions+8)) {
+            if (logReject) {
+                static uint32_t rej1 = 0;
+                if (++rej1 <= 6) IOLog("GK3DP-EXT: rej-geom surf=%d dims=%ux%u want=%ux%u masks=%x/%x/%x opts=%x/%x/%x\n",
+                    surface?1:0, word(kRequestDims), word(kRequestDims+4), width, height,
+                    word(kRequestMasks), word(kRequestMasks+4), word(kRequestMasks+8),
+                    word(kRequestOptions), word(kRequestOptions+4), word(kRequestOptions+8));
+            }
+            return nullptr;
+        }
         const unsigned rects[]={kRequestRect0,kRequestRect1};
         for (auto off:rects) if (word(off) || word(off+4) ||
             word(off+8)!=width || word(off+12)!=height) return nullptr;
-        if (native_legacy_surface_format(surface)!=GaokunDp::kDpPixelFormatBgra8888 ||
-            native_legacy_surface_planes(surface)!=0 ||
+        const uint32_t fmt = native_legacy_surface_format(surface);
+        const uint32_t planes = native_legacy_surface_planes(surface);
+        const bool isHalf = extIsHalf(fmt, planes);
+        const bool isBgra = extIsBgra(fmt, planes);
+        if ((!isBgra && !isHalf) ||
             native_legacy_surface_width(surface)<width ||
-            native_legacy_surface_height(surface)<height) return nullptr;
+            native_legacy_surface_height(surface)<height) {
+            if (logReject) {
+                static uint32_t rej2 = 0;
+                if (++rej2 <= 6) IOLog("GK3DP-EXT: rej-fmt fmt=0x%x planes=%u sw=%llu sh=%llu\n",
+                    fmt, planes, native_legacy_surface_width(surface), native_legacy_surface_height(surface));
+            }
+            return nullptr;
+        }
         auto *mem=native_legacy_surface_descriptor(surface);
         const auto pitch=native_legacy_surface_stride(surface);
-        if (!mem || pitch>UINT32_MAX || pitch<width*4u || (pitch&3u) ||
-            pitch*(height-1u)+width*4u>mem->getLength()) return nullptr;
+        const uint64_t bpp = isHalf ? 8u : 4u;
+        if (!mem || pitch>UINT32_MAX || pitch<width*bpp || (pitch&(bpp-1u)) ||
+            pitch*(height-1u)+width*bpp>mem->getLength()) {
+            if (logReject) {
+                static uint32_t rej3 = 0;
+                if (++rej3 <= 6) IOLog("GK3DP-EXT: rej-mem fmt=0x%x pitch=%llu len=%llu\n",
+                    fmt, pitch, mem?uint64_t(mem->getLength()):0ull);
+            }
+            return nullptr;
+        }
         return surface;
     }
     void drain() {
@@ -162,8 +212,18 @@ public:
     bool start(IOService *parent) override {
         if (!IOMobileFramebufferLegacy::start(parent)) return false;
         if (!session || !getWorkLoop()) {IOMobileFramebufferLegacy::stop(parent);return false;}
-        OriginalLegacyStateRequest state={0,1,0,1,1,{}};
+        // Match NativeLegacyDisplay::announcePoweredByFirmware(): word 0 is powered=1.
+        OriginalLegacyStateRequest state={1,0,0,1,1,{}};
         applyStateRequest(&state,false);
+        PMinit();
+        parent->joinPMtree(this);
+        static IOPMPowerState states[2] = {
+            {1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+            {1, kIOPMDeviceUsable, kIOPMPowerOn, kIOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0},
+        };
+        if (registerPowerDriver(this, states, 2) == kIOReturnSuccess) {
+            changePowerStateToPriv(1);
+        }
         return true;
     }
     void stop(IOService *parent) override {
@@ -185,22 +245,59 @@ public:
         native_legacy_hotplug_notify(this,plugged?1:0);
     }
     bool validateSwap(const OriginalLegacySwapRequest *r) override {
-        return online && session && epoch==session->token() && surfaceOf(r);
+        return online && session && epoch==session->token() && surfaceOf(r, true);
     }
     void kickSwapQueue() override {
-        if (submitting || inFlight || !online || !session || epoch!=session->token()) return;
+        static uint32_t kicks = 0;
         const auto *r=pendingSwapRequest();
+        if (r && ++kicks <= 5) {
+            IOLog("GK3DP-EXT: kick #%u sub=%u inF=%d on=%u tok=%u/%u\n",
+                  kicks, unsigned(submitting), inFlight?1:0, unsigned(online),
+                  epoch, session?session->token():0u);
+        }
+        if (submitting || inFlight || !online || !session || epoch!=session->token()) return;
         auto *s=surfaceOf(r);
-        if (!s || !session->ready(s)) return;
+        if (!s || !session->ready(s)) {
+            static uint32_t skip = 0;
+            if (r && ++skip <= 5) IOLog("GK3DP-EXT: kick-skip s=%d ready=%u\n", s?1:0, (s && session)?unsigned(session->ready(s)):0u);
+            return;
+        }
         submitting=true;
+        const uint32_t fmt=native_legacy_surface_format(s);
+        const uint32_t planes=native_legacy_surface_planes(s);
+        const bool isHalf=extIsHalf(fmt,planes);
         auto *descriptor=native_legacy_surface_descriptor(s);
-        auto *view=descriptor?descriptor->map(kIOMapAnywhere|kIOMapReadOnly):nullptr;
-        if (view && view->getVirtualAddress() &&
-            session->present(epoch,s,uint32_t(native_legacy_surface_stride(s)),
-                reinterpret_cast<const uint8_t *>(view->getVirtualAddress()),
-                view->getLength(),mach_absolute_time())) {
-            inFlight=r;
-            latchedAfter=mach_absolute_time();
+        // Display surfaces are write-combined; map cacheable + flush dcache
+        // so reading 64-bit RGhA takes <1 ms instead of seconds.
+        auto *view=descriptor?descriptor->map(kIOMapAnywhere|kIOMapReadOnly|kIOMapCopybackCache):nullptr;
+        bool ok = false;
+        if (view && view->getVirtualAddress()) {
+            const auto *va = reinterpret_cast<const uint8_t *>(view->getVirtualAddress());
+            const auto stride = uint32_t(native_legacy_surface_stride(s));
+            const auto len = view->getLength();
+            flush_dcache64(static_cast<addr64_t>(view->getVirtualAddress()), static_cast<unsigned>(len), 0);
+            const auto now = mach_absolute_time();
+            ok = isHalf
+                ? session->presentHalf(epoch, s, stride, va, len, now, extHalfTable())
+                : session->present(epoch, s, stride, va, len, now);
+            if (ok) {
+                inFlight=r;
+                latchedAfter=mach_absolute_time();
+                static uint32_t presented = 0;
+                if (++presented <= 5) {
+                    IOLog("GK3DP-EXT: presented #%u fmt=0x%x half=%u stride=%u\n",
+                          presented, fmt, unsigned(isHalf), stride);
+                }
+            } else {
+                static uint32_t pf = 0;
+                if (++pf <= 5) {
+                    IOLog("GK3DP-EXT: present-fail fmt=0x%x half=%u stride=%u len=%llu\n",
+                          fmt, unsigned(isHalf), stride, uint64_t(len));
+                }
+            }
+        } else {
+            static uint32_t mf = 0;
+            if (++mf <= 5) IOLog("GK3DP-EXT: map-fail desc=%d view=%d\n", descriptor?1:0, view?1:0);
         }
         OSSafeReleaseNULL(view);
         submitting=false;
@@ -209,6 +306,8 @@ public:
         if (!online || !token || token!=epoch || !session || token!=session->token() ||
             abs<=lastFrame || (inFlight && abs<=latchedAfter)) return false;
         if (!session->frame(token,abs)) return false;
+        static uint32_t frames = 0;
+        if (++frames <= 3) IOLog("GK3DP-EXT: frame #%u inF=%d\n", frames, inFlight?1:0);
         lastFrame=abs;
         if (inFlight) {
             if (!activateOnlyPendingSwap(inFlight)) return false;
@@ -220,6 +319,7 @@ public:
         return true;
     }
     bool cancelSwapsAfterTimeout() override {
+        IOLog("GK3DP-EXT: cancelSwapsAfterTimeout online=%u inFlight=%d\n", unsigned(online), inFlight?1:0);
         const bool connected=online;
         drain();
         if (connected) native_legacy_hotplug_notify(this,0);
@@ -279,10 +379,28 @@ static GaokunExternalDisplay *external;
 static IOService *externalNub;
 static bool stage(void *,const DpModeList &list,const DpTimingElement *els,
                   uint8_t count,const char *uuid,const DpEdidReadResult *edid) {
-    if (!edid || !els || !uuid || count!=1 || !list.modes[0].refreshMilliHz) return false;
+    if (!edid || !els || !uuid || !count || !list.modes[0].refreshMilliHz) {
+        IOLog("GK3DP-EXT: stage bad args count=%u\n", unsigned(count));
+        return false;
+    }
+    // dpBuildModeList() may append CTA-861 SVD modes from edid.raw even when
+    // DpDesktop::connect() requested a single programmed mode. Filter down to
+    // the single active mode so WindowServer only sees the programmed timing.
+    unsigned pick = 0;
+    for (unsigned i = 0; i < count; ++i) {
+        if (els[i].score == kExtActiveScore) { pick = i; break; }
+    }
+    DpModeList oneList{};
+    oneList.modes[0] = list.modes[pick];
+    oneList.count = 1;
+    oneList.preferredIndex = 0;
+    DpTimingElement oneEl = els[pick];
+    oneEl.timingId = kExtTimingBase;
+    oneEl.score = kExtActiveScore;
+
     DesktopState next{};
     next.session=staged.session;
-    next.mode=list.modes[0];next.timing=els[0].timingId;
+    next.mode=oneList.modes[0];next.timing=oneEl.timingId;
     memcpy(next.uuid,uuid,sizeof(next.uuid));
     const uint32_t cm=edid->info.widthCm;
     next.dpi=cm?(uint32_t(next.mode.width)*254u+cm*50u)/(cm*100u):96u;
@@ -296,10 +414,17 @@ static bool stage(void *,const DpModeList &list,const DpTimingElement *els,
         return old && bytes && bytes<=sizeof(edid->raw) && old->getLength()==bytes &&
             !memcmp(old->getBytesNoCopy(),edid->raw,bytes);
     }
-    next.properties=dpNativeProperties(list,els,count,uuid,*edid,setElement);
-    if (!next.properties) return false;
+    next.properties=dpNativeProperties(oneList,&oneEl,1,uuid,*edid,setElement);
+    if (!next.properties) {
+        IOLog("GK3DP-EXT: stage dpNativeProperties failed blocks=%u decl=%u valid=%u count=%u\n",
+              unsigned(edid->blocksRead), unsigned(edid->raw[126]), unsigned(edid->info.valid), unsigned(count));
+        return false;
+    }
     OSSafeReleaseNULL(staged.properties);
     staged=next;
+    IOLog("GK3DP-EXT: stage ok %ux%u@%umHz (from %u modes)\n",
+          unsigned(next.mode.width), unsigned(next.mode.height),
+          unsigned(next.mode.refreshMilliHz), unsigned(count));
     return true;
 }
 static bool publish(void *,bool add) {
@@ -328,9 +453,12 @@ static bool publish(void *,bool add) {
         nub->setName("dispext0",gIODTPlane);
         if (!(linked=nub->attachToParent(arm,gIODTPlane))) break;
         SInt32 score=0;
-        if (fb->probe(nub,&score)!=fb || !(child=fb->attach(nub)) || !fb->start(nub)) break;
+        if (fb->probe(nub,&score)!=fb) { IOLog("GK3DP-EXT: publish probe failed\n"); break; }
+        if (!(child=fb->attach(nub))) { IOLog("GK3DP-EXT: publish attach failed\n"); break; }
+        if (!fb->start(nub)) { IOLog("GK3DP-EXT: publish start failed\n"); break; }
         externalNub=nub;external=fb;
         ok=true;
+        IOLog("GK3DP-EXT: publish ok dispext0\n");
     } while(false);
     if (!ok) {
         if (child) fb->detach(nub);

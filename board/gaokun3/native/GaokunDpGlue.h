@@ -84,7 +84,6 @@ private:
     static bool cbDpuKickoff(void *c);
     static void cbDpuStop(void *c);
 
-    MmioBus bus_{};
     const DpPortMap &port_;
     DpOwnerOps owners_{};
     DpGlueConfig cfg_{};

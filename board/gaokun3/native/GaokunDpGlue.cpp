@@ -7,7 +7,7 @@ namespace GaokunDp {
 
 DpGlue::DpGlue(const MmioBus &bus, const DpPortMap &port,
                const DpOwnerOps &owners, const DpGlueConfig &cfg)
-    : bus_(bus), port_(port), owners_(owners), cfg_(cfg),
+    : port_(port), owners_(owners), cfg_(cfg),
       sbu_(bus, port), aux_(bus, cfg_.aux),
       linkHw_(bus, port, cfg_.reverse, cfg_.qmp),
       stream_(bus, port, linkHw_.ctrl()), dpu_(bus) {}

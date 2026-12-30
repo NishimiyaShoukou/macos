@@ -69,6 +69,44 @@ public:
         latched_=r.sequence;
         return true;
     }
+    // Same as present(), converting 64-bit RGBA half-float ('RGhA') rows to
+    // linear BGRA8888 directly into the back scanout buffer via a 32768-entry LUT.
+    bool presentHalf(uint32_t token, const DpSwapRequest &r,
+                     const uint8_t *src, size_t length, const uint8_t *halfLut) {
+        if (!bound_ || token != epoch_ || !src || !halfLut || !r.surfaceId || !pipe_.active() ||
+            r.width != pipe_.last().width || r.height != pipe_.last().height ||
+            !r.height || r.strideBytes < r.width*8u || (r.strideBytes & 7u) ||
+            uint64_t(r.height-1u)*r.strideBytes + r.width*8u > length ||
+            length > UINTPTR_MAX-uintptr_t(src)) return false;
+        const auto &back=slots_[front_^1u];
+        const size_t bytes=size_t(back.stride)*r.height;
+        if (uintptr_t(src)<uintptr_t(back.cpu)+bytes &&
+            uintptr_t(back.cpu)<uintptr_t(src)+length) return false;
+        DpSwapRequest norm=r;
+        norm.format=kDpPixelFormatBgra8888;
+        norm.strideBytes=back.stride;
+        if (!provider_.submitSwap(norm)) return false;
+        for (uint32_t y=0;y<r.height;++y) {
+            const uint64_t *in=reinterpret_cast<const uint64_t *>(src+size_t(y)*r.strideBytes);
+            uint32_t *out=reinterpret_cast<uint32_t *>(back.cpu+size_t(y)*back.stride);
+            for (uint32_t x=0;x<r.width;++x) {
+                const uint64_t p=in[x];
+                const uint32_t rv=(p&0x8000u)?0u:halfLut[p&0x7fffu];
+                const uint32_t gv=((p>>16)&0x8000u)?0u:halfLut[(p>>16)&0x7fffu];
+                const uint32_t bv=((p>>32)&0x8000u)?0u:halfLut[(p>>32)&0x7fffu];
+                out[x]=0xff000000u|(rv<<16)|(gv<<8)|bv;
+            }
+        }
+        if (!sync_(ctx_,back,bytes) ||
+            pipe_.flipLinear(back.iova,back.stride)!=DpDpuError::Ok) {
+            bound_=false; blocked_=true;
+            provider_.beginDisconnect();
+            return false;
+        }
+        front_^=1u;
+        latched_=r.sequence;
+        return true;
+    }
     // Invoke from the serialized frame interrupt consumer, never a timer.
     bool vsync(uint32_t token,uint64_t timestamp) {
         if (!bound_ || epoch_!=token || !pipe_.active() || timestamp<=lastStamp_ ||

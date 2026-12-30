@@ -78,6 +78,18 @@ public:
         lastSubmit_=stamp;
         return true;
     }
+    bool presentHalf(uint32_t token,void *surface,uint32_t stride,const uint8_t *data,
+                     size_t size,uint64_t stamp,const uint8_t *halfLut) {
+        DpDisplayMode m{};
+        if (!token || token!=token_ || !stamp || !halfLut || !ready(surface) ||
+            !provider_.broker().currentMode(m) || seq_==UINT32_MAX) return false;
+        DpSwapRequest r{};
+        r.width=m.width;r.height=m.height;r.strideBytes=stride;
+        r.sequence=++seq_;r.surfaceId=seq_;
+        if (!scan_.presentHalf(token,r,data,size,halfLut)) return false;
+        lastSubmit_=stamp;
+        return true;
+    }
     bool frame(uint32_t token,uint64_t stamp) {
         return token && token==token_ && stamp>lastSubmit_ && scan_.vsync(token,stamp);
     }

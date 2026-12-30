@@ -650,15 +650,22 @@ public:
         if (outBlock == nullptr || blockIndex >= 4u) return DpAuxStatus::InvalidArgument;
         const uint8_t segment = (uint8_t)(blockIndex >> 1);
         const uint32_t baseOffset = ((blockIndex & 1u) != 0u) ? 128u : 0u;
-        // E-DDC segment pointer persists across reads. Track our last value
-        // and explicitly return to segment 0 after a block-2/3 read so a
-        // retry (or provider re-reading EDID) starts from the base block.
-        if (segment != edidSegment_) {
-            const DpAuxStatus rc = i2cWrite(kEdidSegmentI2cAddr, &segment, 1u);
-            if (rc != DpAuxStatus::Ok) return rc;
-            edidSegment_ = segment;
+        // Per VESA E-DDC 1.3, I2C STOP at the end of each 16-byte chunk read
+        // resets the sink's segment pointer back to 0. Re-assert segment != 0
+        // before every chunk (i2cWrite uses MOT/NoSendStop), and explicitly
+        // write segment 0 once if returning from a high-segment block for
+        // sinks/mocks whose segment pointer persists across STOPs.
+        if (segment == 0u && edidSegment_ != 0u) {
+            const DpAuxStatus zrc = i2cWrite(kEdidSegmentI2cAddr, &segment, 1u);
+            if (zrc != DpAuxStatus::Ok) return zrc;
+            edidSegment_ = 0u;
         }
         for (uint32_t pos = 0; pos < kEdidBlockBytes; pos += kEdidChunkBytes) {
+            if (segment != 0u) {
+                const DpAuxStatus src = i2cWrite(kEdidSegmentI2cAddr, &segment, 1u);
+                if (src != DpAuxStatus::Ok) return src;
+                edidSegment_ = segment;
+            }
             const uint8_t offset = (uint8_t)(baseOffset + pos);
             DpAuxStatus rc = i2cWrite(kEdidI2cAddr, &offset, 1u);
             if (rc != DpAuxStatus::Ok) return rc;
