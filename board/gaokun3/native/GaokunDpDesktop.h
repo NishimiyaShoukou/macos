@@ -40,7 +40,8 @@ public:
 
     // Advertise only the exact DTD already programmed by the board.
     bool connect(const DpEdidReadResult &edid, unsigned index,
-                 const DpScanSlot &front,const DpScanSlot &back,void *ctx,DpScanout::Sync sync) {
+                 const DpScanSlot &front,const DpScanSlot &back,void *ctx,DpScanout::Sync sync,
+                 bool allowSingleSlot = false) {
         if (token_ || closing_ || !hooks_.stage || !hooks_.publish || !hooks_.notify ||
             !hooks_.ready || !edidReadOk(edid) || !edid.info.valid ||
             index>=edid.info.modeCount || index>=sizeof(edid.info.modes)/sizeof(edid.info.modes[0]))
@@ -52,7 +53,7 @@ public:
         single.info.hasPreferredMode=true;
         single.info.preferredModeIndex=0;
         provider_.enable();
-        if (!provider_.onEdid(single,false) || !scan_.bind(front,back,ctx,sync)) return false;
+        if (!provider_.onEdid(single,false) || !scan_.bind(front,back,ctx,sync,allowSingleSlot)) return false;
         token_=scan_.epoch();
         seq_=0;lastSubmit_=0;
         if (provider_.startVideo()==DpExtRegError::Ok) return true;
@@ -118,6 +119,7 @@ struct NativeDesktopInput {
     DpScanSlot front,back;
     void *ctx;
     DpScanout::Sync sync;
+    bool allowSingleSlot = false;
 };
 DesktopHooks nativeDesktopHooks(void *ctx,bool (*ready)(void *,void *));
 bool nativeDesktopConnect(DpDesktop &,const NativeDesktopInput &);

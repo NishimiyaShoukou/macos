@@ -552,25 +552,14 @@ static void dpProbeThread(void *, wait_result_t) {
                     return started;
                 } else if (modeBg == 4u) {
                     // M3B: Native macOS WindowServer Dual-Display (/arm-io/dispext0)!
-                    // 800x600@60Hz DMT double-buffered inside the proven identity-mapped
-                    // UEFI Display Carveout tail (0xc8180000 + 0xc8380000 < 0xc8600000).
-                    GaokunDp::DpDisplayMode mode{};
-                    mode.width = 800u; mode.height = 600u;
-                    mode.hFrontPorch = 40u; mode.hSyncWidth = 128u; mode.hBackPorch = 88u;
-                    mode.hTotal = 1056u;
-                    mode.vFrontPorch = 1u; mode.vSyncWidth = 4u; mode.vBackPorch = 23u;
-                    mode.vTotal = 628u;
-                    mode.pixelClockKHz = 40000u;
-                    mode.refreshMilliHz = 60317u;
-                    mode.modeId = GaokunDp::dpModeId(800u, 600u, 60317u);
-                    mode.hSyncPositive = true;
-                    mode.vSyncPositive = true;
-                    mode.preferred = true;
+                    // 1280x720@60Hz (16:9 full-screen HD, 32-bit BGRA8888 = 3.52 MiB)
+                    // inside the proven identity-mapped UEFI Display Carveout tail
+                    // (0xc8180000..0xc8510000 < 0xc8600000).
+                    const GaokunDp::DpDisplayMode mode = GaokunDp::dpMode720p60();
 
-                    constexpr uint32_t kSlotCap = 0x200000u; // 2 MiB per slot
+                    constexpr uint32_t kSlotCap   = 0x390000u; // 3.56 MiB (1280*720*4 = 0x384000)
                     constexpr uint32_t kFrontIova = 0xc8180000u;
-                    constexpr uint32_t kBackIova  = 0xc8380000u;
-                    constexpr uint32_t kStride    = 800u * 4u; // 3200 bytes
+                    constexpr uint32_t kStride    = 1280u * 4u; // 5120 bytes
 
                     static KernelDpBus *sLiveBus = nullptr;
                     sLiveBus = &kbus;
@@ -589,21 +578,16 @@ static void dpProbeThread(void *, wait_result_t) {
                     GaokunDp::DpDpuPipe &dpu = *sDesktopPipe;
 
                     auto *frontMem = IODeviceMemory::withRange(kFrontIova, kSlotCap);
-                    auto *backMem  = IODeviceMemory::withRange(kBackIova,  kSlotCap);
                     IOMemoryMap *frontMap = frontMem ? frontMem->map(kIOMapAnywhere | kIOMapWriteCombineCache) : nullptr;
-                    IOMemoryMap *backMap  = backMem  ? backMem->map(kIOMapAnywhere | kIOMapWriteCombineCache)  : nullptr;
                     if (frontMem) frontMem->release();
-                    if (backMem)  backMem->release();
 
-                    const bool mapsOk = frontMap && backMap &&
-                        frontMap->getVirtualAddress() && backMap->getVirtualAddress() &&
-                        frontMap->getLength() >= kSlotCap && backMap->getLength() >= kSlotCap;
+                    const bool mapsOk = frontMap &&
+                        frontMap->getVirtualAddress() &&
+                        frontMap->getLength() >= kSlotCap;
 
                     if (mapsOk) {
                         auto *fcpu = reinterpret_cast<uint8_t *>(frontMap->getVirtualAddress());
-                        auto *bcpu = reinterpret_cast<uint8_t *>(backMap->getVirtualAddress());
-                        GaokunDp::dpFillTestPattern(fcpu, 800u, 600u, kStride, GaokunDp::DpTestPattern::ColorBars8);
-                        GaokunDp::dpFillTestPattern(bcpu, 800u, 600u, kStride, GaokunDp::DpTestPattern::ColorBars8);
+                        GaokunDp::dpFillTestPattern(fcpu, 1280u, 720u, kStride, GaokunDp::DpTestPattern::ColorBars8);
                         __asm__ volatile("dsb sy" ::: "memory");
                     }
 
@@ -671,10 +655,14 @@ static void dpProbeThread(void *, wait_result_t) {
                         GaokunDp::NativeDesktopInput inp{};
                         inp.edid = &synthEdid;
                         inp.index = 0u;
-                        inp.front = { reinterpret_cast<uint8_t *>(frontMap->getVirtualAddress()), kSlotCap, kFrontIova, kStride };
-                        inp.back  = { reinterpret_cast<uint8_t *>(backMap->getVirtualAddress()),  kSlotCap, kBackIova,  kStride };
+                        const GaokunDp::DpScanSlot slot{
+                            reinterpret_cast<uint8_t *>(frontMap->getVirtualAddress()), kSlotCap, kFrontIova, kStride
+                        };
+                        inp.front = slot;
+                        inp.back  = slot;
                         inp.ctx = nullptr;
                         inp.sync = syncFn;
+                        inp.allowSingleSlot = true;
 
                         dpPhase(86,"m3b-connect");
                         connected = sDesktop && GaokunDp::nativeDesktopConnect(*sDesktop, inp);
@@ -743,7 +731,6 @@ static void dpProbeThread(void *, wait_result_t) {
                     if (connected) GaokunDp::nativeDesktopFinishDisconnect();
                     sLiveBus = nullptr;
                     OSSafeReleaseNULL(frontMap);
-                    OSSafeReleaseNULL(backMap);
                     return connected;
                 } else {
                     // M3A: DPU CTL2/VIG2/LM2/PP2 -> INTF0 1280x720@60Hz linear BGRA
@@ -933,7 +920,7 @@ static int sysctlDpSwitch SYSCTL_HANDLER_ARGS {
     const char *name=lane==kLaneUsb?"usb":lane==kLaneVideo?"dp":
         lane==kLaneUsbPreparing?"transition":lane==kLaneIdle?"idle":"fault";
     const auto r=__atomic_load_n(&gDpLatest,__ATOMIC_ACQUIRE);
-    snprintf(msg,sizeof(msg),"R19 step=%u mode=%u phase=%u mux=%u hpd=%u aux_ok=%u enabled=%u lane=%s parked=%u route=%u parks=%u resumes=%u errors=%u\n",
+    snprintf(msg,sizeof(msg),"R20 step=%u mode=%u phase=%u mux=%u hpd=%u aux_ok=%u enabled=%u lane=%s parked=%u route=%u parks=%u resumes=%u errors=%u\n",
              __atomic_load_n(&gDpSubstep,__ATOMIC_ACQUIRE),dpMode(r),__atomic_load_n(&gDpPhase,__ATOMIC_ACQUIRE),(r>>2)&3u,(r>>8)&1u,
              unsigned(r && __atomic_load_n(&gDpAuxPassed,__ATOMIC_ACQUIRE)==r),
              __atomic_load_n(&gDpSwitchEnabled,__ATOMIC_ACQUIRE),name,

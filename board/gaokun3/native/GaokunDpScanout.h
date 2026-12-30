@@ -23,7 +23,7 @@ public:
 
     // The board has already programmed and latched slot A. A valid cache
     // maintenance callback is mandatory, including for coherent allocations.
-    bool bind(DpScanSlot a, DpScanSlot b, void *ctx, Sync sync) {
+    bool bind(DpScanSlot a, DpScanSlot b, void *ctx, Sync sync, bool allowSingleSlot = false) {
         const auto &hw = pipe_.last();
         DpDisplayMode m{};
         if (bound_ || blocked_ || !sync || !pipe_.active() || hw.solid ||
@@ -31,8 +31,8 @@ public:
             hw.height != m.height || hw.iova != a.iova || hw.strideBytes != a.stride ||
             !valid(a,m) || !valid(b,m) || a.stride != b.stride) return false;
         const size_t bytes = size_t(a.stride) * m.height;
-        if (overlaps(a.iova,b.iova,bytes) ||
-            overlaps(uintptr_t(a.cpu),uintptr_t(b.cpu),bytes)) return false;
+        if (!allowSingleSlot && (overlaps(a.iova,b.iova,bytes) ||
+            overlaps(uintptr_t(a.cpu),uintptr_t(b.cpu),bytes))) return false;
         slots_[0]=a; slots_[1]=b; front_=0; ctx_=ctx; sync_=sync;
         bound_=true;
         if (++epoch_ == 0) ++epoch_;

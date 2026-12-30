@@ -517,7 +517,7 @@ static IOReturn action(OSObject *,void *arg,void *,void *,void *) {
     switch (a.kind) {
         case Action::Connect: {
             const auto &in=*a.input;
-            a.result=session->connect(*in.edid,in.index,in.front,in.back,in.ctx,in.sync);
+            a.result=session->connect(*in.edid,in.index,in.front,in.back,in.ctx,in.sync,in.allowSingleSlot);
             OSSafeReleaseNULL(staged.properties);
             break;
         }
