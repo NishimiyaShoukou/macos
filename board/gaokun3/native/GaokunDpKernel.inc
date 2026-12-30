@@ -696,9 +696,9 @@ static void dpProbeThread(void *, wait_result_t) {
                             dpPhase(9,"m3b-live");
                             uint32_t lastFc = bus.read32(bus.ctx, GaokunDp::kDpDpuIntf0Base + 0x0acu);
                             uint32_t hpdLowTicks = 0;
-                            uint32_t pollIter = 0;
+                            uint32_t checkCounter = 0;
                             for (;;) {
-                                IOSleep(2);
+                                IOSleep(1);
                                 const uint32_t fc = bus.read32(bus.ctx, GaokunDp::kDpDpuIntf0Base + 0x0acu);
                                 if (fc != GaokunDp::kMmioReadInvalid && fc != lastFc) {
                                     lastFc = fc;
@@ -706,8 +706,15 @@ static void dpProbeThread(void *, wait_result_t) {
                                     const uint64_t absT = mach_absolute_time();
                                     const uint64_t contT = mach_continuous_time();
                                     if (GaokunDp::nativeDesktopFrame(tok, absT, contT)) ++vsyncOk;
+                                    // Phase-locked sleep: INTF0 ticks every 16.67 ms (60 Hz),
+                                    // so sleep 13 ms immediately after a tick to cut wakeups ~5x.
+                                    IOSleep(13);
+                                    checkCounter += 14u;
+                                } else {
+                                    ++checkCounter;
                                 }
-                                if ((++pollIter & 0x7fu) == 0u) { // every ~256 ms
+                                if (checkCounter >= 250u) { // every ~250 ms
+                                    checkCounter = 0u;
                                     const uint32_t cur = __atomic_load_n(&gDpLatest, __ATOMIC_ACQUIRE);
                                     const unsigned curMux = (cur >> 2) & 3u;
                                     const unsigned curHpd = (cur >> 8) & 1u;

@@ -87,8 +87,50 @@ class GaokunExternalDisplay final : public IOMobileFramebufferLegacy {
     GaokunDp::DpDesktop *session=nullptr;
     const OriginalLegacySwapRequest *inFlight=nullptr;
     const OriginalLegacySwapRequest *validated[8]{};
+    struct CachedMap {
+        IOMemoryDescriptor *desc = nullptr;
+        IOMemoryMap *view = nullptr;
+        uint32_t lastUse = 0;
+    };
+    CachedMap mapCache[4]{};
+    uint32_t mapUseClock = 0;
     bool online=false,submitting=false;
     char uuid[37]{};
+
+    void clearMapCache() {
+        for (auto &c : mapCache) {
+            OSSafeReleaseNULL(c.view);
+            OSSafeReleaseNULL(c.desc);
+            c.lastUse = 0;
+        }
+    }
+    IOMemoryMap *cachedViewFor(IOMemoryDescriptor *desc) {
+        if (!desc) return nullptr;
+        ++mapUseClock;
+        for (auto &c : mapCache) {
+            if (c.desc == desc && c.view) {
+                c.lastUse = mapUseClock;
+                return c.view;
+            }
+        }
+        auto *view = desc->map(kIOMapAnywhere | kIOMapReadOnly | kIOMapCopybackCache);
+        if (!view || !view->getVirtualAddress()) {
+            OSSafeReleaseNULL(view);
+            return nullptr;
+        }
+        unsigned victim = 0;
+        for (unsigned i = 1; i < 4; ++i) {
+            if (!mapCache[i].view) { victim = i; break; }
+            if (mapCache[i].lastUse < mapCache[victim].lastUse) victim = i;
+        }
+        OSSafeReleaseNULL(mapCache[victim].view);
+        OSSafeReleaseNULL(mapCache[victim].desc);
+        desc->retain();
+        mapCache[victim].desc = desc;
+        mapCache[victim].view = view;
+        mapCache[victim].lastUse = mapUseClock;
+        return view;
+    }
 
     void rememberValidated(const OriginalLegacySwapRequest *r) {
         if (!r) return;
@@ -193,6 +235,7 @@ class GaokunExternalDisplay final : public IOMobileFramebufferLegacy {
     void drain() {
         online=false;epoch=0;inFlight=nullptr;
         for (auto &e : validated) e = nullptr;
+        clearMapCache();
         // Never report a cancelled frame as shown.
         for (unsigned i=0;i<64;++i) {
             const auto *r=pendingSwapRequest();
@@ -293,9 +336,9 @@ public:
         const uint32_t planes=native_legacy_surface_planes(s);
         const bool isHalf=extIsHalf(fmt,planes);
         auto *descriptor=native_legacy_surface_descriptor(s);
-        // Display surfaces are write-combined; map cacheable + flush dcache
-        // so reading 64-bit RGhA takes <1 ms instead of seconds.
-        auto *view=descriptor?descriptor->map(kIOMapAnywhere|kIOMapReadOnly|kIOMapCopybackCache):nullptr;
+        // Reuse cached cacheable mappings for WindowServer's 3 swap surfaces to
+        // avoid 60x/sec 16.6 MB kernel VM map/unmap TLB shootdowns across all cores.
+        auto *view=cachedViewFor(descriptor);
         bool ok = false;
         if (view && view->getVirtualAddress()) {
             const auto *va = reinterpret_cast<const uint8_t *>(view->getVirtualAddress());
@@ -325,7 +368,6 @@ public:
             static uint32_t mf = 0;
             if (++mf <= 5) IOLog("GK3DP-EXT: map-fail desc=%d view=%d\n", descriptor?1:0, view?1:0);
         }
-        OSSafeReleaseNULL(view);
         submitting=false;
     }
     bool frame(uint32_t token,uint64_t abs,uint64_t cont) {

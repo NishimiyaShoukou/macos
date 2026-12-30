@@ -101,16 +101,26 @@ public:
         norm.strideBytes=r.width*4u;
         if (!provider_.submitSwap(norm)) return false;
         if (back.rgb565) {
+            auto cvt = [halfLut](uint64_t p) -> uint64_t {
+                const uint32_t rv=(p&0x8000u)?0u:halfLut[p&0x7fffu];
+                const uint32_t gv=((p>>16)&0x8000u)?0u:halfLut[(p>>16)&0x7fffu];
+                const uint32_t bv=((p>>32)&0x8000u)?0u:halfLut[(p>>32)&0x7fffu];
+                return uint64_t(((rv&0xf8u)<<8)|((gv&0xfcu)<<3)|(bv>>3));
+            };
             for (uint32_t y=0;y<r.height;++y) {
                 const uint64_t *in=reinterpret_cast<const uint64_t *>(src+size_t(y)*r.strideBytes);
                 uint16_t *out=reinterpret_cast<uint16_t *>(back.cpu+size_t(y)*back.stride);
-                for (uint32_t x=0;x<r.width;++x) {
-                    const uint64_t p=in[x];
-                    const uint32_t rv=(p&0x8000u)?0u:halfLut[p&0x7fffu];
-                    const uint32_t gv=((p>>16)&0x8000u)?0u:halfLut[(p>>16)&0x7fffu];
-                    const uint32_t bv=((p>>32)&0x8000u)?0u:halfLut[(p>>32)&0x7fffu];
-                    out[x]=uint16_t(((rv&0xf8u)<<8)|((gv&0xfcu)<<3)|(bv>>3));
+                uint32_t x=0;
+                if ((uintptr_t(out) & 7u) == 0u) {
+                    auto *out64 = reinterpret_cast<uint64_t *>(out);
+                    for (; x + 4u <= r.width; x += 4u) {
+                        out64[x >> 2] = cvt(in[x]) |
+                                        (cvt(in[x + 1u]) << 16) |
+                                        (cvt(in[x + 2u]) << 32) |
+                                        (cvt(in[x + 3u]) << 48);
+                    }
                 }
+                for (; x < r.width; ++x) out[x] = uint16_t(cvt(in[x]));
             }
         } else {
             for (uint32_t y=0;y<r.height;++y) {
