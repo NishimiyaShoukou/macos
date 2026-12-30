@@ -270,12 +270,25 @@ static uint32_t dpRoute(const GaokunDp::GkDpEcState &ec) {
     return ec.cc | (ec.mux << 2) | (ec.pin << 4) | (ec.hpd << 8) | 0x200u;
 }
 // Count transitions, not reports. A fast unplug/replug can have the same CC.
+// gDpEdgeSeq increments whenever CC, mux, or pin changes (or mux leaves DP-only)
+// so a fast same-orientation unplug/replug between two 250ms polls never keeps
+// a stale live session, while brief HPD-low pulses on the same mux/cc/pin do
+// not bump it.
+static uint32_t gDpEdgeSeq = 0;
 static uint32_t dpRecordRoute(uint32_t route) {
     uint32_t old = __atomic_load_n(&gDpLatest, __ATOMIC_ACQUIRE);
     while ((old & kDpRouteMask) != route) {
         const uint32_t next = ((old & ~kDpRouteMask) + 1024u) | route;
         if (__atomic_compare_exchange_n(&gDpLatest, &old, next, false,
-                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return next;
+                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            const uint32_t oldCfg = old & 0xffu;
+            const uint32_t newCfg = route & 0xffu;
+            const unsigned newMux = (route >> 2) & 3u;
+            if (oldCfg != newCfg || newMux != 2u) {
+                __atomic_add_fetch(&gDpEdgeSeq, 1u, __ATOMIC_RELEASE);
+            }
+            return next;
+        }
     }
     return old;
 }
@@ -394,8 +407,10 @@ static void dpProbeThread(void *, wait_result_t) {
             uint32_t savedPcs = 0;
             bool pcsChanged = false;
             bool stopOk = true;
+            const uint32_t startEdgeSeq = __atomic_load_n(&gDpEdgeSeq, __ATOMIC_ACQUIRE);
             // Separate immutable live and final reports. Keep the original
-            // stream/DPU objects alive until EC indicates a route transition.
+            // stream/DPU objects alive until EC indicates a route transition
+            // or the user cancels via kern.gaokun_dp_run=0.
             auto waitDisconnect = [&]() {
                 const uint32_t before = pos;
                 appendFmt(reportBuf, reportCap, pos, "m2_video=started route=%u\n", gDpPendingRoute);
@@ -404,14 +419,18 @@ static void dpProbeThread(void *, wait_result_t) {
                 reportBuf[pos] = 0;
                 dpPhase(9,"stream-live");
                 // Tolerate brief (<1.5s) HPD IRQ/re-sync pulses from the sink while
-                // the cable stays in DP mux==2; exit immediately on physical unplug.
+                // the cable stays in DP mux==2 with unchanged CC/pin; exit immediately
+                // on manual cancel (run=0), physical unplug, or fast unplug/replug.
                 uint32_t hpdLowTicks = 0;
                 for (;;) {
+                    if (!dpMode(gDpPendingRoute)) break;
+                    if (__atomic_load_n(&gDpEdgeSeq, __ATOMIC_ACQUIRE) != startEdgeSeq) break;
                     const uint32_t cur = __atomic_load_n(&gDpLatest, __ATOMIC_ACQUIRE);
                     const unsigned curMux = (cur >> 2) & 3u;
                     const unsigned curHpd = (cur >> 8) & 1u;
                     const unsigned curCc = cur & 3u;
-                    if (curMux != 2u || curCc != req.ec.cc) break;
+                    const unsigned curPin = (cur >> 4) & 15u;
+                    if (curMux != 2u || curCc != req.ec.cc || curPin != req.ec.pin) break;
                     if (curHpd == 0u) {
                         if (++hpdLowTicks >= 6u) break;
                     } else {
@@ -715,11 +734,14 @@ static void dpProbeThread(void *, wait_result_t) {
                                 }
                                 if (checkCounter >= 250u) { // every ~250 ms
                                     checkCounter = 0u;
+                                    if (!dpMode(gDpPendingRoute)) break;
+                                    if (__atomic_load_n(&gDpEdgeSeq, __ATOMIC_ACQUIRE) != startEdgeSeq) break;
                                     const uint32_t cur = __atomic_load_n(&gDpLatest, __ATOMIC_ACQUIRE);
                                     const unsigned curMux = (cur >> 2) & 3u;
                                     const unsigned curHpd = (cur >> 8) & 1u;
                                     const unsigned curCc = cur & 3u;
-                                    if (curMux != 2u || curCc != req.ec.cc || !dpMode(gDpPendingRoute)) break;
+                                    const unsigned curPin = (cur >> 4) & 15u;
+                                    if (curMux != 2u || curCc != req.ec.cc || curPin != req.ec.pin) break;
                                     if (curHpd == 0u) {
                                         if (++hpdLowTicks >= 6u) break;
                                     } else {
@@ -745,9 +767,17 @@ static void dpProbeThread(void *, wait_result_t) {
                     if (serr == GaokunDp::DpStreamError::Ok) stream.pushIdle();
                     if (perr == GaokunDp::DpDpuError::Ok) stream.stop();
                     if (!dpUsbBusy()) hw.resetLink();
-                    if (connected) GaokunDp::nativeDesktopFinishDisconnect();
+                    if (connected) {
+                        const bool finishOk = GaokunDp::nativeDesktopFinishDisconnect();
+                        stopOk = stopOk && finishOk;
+                    }
+                    // Retain frontMap if desktop stop/disconnect failed so a still-live
+                    // desktop token cannot dereference a freed mapping. Always clear
+                    // sLiveBus before stack-allocated bus leaves scope.
                     sLiveBus = nullptr;
-                    OSSafeReleaseNULL(frontMap);
+                    if (!connected || stopOk) {
+                        OSSafeReleaseNULL(frontMap);
+                    }
                     return connected;
                 } else {
                     // M3A: DPU CTL2/VIG2/LM2/PP2 -> INTF0 1280x720@60Hz linear BGRA

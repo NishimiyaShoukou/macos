@@ -447,12 +447,14 @@ void native_legacy_display_late_probe(void) {
         code += eth.replace("ShengEthernet", "GaokunClockEthernet")
         code += "    print('GaokunClockEthernet: verified',len(eth_slots),'slots and',len(eth_used),'imports')\n"
     code += lines(recipe, 837, 885)
-    # Compile our external-DP provider and the pure DP modules it needs into
-    # the display archive.  This block runs after compile_cpp() is defined and
-    # before the archive is assembled/added below.
+    # Compile our external-DP provider into the display archive.  On stable
+    # device builds (GK3_DEVICE=1), GaokunCoverPhy.cpp already compiles the
+    # pure DP modules via GaokunDpKernel.inc, so only link them here when
+    # building without GaokunCoverPhy to avoid duplicate GaokunDp symbols.
+    code += f"\n_ext_dp_inline_in_device = {os.environ.get('GK3_DEVICE') == '1'!r}\n"
     code += r"""
 # Gaokun external USB-C DP provider (IOMobileFramebufferLegacy subclass).
-_ext_dp_sources = [OUT / 'dp' / n for n in (
+_ext_dp_sources = [] if _ext_dp_inline_in_device else [OUT / 'dp' / n for n in (
     'GaokunDpDpu.cpp', 'GaokunDpVideo.cpp', 'GaokunDpStream.cpp',
     'GaokunDpLink.cpp', 'GaokunDpMainlink.cpp', 'GaokunDpDisplay.cpp',
     'GaokunDpProvider.cpp')]

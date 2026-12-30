@@ -27,18 +27,35 @@ src = src.replace("""const auto serr = tpgOk
                         ? stream.program(mode, lres.trainedRateKbps, lres.trainedLanes, &sres)""",
                   """const auto serr = scenario>=2 ? GaokunDp::DpStreamError::Ok : tpgOk
                         ? stream.program(mode, lres.trainedRateKbps, lres.trainedLanes, &sres)""")
-src = src.replace("serr = stream.program", "serr = scenario==4 ? GaokunDp::DpStreamError::Ok : stream.program")
+src = src.replace("return sLiveBus ? KernelDpBus::sRead32(sLiveBus, addr) : GaokunDp::kMmioReadInvalid;",
+                  "return scenario==8 ? probeMockBus(dev).read32(probeMockBus(dev).ctx, addr) : (sLiveBus ? KernelDpBus::sRead32(sLiveBus, addr) : GaokunDp::kMmioReadInvalid);")
+src = src.replace("if (sLiveBus) KernelDpBus::sWrite32(sLiveBus, addr, val);",
+                  "if (scenario==8) probeMockBus(dev).write32(probeMockBus(dev).ctx, addr, val); else if (sLiveBus) KernelDpBus::sWrite32(sLiveBus, addr, val);")
+src = src.replace("serr = stream.program", "serr = (scenario==4 || scenario==7 || scenario==8) ? GaokunDp::DpStreamError::Ok : stream.program")
 # The host has no XNU sysctl_req. Exercise dpRequest directly.
 src = src[:src.index("static int sysctlDpRun ")] + src[src.index("static int sysctlDpSwitch "):]
 # The Apple IOMobileFramebufferLegacy provider lives in the display archive;
 # the adapter test only links the kernel worker, so provide inert hooks here.
 src += """
+static bool gMockDesktopConnect = false, gMockStopOk = true, gMockFinishOk = true;
+static GaokunDp::DpDesktop *gMockDesktopPtr = nullptr;
 namespace GaokunDp {
-DesktopHooks nativeDesktopHooks(void *,bool (*)(void *,void *)) { return DesktopHooks{}; }
-bool nativeDesktopConnect(DpDesktop &,const NativeDesktopInput &) { return false; }
-bool nativeDesktopFrame(uint32_t,uint64_t,uint64_t) { return false; }
-bool nativeDesktopStopFetch() { return true; }
-bool nativeDesktopFinishDisconnect() { return true; }
+DesktopHooks nativeDesktopHooks(void *,bool (*ready)(void *,void *)) {
+    DesktopHooks h{};
+    h.stage = [](void *, const DpModeList &, const DpTimingElement *, uint8_t, const char *, const DpEdidReadResult *) { return true; };
+    h.publish = [](void *, bool) { return true; };
+    h.notify = [](void *, bool) {};
+    h.ready = ready;
+    return h;
+}
+bool nativeDesktopConnect(DpDesktop &d,const NativeDesktopInput &in) {
+    if (!gMockDesktopConnect) return false;
+    gMockDesktopPtr = &d;
+    return d.connect(*in.edid, in.index, in.front, in.back, in.ctx, in.sync, in.allowSingleSlot);
+}
+bool nativeDesktopFrame(uint32_t,uint64_t,uint64_t) { return true; }
+bool nativeDesktopStopFetch() { return gMockStopOk && gMockDesktopPtr && gMockDesktopPtr->stopFetch(); }
+bool nativeDesktopFinishDisconnect() { return gMockFinishOk && gMockDesktopPtr && gMockDesktopPtr->finishDisconnect(); }
 }
 """
 shim = r"""
@@ -79,13 +96,15 @@ static void sleepHook(unsigned);
 #define SYSCTL_HANDLER_ARGS (void *oidp,void *arg1,int arg2,void *req)
 #define SYSCTL_OUT(r,b,n) (memcpy(r,b,n),0)
 #define SYSCTL_PROC(...)
-#define OSSafeReleaseNULL(p) p=nullptr
+#define OSSafeReleaseNULL(p) do { if (p) { (p)->release(); (p)=nullptr; } } while (0)
 static uint64_t mach_absolute_time(void){static uint64_t t=1000000;t+=1000;return t;}
 static uint64_t mach_continuous_time(void){return mach_absolute_time();}
 enum {kIOMapAnywhere=1,kIOMapInhibitCache=2,kIOMapWriteCombineCache=4};
+static int mapReleases = 0;
 struct IOMemoryMap {
  uintptr_t getVirtualAddress(){return uintptr_t(zeroRegs);}
  unsigned getLength(){return sizeof(zeroRegs);}
+ void release(){++mapReleases;}
 };
 struct IODeviceMemory {
  static IODeviceMemory *withRange(unsigned,unsigned){static IODeviceMemory mem;++maps;return mapped?&mem:nullptr;}
@@ -120,7 +139,26 @@ bool qmpReinitOrientation(Window&,unsigned,Window&w,unsigned state,unsigned*){
 static int prepareExternalUsbCImpl(unsigned,Window &w,char*,size_t){++w.calls;return w.rc;}
 """ + phy[phy.index("constexpr unsigned kSwReset="):phy.index("bool qwrite(")] + phy[phy.index("bool qset("):phy.index("bool ecOrientation(")] + phy[phy.index("bool freeSsLane("):phy.index("bool usbHost(")] + wrapper
 cases = r"""
+static int liveMode = 0;
 static void sleepHook(unsigned ms){
+ if(scenario==7 && gDpLane==kLaneVideo){
+   if(ms!=250) return;
+   ++polls;
+   if(liveMode==1 && polls==1) { assert(dpRequest(0)==0); } // live cancel while HPD high
+   else if(liveMode==2 && polls==1) { // fast same-orientation unplug+replug between polls
+     gaokun_dp_ec_update(0,0,0,0,0,0);
+     gaokun_dp_ec_update(0,0,2,4,1,0);
+   } else if(liveMode==3) { // brief 2-tick HPD glitch tolerated, then cancel on tick 4
+     if(polls==1 || polls==2) gaokun_dp_ec_update(0,0,2,4,0,0);
+     else if(polls==3) gaokun_dp_ec_update(0,0,2,4,1,0);
+     else if(polls==4) assert(dpRequest(0)==0);
+   }
+   return;
+ }
+ if(scenario==8 && gDpLane==kLaneVideo){
+   if(gDpPhase==9 && ms==1 && ++polls==1) assert(dpRequest(0)==0);
+   return;
+ }
  if(ms!=250 || gDpLane!=kLaneVideo) return;
  assert(++polls<=6);
  char buf[4096]={};
@@ -166,6 +204,45 @@ int main(int argc,char**){
    assert(dpRequest(3)==0 && gDpThreadStarted);
    assert(dpRequest(0)==0);
    puts("manual gate PASS");return 0;
+ }
+ if(scenario==7){
+   mode=2;
+   // 1) Live cancel via dpRequest(0) while HPD stays high exits immediately.
+   liveMode=1; polls=0; event(); dpProbeThread(nullptr,0);
+   assert(polls==1 && gDpLane==kLaneIdle && strstr(report(),"m2_video=ended") && strstr(buf,"clean=1"));
+   // 2) Fast same-orientation unplug+replug between two 250ms polls exits immediately.
+   liveMode=2; polls=0; event(0,2,0); event(); dpProbeThread(nullptr,0);
+   assert(polls==1 && gDpLane==kLaneIdle && strstr(report(),"m2_video=ended") && strstr(buf,"clean=1"));
+   // 3) Brief 2-tick HPD-low glitch with same mux/cc/pin is tolerated until cancel on tick 4.
+   liveMode=3; polls=0; event(0,2,0); event(); dpProbeThread(nullptr,0);
+   assert(polls==4 && gDpLane==kLaneIdle && strstr(report(),"m2_video=ended") && strstr(buf,"clean=1"));
+   puts("cancel+replug PASS"); return 0;
+ }
+ if(scenario==8){
+   mode=4;
+   dev.regs[kDpDpuIntf1Base+kIntfTimingEngineEn]=1;
+   dev.regs[kDpDpuIntf2Base+kIntfTimingEngineEn]=1;
+   dev.regs[kDpDpuCtl0Base+kCtlIntfActive]=6;
+   dev.regs[kDpDpuCtl0Base+kCtlDscActive]=3;
+   dev.regs[kDpDpuCtl0Base+kCtlFetchPipeActive]=0x30000;
+   gMockDesktopConnect=true;
+   // 1) Normal desktop disconnect: both stop+finish succeed -> clean=1, lane=idle, frontMap released (+1 over MMIO windows).
+   gMockStopOk=true; gMockFinishOk=true; polls=0; int rel0=mapReleases;
+   event(); dpProbeThread(nullptr,0);
+   assert(gDpLane==kLaneIdle && strstr(report(),"clean=1") && mapReleases==rel0+int(kKernelDpWindowCount)+1);
+   // 2) FinishDisconnect fails -> clean=0, lane=fault, frontMap retained (only MMIO windows released).
+   gMockStopOk=true; gMockFinishOk=false; polls=0;
+   gDpLane=kLaneIdle; event(0,2,0); event();
+   int rel1=mapReleases; dpProbeThread(nullptr,0);
+   assert(gDpLane==kLaneFault && strstr(report(),"clean=0") && mapReleases==rel1+int(kKernelDpWindowCount));
+   if (gMockDesktopPtr) gMockDesktopPtr->finishDisconnect();
+   // 3) StopFetch fails -> clean=0, lane=fault, frontMap retained (only MMIO windows released).
+   gMockStopOk=false; gMockFinishOk=true; polls=0;
+   gaokun_ext_usb_release(0u, kDpWholePortOwner);
+   gDpLane=kLaneIdle; event(0,2,0); event();
+   int rel2=mapReleases; dpProbeThread(nullptr,0);
+   assert(gDpLane==kLaneFault && strstr(report(),"clean=0") && mapReleases==rel2+int(kKernelDpWindowCount));
+   puts("desktop disconnect fault PASS"); return 0;
  }
  mode=0;event();mode=3;
  event(3);event(1);event(2,0,0);event(2,2);
@@ -299,7 +376,7 @@ with tempfile.TemporaryDirectory() as t:
     subprocess.run([shutil.which('g++') or r'D:\mingw64\bin\g++.exe','-std=c++17','-O2','-Wall','-Wextra','-Wno-unused-function','-fstack-usage','-I',str(native),'adapter.cpp','-o','adapter.exe'],cwd=t,check=True)
     subprocess.run([str(path/'adapter.exe')],cwd=t,check=True)
     subprocess.run([str(path/"adapter.exe"),"zero-clocks"],cwd=t,check=True)
-    for scenario in range(1,7):
+    for scenario in range(1,9):
         subprocess.run([str(path/"adapter.exe")]+["mock"]*(scenario+1),cwd=t,check=True,timeout=10)
     for f in path.glob('*.su'):
         for line in f.read_text().splitlines():
