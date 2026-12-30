@@ -116,8 +116,9 @@ struct SwitchReport {
     bool     safeWindowHit;
     bool     rolledBack;
     bool     rollbackVerified;
-    uint32_t activeLine; // last line checked immediately before DSI shortening
+    uint32_t activeLine; // last active line checked immediately before DSI shortening/lengthening
     bool     rollbackBlocked; // no lease after programming; never report the old rate
+    bool     lengthenFallback; // ordered 120->60 missed Frame K+1 window and used direct DSI fallback
 };
 
 template <typename Bus>
@@ -210,41 +211,75 @@ inline bool shortenAfterLatch(Bus &dpu,Bus &dsi0,Bus &dsi1,const Scan &before,
     return false;
 }
 
+template<class Bus>
+inline bool lengthenAfterLatch(Bus &dpu, Bus &dsi0, Bus &dsi1, const Scan &before,
+                               const TimingReceipt &r, Retiming &ops, SwitchReport &out) {
+    const auto dsi120_0 = (r.total0 & 65535U) | ((kVtotal120Hz - 1U) << 16);
+    const auto dsi120_1 = (r.total1 & 65535U) | ((kVtotal120Hz - 1U) << 16);
+    auto safe = [](uint32_t line) { return line >= 87U && line <= kVactiveEnd; };
+    for (unsigned n = 0U; n < 500U; ++n) {
+        Scan now{};
+        if (readScan(dpu, now) && now.activeMask == 3U && progressed(before, now) &&
+            !(now.flush & (kCtlFlushIntfBit | 3U)) &&
+            dpu.read(kIntf1Base + kIntfVsyncPerF0Off) == r.vs1 &&
+            dpu.read(kIntf2Base + kIntfVsyncPerF0Off) == r.vs2 &&
+            (!(r.fetchMask & 1U) || dpu.read(kIntf1Base + kIntfProgFetchOff) == r.fetch1) &&
+            (!(r.fetchMask & 2U) || dpu.read(kIntf2Base + kIntfProgFetchOff) == r.fetch2) &&
+            dsi0.read(kDsiTotalOff) == dsi120_0 && dsi1.read(kDsiTotalOff) == dsi120_1 &&
+            safe(dpu.read(kIntf1Base + kIntfLineCntOff))) {
+            // Only the final line checks and bounded paired stores/readbacks
+            // need IRQ exclusion. No sleeping, allocation or polling here.
+            ops.critical(ops.ctx, true);
+            const auto l = dpu.read(kIntf1Base + kIntfLineCntOff);
+            const auto rline = dpu.read(kIntf2Base + kIntfLineCntOff);
+            const bool ready = safe(l) && safe(rline);
+            const bool written = ready && setHosts(dsi0, dsi1, r.total0, r.total1);
+            ops.critical(ops.ctx, false);
+            if (ready) {
+                out.activeLine = l;
+                if (written) out.writesMask |= 12U;
+                return written;
+            }
+        }
+        dpu.delayUs(50U);
+    }
+    return false;
+}
+
 template<class RwBus>
-inline void restoreTiming(RwBus &dpu, RwBus &dsi0, RwBus &dsi1,
-                          const TimingReceipt &r, SwitchReport &out,
-                          GateFn gate, void *gateCtx) {
+inline void writeIntfRestoreAndFlush(RwBus &dpu, const TimingReceipt &r, SwitchReport &out) {
     constexpr auto ctlBase = kCtlBase;
     constexpr auto intfMask = 6U;
-    const auto origIntf1 = r.vs1, origIntf2 = r.vs2;
-    const auto origDsi0 = r.total0, origDsi1 = r.total1;
-    // Both callers have already obtained the lease (or are the exclusive boot path).
-    // Lengthening is the reverse. Never latch a longer INTF while
-    // either host still generates the short frame.
-    if(r.ordered && !setHosts(dsi0,dsi1,origDsi0,origDsi1)) {
-        if(gate)(void)gate(false,gateCtx);
-        out.rolledBack=true;
-        return;
+    dpu.write(kIntf1Base + kIntfVsyncPerF0Off, r.vs1);
+    out.writesMask |= 1U;
+    dpu.write(kIntf2Base + kIntfVsyncPerF0Off, r.vs2);
+    out.writesMask |= 2U;
+    if (r.fetchMask & 1U) {
+        dpu.write(kIntf1Base + kIntfProgFetchOff, r.fetch1);
+        out.writesMask |= 16U;
     }
-    dpu.write(kIntf1Base + kIntfVsyncPerF0Off, origIntf1);
-    dpu.write(kIntf2Base + kIntfVsyncPerF0Off, origIntf2);
-    if (r.fetchMask & 1U) dpu.write(kIntf1Base + kIntfProgFetchOff, r.fetch1);
-    if (r.fetchMask & 2U) dpu.write(kIntf2Base + kIntfProgFetchOff, r.fetch2);
-    if(!r.ordered) {
-        dsi0.write(kDsiTotalOff, origDsi0);
-        dsi1.write(kDsiTotalOff, origDsi1);
+    if (r.fetchMask & 2U) {
+        dpu.write(kIntf2Base + kIntfProgFetchOff, r.fetch2);
+        out.writesMask |= 32U;
     }
     dpu.write(ctlBase + kCtlIntfFlushOff, intfMask);
     dpu.write(ctlBase + kCtlFlushOff, kCtlFlushIntfBit);
-    if (gate) (void)gate(false, gateCtx);
-    out.rolledBack = true;
+}
 
+template<class RwBus>
+inline void verifyRestore(RwBus &dpu, RwBus &dsi0, RwBus &dsi1,
+                          const TimingReceipt &r, SwitchReport &out) {
     // A stalled link may lag its peer after recovery. Require both
     // counters to advance, without requiring the old absolute phase.
     Scan rb0{}, rb1{};
     const bool startOk = readScan(dpu, rb0);
     dpu.delayUs(25000U);
     const bool endOk = readScan(dpu, rb1);
+    if (startOk && endOk) {
+        out.fcBefore = rb0.master;
+        out.fcAfter = rb1.master;
+        out.fcDelta = rb1.master - rb0.master;
+    }
 
     const uint32_t rbVsync1 = dpu.read(kIntf1Base + kIntfVsyncPerF0Off);
     const uint32_t rbVsync2 = dpu.read(kIntf2Base + kIntfVsyncPerF0Off);
@@ -259,19 +294,74 @@ inline void restoreTiming(RwBus &dpu, RwBus &dsi0, RwBus &dsi1,
     out.dsi1.vtotal      = (out.dsi1.totalReg >> 16) + 1U;
 
     out.rollbackVerified =
-        rbVsync1 == origIntf1 && rbVsync2 == origIntf2 && rbFetchOk &&
-        out.dsi0.totalReg == origDsi0 && out.dsi1.totalReg == origDsi1 &&
+        rbVsync1 == r.vs1 && rbVsync2 == r.vs2 && rbFetchOk &&
+        out.dsi0.totalReg == r.total0 && out.dsi1.totalReg == r.total1 &&
         startOk && endOk && rb0.activeMask == 3U && rb1.activeMask == 3U &&
+        !(rb1.flush & kCtlFlushIntfBit) &&
         progressed(rb0, rb1);
+}
+
+// Symmetric mirror of shortenAfterLatch for ordered 120 -> 60 Hz downshift:
+// Frame K has already queued shadowed INTF=5472 + CTL_FLUSH while DSI stays
+// at 2736 so Frame K ends cleanly at 2736 on both INTF and DSI. Wait for
+// Frame K+1 active lines [87, 2582] (after INTF latches 5472), then lengthen
+// DSI0/1 under IRQ exclusion. If Frame K+1 is missed or stalled, fall back
+// to direct DSI lengthening under IRQ exclusion so INTF=5472 is never left
+// stranded with DSI=2736, then verify all 4 engines and progression.
+template<class RwBus>
+inline void finishOrderedRestore(RwBus &dpu, RwBus &dsi0, RwBus &dsi1,
+                                 const Scan &before, const TimingReceipt &r,
+                                 Retiming &ops, SwitchReport &out,
+                                 GateFn gate, void *gateCtx) {
+    if (!lengthenAfterLatch(dpu, dsi0, dsi1, before, r, ops, out)) {
+        out.lengthenFallback = true;
+        ops.critical(ops.ctx, true);
+        const bool written = setHosts(dsi0, dsi1, r.total0, r.total1);
+        ops.critical(ops.ctx, false);
+        if (written) out.writesMask |= 12U;
+    }
+    if (gate) (void)gate(false, gateCtx);
+    out.rolledBack = true;
+    verifyRestore(dpu, dsi0, dsi1, r, out);
+}
+
+template<class RwBus>
+inline void restoreTiming(RwBus &dpu, RwBus &dsi0, RwBus &dsi1,
+                          const TimingReceipt &r, SwitchReport &out,
+                          GateFn gate, void *gateCtx) {
+    const auto origDsi0 = r.total0, origDsi1 = r.total1;
+    // Emergency / non-ordered rollback path (stalled or unlatched panel).
+    if (r.ordered) {
+        if (!setHosts(dsi0, dsi1, origDsi0, origDsi1)) {
+            if (gate) (void)gate(false, gateCtx);
+            out.rolledBack = true;
+            return;
+        }
+        out.writesMask |= 12U;
+    }
+    writeIntfRestoreAndFlush(dpu, r, out);
+    if (!r.ordered) {
+        dsi0.write(kDsiTotalOff, origDsi0);
+        out.writesMask |= 4U;
+        dsi1.write(kDsiTotalOff, origDsi1);
+        out.writesMask |= 8U;
+    }
+    if (gate) (void)gate(false, gateCtx);
+    out.rolledBack = true;
+    verifyRestore(dpu, dsi0, dsi1, r, out);
 }
 
 // #49028: the first valid idle report after latching did not guarantee
 // continued sensing. Reacquire both buses and verify the exact latched
 // timing before restoring. No address, clock, reset or SMMU programming.
+// When `r.ordered && ops && ops->critical`, use the symmetric two-stage
+// INTF-first / lengthenAfterLatch sequence so zero frames run with
+// mismatched INTF vs DSI totals.
 template<class RoBus, class RwBus>
 inline const char *restoreOnTouchLoss(RoBus &mdss, RwBus &dpu, RwBus &dsi0, RwBus &dsi1,
                                      TimingReceipt &r, SwitchReport &out,
-                                     GateFn gate = nullptr, void *gateCtx = nullptr) {
+                                     GateFn gate = nullptr, void *gateCtx = nullptr,
+                                     Retiming *ops = nullptr) {
     out = {};
     if (!r.armed) return "unarmed";
     Survey s{};
@@ -292,7 +382,9 @@ inline const char *restoreOnTouchLoss(RoBus &mdss, RwBus &dpu, RwBus &dsi0, RwBu
     };
     if (!matches()) return "drift";
     if (gate && !gate(true, gateCtx)) return "gate-busy";
-    for (unsigned i=0; i<500; ++i) {
+    // Wait up to 20 ms (2+ full 120 Hz frames, matching switchTo120Hz's 20 ms
+    // VFP budget) so a single late-VFP slip cleanly retries on the next frame.
+    for (unsigned i=0; i<1000; ++i) {
         Scan scan{};
         const auto atBlank = [](uint32_t l){return l>=kVfpSafeLine && l<kVtotal120Hz-32U;};
         if (atBlank(dpu.read(kIntf1Base+kIntfLineCntOff)) &&
@@ -300,6 +392,25 @@ inline const char *restoreOnTouchLoss(RoBus &mdss, RwBus &dpu, RwBus &dsi0, RwBu
             !(scan.flush & (kCtlFlushIntfBit|3U)) && matches() &&
             atBlank(dpu.read(kIntf1Base+kIntfLineCntOff)) &&
             atBlank(dpu.read(kIntf2Base+kIntfLineCntOff))) {
+            if (r.ordered && ops && ops->critical) {
+                ops->critical(ops->ctx, true);
+                const uint32_t l1 = dpu.read(kIntf1Base + kIntfLineCntOff);
+                const uint32_t l2 = dpu.read(kIntf2Base + kIntfLineCntOff);
+                const uint32_t fc1 = dpu.read(kIntf1Base + kIntfFrameCntOff);
+                const uint32_t fc2 = dpu.read(kIntf2Base + kIntfFrameCntOff);
+                const bool stillInBlank = atBlank(l1) && atBlank(l2) &&
+                                          fc1 == scan.master && fc2 == scan.secondary;
+                if (stillInBlank) writeIntfRestoreAndFlush(dpu, r, out);
+                ops->critical(ops->ctx, false);
+                if (!stillInBlank) {
+                    dpu.delayUs(20U);
+                    continue;
+                }
+                r.armed = false;
+                out.safeWindowHit = true;
+                finishOrderedRestore(dpu, dsi0, dsi1, scan, r, *ops, out, gate, gateCtx);
+                return out.rollbackVerified ? "restored" : "unverified";
+            }
             r.armed=false;
             out.safeWindowHit=true;
             restoreTiming(dpu,dsi0,dsi1,r,out,gate,gateCtx);
@@ -499,14 +610,42 @@ inline const char *switchTo120Hz(RoBus &mdss, RwBus &dpu, RwBus &dsi0, RwBus &ds
             return "rollback-busy";
         }
         if (lostTouch) {
-            // At 120 Hz the common VFP is short. Prefer it for the restore,
+            // At 120 Hz the common VFP is short. Prefer the symmetric INTF-first
+            // + lengthenAfterLatch restore when ordered retiming is available,
             // but a stalled scan must never suppress the existing rollback.
-            for (unsigned i = 0; i < 500; ++i) {
-                const auto a = dpu.read(kIntf1Base + kIntfLineCntOff);
-                const auto b = dpu.read(kIntf2Base + kIntfLineCntOff);
-                if (a >= kVfpSafeLine && a < kVtotal120Hz - 32U &&
-                    b >= kVfpSafeLine && b < kVtotal120Hz - 32U) break;
-                dpu.delayUs(20U);
+            if (original.ordered && ops && ops->critical) {
+                const auto atBlank = [](uint32_t l) { return l >= kVfpSafeLine && l < kVtotal120Hz - 32U; };
+                for (unsigned i = 0U; i < 1000U; ++i) {
+                    Scan scan{};
+                    if (atBlank(dpu.read(kIntf1Base + kIntfLineCntOff)) &&
+                        readScan(dpu, scan) && scan.activeMask == 3U && scan.master == scan.secondary &&
+                        !(scan.flush & (kCtlFlushIntfBit | 3U)) &&
+                        atBlank(dpu.read(kIntf1Base + kIntfLineCntOff)) &&
+                        atBlank(dpu.read(kIntf2Base + kIntfLineCntOff))) {
+                        ops->critical(ops->ctx, true);
+                        const uint32_t l1 = dpu.read(kIntf1Base + kIntfLineCntOff);
+                        const uint32_t l2 = dpu.read(kIntf2Base + kIntfLineCntOff);
+                        const uint32_t fc1 = dpu.read(kIntf1Base + kIntfFrameCntOff);
+                        const uint32_t fc2 = dpu.read(kIntf2Base + kIntfFrameCntOff);
+                        const bool stillInBlank = atBlank(l1) && atBlank(l2) &&
+                                                  fc1 == scan.master && fc2 == scan.secondary;
+                        if (stillInBlank) writeIntfRestoreAndFlush(dpu, original, out);
+                        ops->critical(ops->ctx, false);
+                        if (stillInBlank) {
+                            finishOrderedRestore(dpu, dsi0, dsi1, scan, original, *ops, out, gate, gateCtx);
+                            return "touch-rollback";
+                        }
+                    }
+                    dpu.delayUs(20U);
+                }
+            } else {
+                for (unsigned i = 0; i < 500; ++i) {
+                    const auto a = dpu.read(kIntf1Base + kIntfLineCntOff);
+                    const auto b = dpu.read(kIntf2Base + kIntfLineCntOff);
+                    if (a >= kVfpSafeLine && a < kVtotal120Hz - 32U &&
+                        b >= kVfpSafeLine && b < kVtotal120Hz - 32U) break;
+                    dpu.delayUs(20U);
+                }
             }
         }
         restoreTiming(dpu,dsi0,dsi1,original,out,gate,gateCtx);

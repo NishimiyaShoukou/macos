@@ -19,6 +19,7 @@
 
 #include "native_metal/command_batch.h"
 #include "pm4_a740/ib_writer.hpp"
+#include "pm4_a740/descriptors_a740.h"
 #include "pm4_a740/pm4_a740_cabi.h"
 #include "pm4_a740/ubwc_a740.h"
 
@@ -1104,7 +1105,44 @@ static void test_wave4_packets() {
     std::puts("PASS A690 ordered timestamps + aligned fills");
 }
 
+static void test_compressed_descriptors() {
+    // 33x9 exercises partial edge blocks, the last-level row padding and
+    // different pitches for ASTC 4x4 vs 5x4. Decode the emitted A6xx words.
+    struct Case { uint16_t format; uint32_t hw, bytes, pitch; bool srgb; };
+    const Case cases[] = {
+        {NM_FMT_ASTC_4X4_LDR, 193, 16, 192, false},
+        {NM_FMT_ASTC_4X4_SRGB, 193, 16, 192, true},
+        {NM_FMT_ASTC_5X4_LDR, 194, 16, 128, false},
+        {NM_FMT_ETC2_RGB8, 176, 8, 128, false},
+        {NM_FMT_ETC2_RGB8_SRGB, 176, 8, 128, true},
+        {NM_FMT_EAC_R11_UNORM, 173, 8, 128, false},
+    };
+    for (auto c : cases) {
+        NmA740LinearMipLayout l{};
+        assert(nm_a740_compute_linear_mip_layout(33, 9, c.format, 1, 1, &l) == NM_EMIT_OK);
+        assert(l.cpp == c.bytes && l.level_pitch[0] == c.pitch && l.level_size[0] == 4 * c.pitch);
+        NmA740TextureDescParams t{};
+        t.gpu_va = 0x20000000;
+        t.width = 33;
+        t.height = 9;
+        t.depth_or_layers = t.mip_levels = t.sample_count = 1;
+        t.stride_bytes = l.level_pitch[0];
+        t.array_pitch_bytes = l.layer_size_bytes;
+        t.pixel_format = c.format;
+        t.layout = NM_LAYOUT_LINEAR;
+        t.tex_type = NM_A740_TEX_2D;
+        uint32_t desc[16]{};
+        assert(nm_a740_pack_texture_descriptor(&t, desc) == NM_EMIT_OK);
+        assert(((desc[0] >> 22) & 255) == c.hw && bool(desc[0] & 4) == c.srgb);
+        assert(((desc[2] >> 7) & 0x3fffff) == c.pitch);
+        t.sample_count = 4;
+        assert(nm_a740_pack_texture_descriptor(&t, desc) != NM_EMIT_OK);
+    }
+    std::puts("PASS A690 ASTC ETC2 EAC linear descriptors");
+}
+
 int main() {
+    test_compressed_descriptors();
     test_wave4_packets();
     test_fc_cap_512_boundary();
     test_clear_depth_direction_guard();

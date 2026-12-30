@@ -1055,6 +1055,21 @@ static bool applyRuntimeRate(bool loss,bool (*postScan)(void *),void *context) {
         GaokunDpuRefresh::SwitchReport rep{};
         const char *result=nullptr;
         unsigned applied=180-next, code=1; // rejected before programming
+        IOInterruptState saved{};
+        GaokunDpuRefresh::Retiming ops{&saved,
+            [](void *) {
+                GaokunPanelRate::Report panel{GaokunPanelRate::NotEligible};
+                const bool success=gaokun_panel_adopt(&panel);
+                GaokunTouchStats::set(gE2Attempts,panel.attempts);
+                GaokunTouchStats::set(gE2Done,panel.done);
+                GaokunTouchStats::set(gE2Status,panel.status);
+                return success;
+            },
+            [](void *ptr,bool enter) {
+                auto &old=*static_cast<IOInterruptState *>(ptr);
+                if(enter)old=IOSimpleLockLockDisableInterrupt(gShortenLock);
+                else IOSimpleLockUnlockEnableInterrupt(gShortenLock,old);
+            }};
         if(next==120 && postScan && !gPanelTiming.armed && !loss) {
             GaokunDpuProbe::Survey s{};
             // Measure both counters *inside* postScan, even if the touch
@@ -1083,21 +1098,6 @@ static bool applyRuntimeRate(bool loss,bool (*postScan)(void *),void *context) {
                 }
                 return ok;
             };
-            IOInterruptState saved{};
-            GaokunDpuRefresh::Retiming ops{&saved,
-                [](void *) {
-                    GaokunPanelRate::Report panel{GaokunPanelRate::NotEligible};
-                    const bool success=gaokun_panel_adopt(&panel);
-                    GaokunTouchStats::set(gE2Attempts,panel.attempts);
-                    GaokunTouchStats::set(gE2Done,panel.done);
-                    GaokunTouchStats::set(gE2Status,panel.status);
-                    return success;
-                },
-                [](void *ptr,bool enter) {
-                    auto &old=*static_cast<IOInterruptState *>(ptr);
-                    if(enter)old=IOSimpleLockLockDisableInterrupt(gShortenLock);
-                    else IOSimpleLockUnlockEnableInterrupt(gShortenLock,old);
-                }};
             result=GaokunDpuRefresh::switchTo120Hz(mdss,dpu,dsi0,dsi1,s,rep,
                                                    measure,&window,&gPanelTiming,
                                                    timingGate,nullptr,gAdoptPanel?&ops:nullptr);
@@ -1114,7 +1114,7 @@ static bool applyRuntimeRate(bool loss,bool (*postScan)(void *),void *context) {
             else if(rep.rolledBack){applied=rep.rollbackVerified?60:0;code=applied?2:3;}
         } else if(next==60 && gPanelTiming.armed) {
             result=GaokunDpuRefresh::restoreOnTouchLoss(mdss,dpu,dsi0,dsi1,gPanelTiming,rep,
-                                                        timingGate,nullptr);
+                                                        timingGate,nullptr,gAdoptPanel?&ops:nullptr);
             restored=rep.rollbackVerified;
             if(restored){applied=60;code=loss?4:0;}
             else if(rep.rolledBack){applied=0;code=3;}
@@ -1130,8 +1130,9 @@ static bool applyRuntimeRate(bool loss,bool (*postScan)(void *),void *context) {
         // Lower MC0 display scanout floor strictly AFTER DPU/DSI clocks are confirmed at 60 Hz
         // (covers both 120->60 downscale and failed 60->120 rollback; retains 120 floor if unknown).
         if(applied==60)(void)gaokun_rsc_notify_panel_hz(60u);
-        IOLog("GK3Rate: target=%u hz=%u result=%s rc=%u w=%x %s\n",
-              next,applied,result?result:"no-receipt",code,unsigned(rep.writesMask),fetchLog);
+        IOLog("GK3Rate: target=%u hz=%u result=%s rc=%u w=%x line=%u fb=%u %s\n",
+              next,applied,result?result:"no-receipt",code,unsigned(rep.writesMask),
+              rep.activeLine,unsigned(rep.lengthenFallback),fetchLog);
     }
     return restored;
 }
