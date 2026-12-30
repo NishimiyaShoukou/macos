@@ -671,13 +671,14 @@ static int sysctlDpProbe SYSCTL_HANDLER_ARGS {
     return SYSCTL_OUT(req, msg, strlen(msg) + 1u);
 }
 
-// 0 cancels, 1 reads EDID and restores, 2 runs the test pattern only
-// after a verified read/restore on the same attachment. No persisted arming.
+// 0 cancels, 1 reads EDID and restores, 2 runs the P0 TPG only after a
+// verified read/restore on the same attachment, 3 runs the DPU INTF0 path
+// (requires boot arg gk-dp-probe>=3). No persisted arming.
 static int dpRequest(unsigned mode) {
     const auto r=__atomic_load_n(&gDpLatest,__ATOMIC_ACQUIRE);
     if (!mode) { __atomic_store_n(&gDpCommand,0u,__ATOMIC_RELEASE); return 0; }
     unsigned bg=0;
-    if (mode>2 || !PE_parse_boot_argn(GaokunDp::kDpProbeBootArg,&bg,sizeof(bg)) ||
+    if (mode>3 || !PE_parse_boot_argn(GaokunDp::kDpProbeBootArg,&bg,sizeof(bg)) ||
         bg<mode || bg>3) return EINVAL;
     if ((r&3u)>1 || ((r>>2)&3u)!=2 || !(r&0x100u)) return ENXIO;
     const auto lane=__atomic_load_n(&gDpLane,__ATOMIC_ACQUIRE);
@@ -703,7 +704,7 @@ static int sysctlDpRun SYSCTL_HANDLER_ARGS {
     return err?err:dpRequest(v);
 }
 SYSCTL_PROC(_kern, OID_AUTO, gaokun_dp_run, CTLTYPE_INT | CTLFLAG_RW,
-            nullptr,0,sysctlDpRun,"I","DP manual 0 cancel 1 AUX 2 TPG");
+            nullptr,0,sysctlDpRun,"I","DP manual 0 cancel 1 AUX 2 TPG 3 DPU");
 static int sysctlDpSwitch SYSCTL_HANDLER_ARGS {
     (void)oidp; (void)arg1; (void)arg2;
     char msg[256] = {};

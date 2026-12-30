@@ -137,7 +137,7 @@ int main(int argc,char**){
  if(scenario==6){
    assert(dpRequest(1)==ENXIO);
    event();event();assert(!attempts && !maps && !gDpSwitchEnabled);
-   assert(dpRequest(2)==EINVAL && dpRequest(3)==EINVAL);
+   assert(dpRequest(2)==EINVAL);
    assert(dpRequest(1)==0 && attempts==1);
    assert(dpRequest(1)==EBUSY);
    dpProbeThread(nullptr,0);
@@ -147,6 +147,11 @@ int main(int argc,char**){
    dpProbeThread(nullptr,0);assert(!gDpThreadStarted && !polls);
    event(0,2,0);event();assert(!dpMode(gDpLatest) && attempts==2);
    assert(dpRequest(2)==EINVAL);
+   // mode 3 (DPU path) is requestable when boot arg >=3 without a reboot.
+   event();
+   assert(!gDpThreadStarted && gDpLane==kLaneIdle);
+   assert(dpRequest(3)==0 && gDpThreadStarted);
+   assert(dpRequest(0)==0);
    puts("manual gate PASS");return 0;
  }
  mode=0;event();mode=3;
