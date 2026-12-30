@@ -110,4 +110,58 @@ void DpGlue::cbDpuStop(void *c) {
     (void)g->dpu_.stop(&g->dpuResult_);
 }
 
+bool DpGlue::bringUpLinear(const DpDisplayMode &mode, uint32_t frontIova,
+                           uint32_t frontStride) {
+    if (desktopUp_ || !capsSet_) return false;
+    bool acquired = false, sbuOn = false, linkPrepared = false;
+    bool ok = cbAcquire(this);
+    acquired = ok;
+    if (ok) {
+        ok = cbSbuConfigure(this, cfg_.reverse);
+        sbuOn = ok;
+    }
+    if (ok) {
+        ok = cbLinkPrepare(this);
+        linkPrepared = ok;
+    }
+    uint32_t rate = 0;
+    uint8_t lanes = 0;
+    if (ok) ok = cbLinkTrain(this, rate, lanes);
+    if (ok && !dpModeFitsLink(mode, rate, lanes)) ok = false;
+    if (ok) {
+        ok = dpu_.prepareLinear(mode, frontIova, frontStride, &dpuResult_) ==
+             DpDpuError::Ok;
+    }
+    if (ok) ok = cbStreamProgram(this, mode, rate, lanes);
+    if (ok) ok = dpu_.kickoff(&dpuResult_) == DpDpuError::Ok;
+    if (!ok) {
+        // Same reverse order as DpSession::rollback, including a prepared
+        // (not yet kicked) pipe and a PIXEL0 branch left on by stream.program.
+        (void)dpu_.stop(&dpuResult_);
+        if (stream_.pixelClockOn() || dpu_.active()) stream_.stop();
+        if (linkPrepared) cbLinkReset(this);
+        if (sbuOn) cbSbuRestore(this);
+        if (acquired) cbRelease(this);
+        return false;
+    }
+    desktopUp_ = true;
+    return true;
+}
+
+void DpGlue::disconnectLinear() {
+    if (!desktopUp_) return;
+    // DpScanout::detach() normally already stopped the DPU; calling stop again
+    // is idempotent and makes this usable for a direct abort as well.
+    (void)dpu_.stop(&dpuResult_);
+    stream_.stop();
+    cbLinkReset(this);
+    cbSbuRestore(this);
+    cbRelease(this);
+    desktopUp_ = false;
+}
+
+void DpGlue::pushIdleLinear() {
+    if (desktopUp_) stream_.pushIdle();
+}
+
 } // namespace GaokunDp

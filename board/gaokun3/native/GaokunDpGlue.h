@@ -40,6 +40,23 @@ public:
     // Fill DpSessionOps for DpSession; all callbacks carry `this` as ctx.
     DpSessionOps sessionOps();
 
+    // Linear-scanout bring-up for DpDesktop/DpScanout. Performs the same
+    // ownership -> SBU -> link -> DPU.prepareLinear -> stream -> kickoff chain
+    // as DpSession::connect(solid), but leaves the pipe active for flips.
+    // frontIova/frontStride describe the already-mapped front slot; the
+    // caller must pass the matching DpScanSlot to DpDesktop::connect().
+    bool bringUpLinear(const DpDisplayMode &mode, uint32_t frontIova,
+                       uint32_t frontStride);
+    // After DpDesktop::stopFetch() confirmed DpDpuPipe::stop(), release the
+    // DP stream/link, SBU and owner in reverse order.
+    void disconnectLinear();
+    // Optional bridge-atomic_disable step: DP PUSH_IDLE while INTF0 is still
+    // running and PIXEL0 is on. Call before DpDesktop::stopFetch().
+    void pushIdleLinear();
+    bool desktopActive() const { return desktopUp_; }
+    DpDpuPipe &dpu() { return dpu_; }
+    const DpDpuPipe &dpu() const { return dpu_; }
+
     // Diagnostics/accessors for hardware bring-up logs and tests.
     const DpLinkResult &linkResult() const { return linkResult_; }
     const DpStreamResult &streamResult() const { return streamResult_; }
@@ -80,6 +97,7 @@ private:
     DpDpcdInfo caps_{};
     bool capsSet_ = false;
     bool linkTrained_ = false;
+    bool desktopUp_ = false;
     uint32_t trainedRate_ = 0;
     uint8_t trainedLanes_ = 0;
     DpLinkResult linkResult_{};

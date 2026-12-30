@@ -2805,6 +2805,28 @@ static std::vector<uint8_t> glueEdid1080() {
     return e;
 }
 
+static std::vector<uint8_t> glueEdid1440() {
+    // Live HKC 2560x1440@60 DTD (241.7 MHz, positive sync), 128-byte EDID.
+    std::vector<uint8_t> e(128, 0);
+    const uint8_t hdr[8] = {0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00};
+    for (int i = 0; i < 8; ++i) e[(size_t)i] = hdr[i];
+    e[8] = 0x10; e[9] = 0xac; e[10] = 0x34; e[11] = 0x12;
+    e[12] = 0xef; e[13] = 0xcd; e[14] = 0xab; e[15] = 0x89;
+    e[16] = 10; e[17] = 35; e[18] = 1; e[19] = 4; e[20] = 0x80;
+    e[21] = 51; e[22] = 29; e[23] = 0x78;
+    glueDtd(&e[54], 24170, 2560, 160, 1440, 41, 48, 32, 3, 5);
+    e[72 + 3] = 0xfc;
+    const char *name = "Glue 1440";
+    for (int i = 0; name[i] != '\0' && i < 13; ++i) e[72 + 5 + i] = (uint8_t)name[i];
+    e[72 + 5 + 12] = 0x0a;
+    e[90 + 3] = 0x10; e[108 + 3] = 0x10;
+    e[126] = 0;
+    uint32_t sum = 0;
+    for (int i = 0; i < 127; ++i) sum += e[(size_t)i];
+    e[127] = (uint8_t)((0x100u - (sum & 0xffu)) & 0xffu);
+    return e;
+}
+
 static void testGlue() {
     std::printf("[real DpSessionOps glue: AUX/EDID -> link -> DPU -> stream -> provider]\n");
     GlueFabric f; seedDsiState(f.dpu);
@@ -2876,6 +2898,140 @@ static void testGlue() {
     session.shutdown();
     CHECK_EQ(session.provider().registration().refFb(), 1u);
     CHECK_EQ(ev.nodeOff, 1);
+}
+
+static void testDesktopGlue() {
+    std::printf("[DpGlue bringUpLinear + DpDesktop/DpScanout end-to-end]\n");
+    const uint8_t raw[16] = {0x14, 0x1e, 0xc4, 0x81, 0, 0, 0x03, 0x85,
+                             0x02, 0x10, 0x04, 0x08, 0x10, 0x03, 0x84, 0x03};
+    auto seedFabric = [&](GlueFabric &f) {
+        seedDsiState(f.dpu);
+        f.aux.dpcd.assign(0x300, 0);
+        for (int i = 0; i < 16; ++i) f.aux.dpcd[(size_t)i] = raw[i];
+        for (int i = 0; i < 6; ++i) f.aux.dpcd[0x202 + (size_t)i] = 0x77u;
+        f.aux.edid = glueEdid1080();
+    };
+    BridgeEvents ev;
+    DesktopHooks h{};
+    h.ctx=&ev; h.stage=&deskStage; h.publish=&deskPublish;
+    h.notify=&deskNotify; h.ready=&deskReadyHook;
+    DpDisplayLimits lim; lim.maxWidth=1920; lim.maxHeight=1080;
+    lim.linkRateKbps=kDpRateHbr2Kbps; lim.lanes=4;
+    const unsigned stride=7680,n=stride*1080;
+    std::vector<uint8_t> a(n),b(n),src(n,0x37);
+    DpScanSlot x{a.data(),n,0xc7000000u,stride},y{b.data(),n,0xc8000000u,stride};
+    bool ok=true;
+    auto sync=[](void *ctx,const DpScanSlot&,size_t){return *static_cast<bool*>(ctx);};
+    {
+        GlueFabric f; seedFabric(f);
+        MmioBus bus{&f,&glueRead,&glueWrite,&glueDelay};
+        GlueOwners go; DpGlueConfig gcfg;
+        DpGlue glue(bus,kDpPortC0,glueOwners(go),gcfg);
+        DpEdidReadResult edid; DpDpcdInfo caps;
+        CHECK(glue.readEdidAndCaps(edid,caps));
+        CHECK_EQ(go.owner,0u);
+        DpDesktop desk(glue.dpu(),h,lim);
+        CHECK(glue.bringUpLinear(dpMode1080p60(),x.iova,stride));
+        CHECK(glue.desktopActive()); CHECK(glue.videoActive());
+        CHECK_EQ(go.owner,kDpOwnerValue);
+        CHECK(glue.linkTrained());
+        CHECK_EQ(glue.dpuResult().twoLm,true);
+        CHECK(glue.streamResult().videoSent);
+        CHECK(desk.connect(edid,0,x,y,&ok,sync));
+        const uint32_t token=desk.token();
+        CHECK(token!=0u); CHECK_EQ(ev.nodeOn,1); CHECK_EQ(ev.hot1,1);
+        CHECK(desk.ready(&ok));
+        CHECK(desk.present(token,&ok,stride,src.data(),src.size(),10));
+        CHECK(desk.frame(token,11));
+        glue.pushIdleLinear();
+        CHECK_EQ(f.link.regs[kDpPortC0.dpLinkBase+kDpLinkStateCtrl],0x100u);
+        CHECK(desk.stopFetch());
+        CHECK(!glue.videoActive());
+        CHECK(!desk.blocked());
+        glue.disconnectLinear();
+        CHECK(!glue.desktopActive());
+        CHECK_EQ(go.owner,0u);
+        CHECK(!glue.linkTrained());
+        CHECK(desk.finishDisconnect());
+        CHECK_EQ(ev.hot0,1); CHECK_EQ(ev.nodeOn,1); CHECK_EQ(ev.nodeOff,0);
+    }
+    {
+        // Owner busy: bringUpLinear must fail before touching link/SBU/DPU.
+        GlueFabric f; seedFabric(f);
+        MmioBus bus{&f,&glueRead,&glueWrite,&glueDelay};
+        GlueOwners go; go.owner=kDpOwnerValue; DpGlueConfig gcfg;
+        DpGlue glue(bus,kDpPortC0,glueOwners(go),gcfg);
+        DpEdidReadResult edid; DpDpcdInfo caps;
+        CHECK(glue.readEdidAndCaps(edid,caps));
+        CHECK(!glue.bringUpLinear(dpMode1080p60(),x.iova,stride));
+        CHECK_EQ(go.owner,kDpOwnerValue);
+        CHECK(!glue.desktopActive()); CHECK(!glue.videoActive());
+        CHECK(!glue.linkTrained());
+    }
+    {
+        // Link CR failure: roll back SBU and ownership; no DPU activation.
+        GlueFabric f; seedFabric(f);
+        for (int i = 0; i < 6; ++i) f.aux.dpcd[0x202 + (size_t)i] = 0u;
+        MmioBus bus{&f,&glueRead,&glueWrite,&glueDelay};
+        GlueOwners go; DpGlueConfig gcfg; gcfg.link.shortTrainingDelays=true;
+        DpGlue glue(bus,kDpPortC0,glueOwners(go),gcfg);
+        DpEdidReadResult edid; DpDpcdInfo caps;
+        CHECK(glue.readEdidAndCaps(edid,caps));
+        CHECK(!glue.bringUpLinear(dpMode1080p60(),x.iova,stride));
+        CHECK_EQ(go.owner,0u);
+        CHECK(!glue.desktopActive()); CHECK(!glue.videoActive());
+        CHECK(!glue.linkTrained());
+        CHECK(f.link.stateWrites.empty() || f.link.stateWrites.back()==0u);
+    }
+    {
+        // Target resolution: live HKC 2560x1440@60 at HBR2 4 lanes, 2-LM
+        // DPU + MERGE_3D_1, then real linear scanout through DpDesktop.
+        GlueFabric f; seedDsiState(f.dpu);
+        f.aux.dpcd.assign(0x300, 0);
+        for (int i = 0; i < 16; ++i) f.aux.dpcd[(size_t)i] = raw[i];
+        f.aux.dpcd[1] = 0x14; // HBR2 only (live HKC max 5.4 Gbps)
+        for (int i = 0; i < 6; ++i) f.aux.dpcd[0x202 + (size_t)i] = 0x77u;
+        f.aux.edid = glueEdid1440();
+        MmioBus bus{&f,&glueRead,&glueWrite,&glueDelay};
+        GlueOwners go; DpGlueConfig gcfg;
+        DpGlue glue(bus,kDpPortC0,glueOwners(go),gcfg);
+        DpEdidReadResult edid; DpDpcdInfo caps;
+        CHECK(glue.readEdidAndCaps(edid,caps));
+        DpModeList ml;
+        CHECK(dpBuildModeList(edid,false,ml));
+        CHECK_EQ(ml.count,1u);
+        CHECK_EQ(ml.modes[0].width,2560u); CHECK_EQ(ml.modes[0].height,1440u);
+        BridgeEvents ev2;
+        DesktopHooks h2=h; h2.ctx=&ev2;
+        DpDisplayLimits lim2; lim2.maxWidth=2560; lim2.maxHeight=1440;
+        lim2.linkRateKbps=kDpRateHbr2Kbps; lim2.lanes=4;
+        DpDesktop desk(glue.dpu(),h2,lim2);
+        const unsigned stride2=10240u,n2=stride2*1440u;
+        std::vector<uint8_t> a2(n2),b2(n2),src2(n2,0x5a);
+        DpScanSlot x2{a2.data(),n2,0xc7000000u,stride2};
+        DpScanSlot y2{b2.data(),n2,0xc8000000u,stride2};
+        bool ok2=true;
+        CHECK(glue.bringUpLinear(ml.modes[0],x2.iova,stride2));
+        CHECK_EQ(glue.trainedRateKbps(),kDpRateHbr2Kbps);
+        CHECK_EQ(glue.trainedLanes(),4u);
+        CHECK(glue.dpuResult().twoLm && glue.dpuResult().guardOk);
+        CHECK_EQ(f.dpu.regs[kDpDpuCtl2Base+kCtlMerge3dActive],2u);
+        CHECK_EQ(f.dpu.regs[kDpDpuMerge3d1Base+0x004u],3u);
+        CHECK_EQ(f.dpu.regs[kDpDpuLm3Base+kLmOutSize],(1440u<<16)|1280u);
+        CHECK_EQ(f.link.regs[kDpPortC0.dpLinkBase+kDpLinkMsaHorVer],
+                 (1481u<<16)|2720u);
+        CHECK(desk.connect(edid,0,x2,y2,&ok2,sync));
+        const uint32_t token=desk.token();
+        CHECK(token!=0u);
+        CHECK(desk.present(token,&ok2,stride2,src2.data(),src2.size(),20));
+        CHECK(desk.frame(token,21));
+        glue.pushIdleLinear();
+        CHECK(desk.stopFetch());
+        glue.disconnectLinear();
+        CHECK_EQ(go.owner,0u);
+        CHECK(desk.finishDisconnect());
+        CHECK_EQ(ev2.nodeOn,1); CHECK_EQ(ev2.hot1,1); CHECK_EQ(ev2.hot0,1);
+    }
 }
 
 struct HotplugHarness {
@@ -3134,6 +3290,7 @@ int main() {
     testDesktop();
     testSession();
     testGlue();
+    testDesktopGlue();
     testHotplug();
     testExtController();
     if (gFails == 0) std::printf("ALL OK (%u checks)\n", gChecks);
