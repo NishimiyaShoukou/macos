@@ -552,14 +552,24 @@ static void dpProbeThread(void *, wait_result_t) {
                     return started;
                 } else if (modeBg == 4u) {
                     // M3B: Native macOS WindowServer Dual-Display (/arm-io/dispext0)!
-                    // 1920x1080@60Hz (Full HD 16:9, RGB565 = 4,147,200 bytes = 3.96 MiB)
-                    // inside the proven identity-mapped UEFI Display Carveout tail
-                    // (0xc8180000..0xc8580000 < 0xc8600000).
+                    // UEFI Display Carveout layout [0xc6200000, 0xc8600000) (36 MiB):
+                    //   [0xc6200000, 0xc81b4000): internal UBWC 4.0 double-buffer (slots 0 & 1, both orientations)
+                    //   [0xc81b4000, 0xc81f4000): PR #162 hardware cursor slots (256 KiB)
+                    //   [0xc8200000, 0xc8600000): 4.00 MiB disjoint external scanout window
+                    // 1920x1080@60Hz RGB565 = 4,147,200 bytes = 0x3f4800 -> [0xc8200000, 0xc85f4800) < 0xc8600000.
+                    constexpr uint32_t kInternalUbwcEnd     = 0xc81b4000u;
+                    constexpr uint32_t kCursorReservedBytes = 0x00040000u; // 256 KiB
+                    constexpr uint32_t kCarveoutEnd         = 0xc8600000u;
+                    constexpr uint32_t kFrontIova           = 0xc8200000u;
+                    constexpr uint32_t kSlotCap             = 0x00400000u; // 4.00 MiB
+                    constexpr uint32_t kStride              = 1920u * 2u;  // 3840 bytes (RGB565)
+                    static_assert(kFrontIova >= kInternalUbwcEnd + kCursorReservedBytes,
+                                  "External scanout must stay strictly past internal UBWC + cursor slots");
+                    static_assert(kFrontIova + kSlotCap <= kCarveoutEnd,
+                                  "External scanout must stay inside UEFI Display Carveout");
+                    static_assert(kStride * 1080u <= kSlotCap,
+                                  "1080p RGB565 frame must fit inside external scanout window");
                     const GaokunDp::DpDisplayMode mode = GaokunDp::dpMode1080p60();
-
-                    constexpr uint32_t kSlotCap   = 0x400000u; // 4.00 MiB (1920*1080*2 = 0x3f4800)
-                    constexpr uint32_t kFrontIova = 0xc8180000u;
-                    constexpr uint32_t kStride    = 1920u * 2u; // 3840 bytes (RGB565)
 
                     static KernelDpBus *sLiveBus = nullptr;
                     sLiveBus = &kbus;
@@ -734,12 +744,15 @@ static void dpProbeThread(void *, wait_result_t) {
                     return connected;
                 } else {
                     // M3A: DPU CTL2/VIG2/LM2/PP2 -> INTF0 1280x720@60Hz linear BGRA
-                    // 8-bar color bars fetched by VIG2 DMA from carveout tail 0xc8180000
-                    // (internal UBWC double-buffer ends at 0xc8168000; carveout ends 0xc8600000).
+                    // 8-bar color bars fetched by VIG2 DMA from disjoint carveout tail 0xc8200000
+                    // (strictly past internal UBWC slot 1 end 0xc81b4000 + 256 KiB cursor slots).
                     const GaokunDp::DpDisplayMode mode = GaokunDp::dpMode720p60();
-                    constexpr uint32_t kExtBufIova = 0xc8180000u;
+                    constexpr uint32_t kExtBufIova = 0xc8200000u;
                     constexpr uint32_t kExtStride = 1280u * 4u;
                     constexpr uint32_t kExtBytes = kExtStride * 720u; // 3,686,400 = 0x384000
+                    static_assert(kExtBufIova >= 0xc81b4000u + 0x40000u &&
+                                  kExtBufIova + kExtBytes <= 0xc8600000u,
+                                  "M3A buffer must stay disjoint from internal UBWC + cursor slots");
                     auto *fbMem = IODeviceMemory::withRange(kExtBufIova, kExtBytes);
                     IOMemoryMap *fbMap = fbMem ? fbMem->map(kIOMapAnywhere | kIOMapWriteCombineCache) : nullptr;
                     if (fbMem) fbMem->release();
@@ -887,7 +900,7 @@ static int dpRequest(unsigned mode) {
     if (!mode) { __atomic_store_n(&gDpCommand,0u,__ATOMIC_RELEASE); return 0; }
     unsigned bg=0;
     if (mode>4 || !PE_parse_boot_argn(GaokunDp::kDpProbeBootArg,&bg,sizeof(bg)) ||
-        bg<1 || bg>3 || (mode<=3 && bg<mode) || (mode==4 && bg<3)) return EINVAL;
+        bg<1 || bg>4 || (mode<=3 && bg<mode) || (mode==4 && bg<3)) return EINVAL;
     if ((r&3u)>1 || ((r>>2)&3u)!=2 || !(r&0x100u)) return ENXIO;
     const auto lane=__atomic_load_n(&gDpLane,__ATOMIC_ACQUIRE);
     if (lane==kLaneFault || lane==kLaneUsbPreparing || lane==kLaneVideo ||
@@ -920,7 +933,7 @@ static int sysctlDpSwitch SYSCTL_HANDLER_ARGS {
     const char *name=lane==kLaneUsb?"usb":lane==kLaneVideo?"dp":
         lane==kLaneUsbPreparing?"transition":lane==kLaneIdle?"idle":"fault";
     const auto r=__atomic_load_n(&gDpLatest,__ATOMIC_ACQUIRE);
-    snprintf(msg,sizeof(msg),"R22 step=%u mode=%u phase=%u mux=%u hpd=%u aux_ok=%u enabled=%u lane=%s parked=%u route=%u parks=%u resumes=%u errors=%u\n",
+    snprintf(msg,sizeof(msg),"R23 step=%u mode=%u phase=%u mux=%u hpd=%u aux_ok=%u enabled=%u lane=%s parked=%u route=%u parks=%u resumes=%u errors=%u\n",
              __atomic_load_n(&gDpSubstep,__ATOMIC_ACQUIRE),dpMode(r),__atomic_load_n(&gDpPhase,__ATOMIC_ACQUIRE),(r>>2)&3u,(r>>8)&1u,
              unsigned(r && __atomic_load_n(&gDpAuxPassed,__ATOMIC_ACQUIRE)==r),
              __atomic_load_n(&gDpSwitchEnabled,__ATOMIC_ACQUIRE),name,
@@ -946,7 +959,7 @@ static void dpSchedule() {
     if (completed) {
         uint32_t bg = 0;
         PE_parse_boot_argn(GaokunDp::kDpProbeBootArg, &bg, sizeof(bg));
-        if (bg < 2u || bg > 3u) return;
+        if (bg < 2u || bg > 4u) return;
     }
     GaokunDp::GkDpEcState ec{};
     ec.valid = true;
@@ -992,7 +1005,7 @@ extern "C" void gaokun_dp_ec_update(unsigned port, unsigned cc, unsigned mux,
                                     unsigned pin, unsigned hpd, unsigned irq) {
     if (port != 0u) return;
     uint32_t bg = 0;
-    if (!PE_parse_boot_argn(GaokunDp::kDpProbeBootArg, &bg, sizeof(bg)) || bg < 1u || bg > 3u)
+    if (!PE_parse_boot_argn(GaokunDp::kDpProbeBootArg, &bg, sizeof(bg)) || bg < 1u || bg > 4u)
         return;
     GaokunDp::GkDpEcState ec{};
     ec.valid = true;
@@ -1003,10 +1016,10 @@ extern "C" void gaokun_dp_ec_update(unsigned port, unsigned cc, unsigned mux,
     ec.irq = uint8_t(irq & 1u);
     __atomic_store_n(&gDpIrq, unsigned(ec.irq), __ATOMIC_RELEASE);
     const uint32_t route = dpRecordRoute(dpRoute(ec));
-    // Auto-start M3B 1280x720@60Hz desktop when a DP-only monitor is attached
-    // under gk-dp-probe=3, so /arm-io/dispext0 is published before WindowServer
-    // launches (zero manual sysctl or WindowServer restart needed).
-    if (bg == 3u && ec.mux == 2u && ec.hpd == 1u && ec.cc < 2u) {
+    // Keep gk-dp-probe=1..3 strictly manual (never auto-enable USB/DP switching).
+    // Only explicit opt-in gk-dp-probe=4 auto-arms M3B (mode=4) once at boot
+    // when C0 is already in DP-only mode (mux=2, hpd=1) and USB3 is not busy.
+    if (bg == 4u && ec.mux == 2u && ec.hpd == 1u && ec.cc < 2u && !dpUsbBusy()) {
         static uint32_t sAutoArmed = 0;
         uint32_t zero = 0;
         if (__atomic_compare_exchange_n(&sAutoArmed, &zero, 1u, false,

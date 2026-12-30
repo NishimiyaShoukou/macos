@@ -32,8 +32,10 @@ public:
             hw.height != m.height || hw.iova != a.iova || hw.strideBytes != a.stride ||
             !valid(a,m) || !valid(b,m) || a.stride != b.stride) return false;
         const size_t bytes = size_t(a.stride) * m.height;
-        if (!allowSingleSlot && (overlaps(a.iova,b.iova,bytes) ||
-            overlaps(uintptr_t(a.cpu),uintptr_t(b.cpu),bytes))) return false;
+        const bool identical = (a.iova == b.iova && a.cpu == b.cpu);
+        if (!(allowSingleSlot && identical) &&
+            (overlaps(a.iova,b.iova,bytes) ||
+             overlaps(uintptr_t(a.cpu),uintptr_t(b.cpu),bytes))) return false;
         slots_[0]=a; slots_[1]=b; front_=0; ctx_=ctx; sync_=sync;
         bound_=true;
         if (++epoch_ == 0) ++epoch_;
