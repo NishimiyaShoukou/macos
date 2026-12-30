@@ -86,8 +86,30 @@ class GaokunExternalDisplay final : public IOMobileFramebufferLegacy {
     uint64_t interval=0,lastFrame=0,latchedAfter=0;
     GaokunDp::DpDesktop *session=nullptr;
     const OriginalLegacySwapRequest *inFlight=nullptr;
+    const OriginalLegacySwapRequest *validated[8]{};
     bool online=false,submitting=false;
     char uuid[37]{};
+
+    void rememberValidated(const OriginalLegacySwapRequest *r) {
+        if (!r) return;
+        for (auto &e : validated) if (e == r) return;
+        for (auto &e : validated) if (!e) { e = r; return; }
+        validated[0] = r;
+    }
+    bool isValidated(const OriginalLegacySwapRequest *r) const {
+        if (!r) return false;
+        for (auto e : validated) if (e == r) return true;
+        return false;
+    }
+    void forgetValidated(const OriginalLegacySwapRequest *r) {
+        for (auto &e : validated) if (e == r) e = nullptr;
+    }
+    static OSObject *layer0Surface(const OriginalLegacySwapRequest *request) {
+        if (!request) return nullptr;
+        OSObject *s = nullptr;
+        memcpy(&s, reinterpret_cast<const uint8_t *>(request) + kRequestSurfaces, sizeof(s));
+        return (s && s->metaCast("IOSurface")) ? s : nullptr;
+    }
     IOService *childDisplay=nullptr;
 
     static void attachChildDisplayThread(void *ctx, wait_result_t) {
@@ -170,6 +192,7 @@ class GaokunExternalDisplay final : public IOMobileFramebufferLegacy {
     }
     void drain() {
         online=false;epoch=0;inFlight=nullptr;
+        for (auto &e : validated) e = nullptr;
         // Never report a cancelled frame as shown.
         for (unsigned i=0;i<64;++i) {
             const auto *r=pendingSwapRequest();
@@ -245,21 +268,24 @@ public:
         native_legacy_hotplug_notify(this,plugged?1:0);
     }
     bool validateSwap(const OriginalLegacySwapRequest *r) override {
-        return online && session && epoch==session->token() && surfaceOf(r, true);
+        const bool ok = online && session && epoch==session->token() && surfaceOf(r, true);
+        if (ok) rememberValidated(r);
+        return ok;
     }
     void kickSwapQueue() override {
         static uint32_t kicks = 0;
         const auto *r=pendingSwapRequest();
         if (r && ++kicks <= 5) {
-            IOLog("GK3DP-EXT: kick #%u sub=%u inF=%d on=%u tok=%u/%u\n",
+            IOLog("GK3DP-EXT: kick #%u sub=%u inF=%d on=%u val=%u tok=%u/%u\n",
                   kicks, unsigned(submitting), inFlight?1:0, unsigned(online),
-                  epoch, session?session->token():0u);
+                  unsigned(isValidated(r)), epoch, session?session->token():0u);
         }
         if (submitting || inFlight || !online || !session || epoch!=session->token()) return;
-        auto *s=surfaceOf(r);
+        if (!r || !isValidated(r)) return;
+        auto *s=layer0Surface(r);
         if (!s || !session->ready(s)) {
             static uint32_t skip = 0;
-            if (r && ++skip <= 5) IOLog("GK3DP-EXT: kick-skip s=%d ready=%u\n", s?1:0, (s && session)?unsigned(session->ready(s)):0u);
+            if (++skip <= 5) IOLog("GK3DP-EXT: kick-skip s=%d ready=%u\n", s?1:0, (s && session)?unsigned(session->ready(s)):0u);
             return;
         }
         submitting=true;
@@ -310,8 +336,10 @@ public:
         if (++frames <= 3) IOLog("GK3DP-EXT: frame #%u inF=%d\n", frames, inFlight?1:0);
         lastFrame=abs;
         if (inFlight) {
-            if (!activateOnlyPendingSwap(inFlight)) return false;
+            const auto *done = inFlight;
+            if (!activateOnlyPendingSwap(done)) return false;
             inFlight=nullptr;
+            forgetValidated(done);
             IOMobileFramebufferLegacy::completeCurrentSwap();
         }
         native_legacy_vsync_notify(this,abs,cont,interval);
