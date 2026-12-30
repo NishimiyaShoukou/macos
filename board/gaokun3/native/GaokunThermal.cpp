@@ -37,6 +37,7 @@ void gaokun_thermal_static_init(void) __asm__("__GLOBAL__sub_I_GaokunThermal.cpp
 void gaokun_thermal_start(void);
 void gaokun_thermal_tick(void);
 uint32_t gaokun_thermal_pressure_level(void);
+uint32_t gaokun_video_pressure_level(void);
 
 __attribute__((weak)) unsigned gaokun_cpu_temperatures(int outDeciC[10]) {
     (void)outDeciC;
@@ -158,24 +159,9 @@ struct LiveSample {
     uint32_t extMask  = 0u;
 };
 
-// Evaluate sensors & step pressure governor (caller does NOT hold gLock).
-LiveSample evaluateThermal(bool forcePoll) {
-    LiveSample out{};
-    const uint64_t tMs = nowMs();
-
-    if (!forcePoll && gLock) {
-        IOLockLock(gLock);
-        if (gLastEvalMs && tMs >= gLastEvalMs && (tMs - gLastEvalMs) < kMinEvalIntervalMs) {
-            out.level = gGov.level;
-            IOLockUnlock(gLock);
-            return out;
-        }
-        IOLockUnlock(gLock);
-    }
-
-    // Refresh TSENS2/3 read-only snapshot (tsens0/1 are refreshed by gaokun-epss).
-    gaokun_tsens_poll_all();
-
+// Iris has already polled TSENS. Reuse the same bounded EC snapshots when
+// the dispatcher was deliberately disabled, without publishing or ticking it.
+PressureInput cachedPressure(LiveSample &out, bool updateSkin) {
     // Optional EC NTC median for skin/board thermal (O(1) lock-guarded snapshot, zero I2C).
     // Always invalidate the cached skin snapshot when EC NTC is invalid/out-of-range so
     // stale hot values are never reconsumed by evaluateThermal() or AppleSMC.
@@ -184,9 +170,9 @@ LiveSample evaluateThermal(bool forcePoll) {
     if (ntcMask != 0u && ntcMed >= -200 && ntcMed <= 1000) {
         out.skinDeciC = ntcMed;
         out.skinValid = true;
-        gaokun_tsens_set_skin(ntcMed, true);
+        if (updateSkin) gaokun_tsens_set_skin(ntcMed, true);
     } else {
-        gaokun_tsens_set_skin(kInvalidDeciC, false);
+        if (updateSkin) gaokun_tsens_set_skin(kInvalidDeciC, false);
     }
 
     int cpuRaw[10]{};
@@ -211,7 +197,7 @@ LiveSample evaluateThermal(bool forcePoll) {
             foldMax(out.socValid, out.socMax, true, extRaw[i]);
         }
     }
-    if (!out.skinValid && (extMask & (1u << kExtSkin)) &&
+    if (updateSkin && !out.skinValid && (extMask & (1u << kExtSkin)) &&
         extRaw[kExtSkin] >= -200 && extRaw[kExtSkin] <= 1000) {
         out.skinDeciC = extRaw[kExtSkin];
         out.skinValid = true;
@@ -232,6 +218,28 @@ LiveSample evaluateThermal(bool forcePoll) {
     in.skinValid = out.skinValid;
     in.batDeciC  = out.batDeciC;
     in.batValid  = out.batValid;
+    return in;
+}
+
+// Evaluate sensors & step pressure governor (caller does NOT hold gLock).
+LiveSample evaluateThermal(bool forcePoll) {
+    LiveSample out{};
+    const uint64_t tMs = nowMs();
+
+    if (!forcePoll && gLock) {
+        IOLockLock(gLock);
+        if (gLastEvalMs && tMs >= gLastEvalMs && (tMs - gLastEvalMs) < kMinEvalIntervalMs) {
+            out.level = gGov.level;
+            IOLockUnlock(gLock);
+            return out;
+        }
+        IOLockUnlock(gLock);
+    }
+
+    // Refresh TSENS2/3 read-only snapshot (tsens0/1 are refreshed by gaokun-epss).
+    gaokun_tsens_poll_all();
+
+    PressureInput in = cachedPressure(out, true);
     in.nowMs     = tMs;
 
     uint32_t level = kLevelNominal;
@@ -389,6 +397,20 @@ extern "C" uint32_t gaokun_thermal_pressure_level(void) {
     // The AppleSMC snapshot distinguishes unavailable from a valid nominal zero.
     if (__atomic_load_n(&gThermalStarted, __ATOMIC_ACQUIRE) != 2u) return UINT32_MAX;
     return __atomic_load_n(&gPressureLevel, __ATOMIC_ACQUIRE);
+}
+
+extern "C" uint32_t gaokun_video_pressure_level(void) {
+    const uint32_t level = gaokun_thermal_pressure_level();
+    if (level != UINT32_MAX) return level;
+    unsigned enabled = 1u;
+    if (!PE_parse_boot_argn("gk-therm", &enabled, sizeof(enabled)) || enabled) return UINT32_MAX;
+    LiveSample sample{};
+    const PressureInput in = cachedPressure(sample, false);
+    const uint32_t raw = PressureGovernor::rawEscalateLevel(in);
+    // A hot rail vetoes even if another sensor is missing. Only complete
+    // snapshots may qualify for warm starts without the pressure governor.
+    if (raw >= kLevelTrapping) return raw;
+    return in.socValid && in.skinValid && in.batValid ? raw : UINT32_MAX;
 }
 
 extern "C" void gaokun_thermal_tick(void) {

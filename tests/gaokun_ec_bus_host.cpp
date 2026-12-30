@@ -265,9 +265,45 @@ static void testNtcRoundRobin() {
     for (size_t i = 0; i < kNtcChannelCount; ++i) assert(outCh[i] == kInvalidTempDeciC);
 }
 
+static void testBatteryTelemetryFreshness() {
+    static_assert(kBatteryTelemetryMaxAgeMs == 30000ULL, "EC battery TTL must be 30 s");
+    static_assert(kNtcMaxAgeMs == 45000ULL, "EC NTC TTL must remain 45 s");
+
+    // Invalid snapshots are never fresh regardless of timestamps.
+    assert(!isBatteryTelemetryFresh(false, 0ULL, 0ULL));
+    assert(!isBatteryTelemetryFresh(false, 10000ULL, 10000ULL));
+    assert(!isBatteryTelemetryFresh(false, 10000ULL, 40000ULL));
+    assert(!isBatteryTelemetryFresh(false, 10000ULL, 70000ULL));
+
+    // Early boot t=0 ms is fresh through exact 30 s boundary, expired at 30001 ms.
+    assert(isBatteryTelemetryFresh(true, 0ULL, 0ULL));
+    assert(isBatteryTelemetryFresh(true, 0ULL, 30000ULL));
+    assert(!isBatteryTelemetryFresh(true, 0ULL, 30001ULL));
+
+    // Normal monotonic publish: fresh at age == 0 and age == 30000 ms, expired at 30001 ms & 60000 ms.
+    assert(isBatteryTelemetryFresh(true, 10000ULL, 10000ULL));
+    assert(isBatteryTelemetryFresh(true, 10000ULL, 40000ULL));
+    assert(!isBatteryTelemetryFresh(true, 10000ULL, 40001ULL));
+    assert(!isBatteryTelemetryFresh(true, 10000ULL, 70000ULL));
+
+    // Benign reader-before-writer skew (nowMs < updatedMs) matches NtcSnapshot::isChannelFresh
+    // with zero unsigned underflow.
+    assert(isBatteryTelemetryFresh(true, 10000ULL, 9999ULL));
+
+    // High uptime (1e11 ms) boundary without overflow.
+    constexpr uint64_t kHigh = 100000000000ULL;
+    assert(isBatteryTelemetryFresh(true, kHigh, kHigh + kBatteryTelemetryMaxAgeMs));
+    assert(!isBatteryTelemetryFresh(true, kHigh, kHigh + kBatteryTelemetryMaxAgeMs + 1ULL));
+
+    // Custom maxAgeMs override.
+    assert(isBatteryTelemetryFresh(true, 5000ULL, 5000ULL, 0ULL));
+    assert(!isBatteryTelemetryFresh(true, 5000ULL, 5001ULL, 0ULL));
+}
+
 int main() {
     testBusPacer();
     testIdentityAndUnits();
+    testBatteryTelemetryFreshness();
     testNtcRoundRobin();
     puts("PASS gaokun_ec_bus_host");
     return 0;

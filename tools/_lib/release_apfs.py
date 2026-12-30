@@ -212,6 +212,8 @@ def symbols():
                         "IOAccelerator",
                         "IOGPUDeviceUserClient",
                         "IOHIDDevice",
+                        "IOHIDEventService",
+                        "IOHIDEvent",
                         "AppleUSBXHCI",
                         "IOUSBHost",
                         "IOUSBInterface",

@@ -1,0 +1,245 @@
+Read-only diagnostic registry for scoped read-only bindfs Launch Constraints (PID 1 sealed).
+
+When an opt-in owner-built macOS system service bundle is bind-mounted
+read-only from the Data volume over /System during PID 1 init (before
+/sbin/launchd starts), AMFI's LaunchTypeSystemServicePolicy (launch type 1)
+evaluates the exec against native MACF launch-constraint policies.
+
+Provide a minimal, write-once, PID-1-only single-slot diagnostic registry in
+bsd/kern/kern_exec.c paired with a strictly read-only post-policy observer in
+security/mac_process.c (mac_proc_check_launch_constraints):
+
+  - Native MACF policies ALWAYS execute in full and retain 100% final decision
+    authority: gaokun_bindfs_launch_constraint_observe() runs strictly AFTER
+    MAC_POLICY_ITERATE and policy_fail handling, returns void, and never
+    modifies error or *reasonp. Any native MACF rejection remains fatal.
+  - Sealed unconditionally via gaokun_bindfs_lc_seal() inside
+    load_init_program_at_path() right before PID 1 execs /sbin/launchd, so
+    no slot can ever be registered or modified once userspace starts.
+  - Default-inactive: when nothing registers a slot during PID 1 init,
+    gaokun_bindfs_lc_active remains 0, mac_proc_check_launch_constraints()
+    behaves identically to upstream, and kern.gaokun_bindfs_lc reports
+    "GK3LC sealed=1 active=0 match=0 allow=0 deny=0 err=0".
+  - Registration fails closed unless called by PID 1 before sealing on a
+    read-only (MNT_RDONLY) bindfs mount with non-zero fileid and non-empty
+    identity (< 64 bytes).
+  - Matching fails closed unless sealed && active, prior MAC/CS checks
+    passed, the target vnode is a VREG on the exact registered read-only
+    bindfs mount with the exact captured va_fileid, the caller is either
+    PID 1 launchd (IMGPF_SPAWN) or a PID-1-spawned Apple platform
+    com.apple.xpc.proxy trampoline (IMGPF_EXEC) with
+    CS_LAUNCH_TYPE_SYSTEM_SERVICE, AND AMFI TrustCache has already validated
+    CS_VALID|CS_SIGNED, platform_binary, CS_VALIDATION_CATEGORY_PLATFORM,
+    and the exact registered bundle identity.
+
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -9818,6 +9818,188 @@
+ 	return error;
+ }
+ #endif
++
++/*
++ * Scoped, write-once, PID-1-sealed read-only diagnostic registry for a single
++ * read-only bindfs-mounted platform system service. Remains inactive
++ * (active=0) unless explicitly registered by PID 1 before /sbin/launchd execs.
++ * Strictly observational: native MACF launch-constraint policies always run to
++ * completion and retain final allow/deny authority.
++ */
++static volatile int gaokun_bindfs_lc_sealed = 0;
++static volatile int gaokun_bindfs_lc_claimed = 0;
++static volatile int gaokun_bindfs_lc_active = 0;
++static volatile int gaokun_bindfs_lc_matched = 0;
++static volatile int gaokun_bindfs_lc_native_allowed = 0;
++static volatile int gaokun_bindfs_lc_native_denied = 0;
++static volatile int gaokun_bindfs_lc_last_native_err = 0;
++static mount_t gaokun_bindfs_lc_mount = NULL;
++static uint64_t gaokun_bindfs_lc_fileid = 0;
++static char gaokun_bindfs_lc_identity[64];
++
++static int
++gaokun_bindfs_lc_sysctl SYSCTL_HANDLER_ARGS
++{
++#pragma unused(oidp, arg1, arg2)
++	if (req->newptr) {
++		return EPERM;
++	}
++	char buf[128];
++	int n = snprintf(buf, sizeof(buf),
++	    "GK3LC sealed=%d active=%d match=%d allow=%d deny=%d err=%d",
++	    __atomic_load_n(&gaokun_bindfs_lc_sealed, __ATOMIC_ACQUIRE),
++	    __atomic_load_n(&gaokun_bindfs_lc_active, __ATOMIC_ACQUIRE),
++	    __atomic_load_n(&gaokun_bindfs_lc_matched, __ATOMIC_RELAXED),
++	    __atomic_load_n(&gaokun_bindfs_lc_native_allowed, __ATOMIC_RELAXED),
++	    __atomic_load_n(&gaokun_bindfs_lc_native_denied, __ATOMIC_RELAXED),
++	    __atomic_load_n(&gaokun_bindfs_lc_last_native_err, __ATOMIC_RELAXED));
++	if (n < 0) {
++		return EINVAL;
++	}
++	if ((size_t)n >= sizeof(buf)) {
++		n = (int)(sizeof(buf) - 1);
++	}
++	return SYSCTL_OUT(req, buf, (size_t)n + 1);
++}
++
++SYSCTL_PROC(_kern, OID_AUTO, gaokun_bindfs_lc,
++    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
++    NULL, 0, gaokun_bindfs_lc_sysctl, "A",
++    "Gaokun3 scoped read-only bindfs launch constraint diagnostic status");
++
++void gaokun_bindfs_lc_seal(void);
++void
++gaokun_bindfs_lc_seal(void)
++{
++	__atomic_store_n(&gaokun_bindfs_lc_sealed, 1, __ATOMIC_RELEASE);
++}
++
++int gaokun_bindfs_lc_register(mount_t mnt, uint64_t fileid, const char *identity);
++int
++gaokun_bindfs_lc_register(mount_t mnt, uint64_t fileid, const char *identity)
++{
++#if defined(XNU_OWNER_DATA_MOUNT) && XNU_OWNER_DATA_MOUNT && defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
++	proc_t caller = current_proc();
++	if (caller == NULL || proc_getpid(caller) != 1 ||
++	    __atomic_load_n(&gaokun_bindfs_lc_sealed, __ATOMIC_ACQUIRE) != 0) {
++		return EPERM;
++	}
++	if (mnt == NULL || fileid == 0 || identity == NULL || identity[0] == '\0') {
++		return EINVAL;
++	}
++	size_t id_len = strlen(identity);
++	if (id_len >= sizeof(gaokun_bindfs_lc_identity)) {
++		return EINVAL;
++	}
++	if ((vfs_flags(mnt) & MNT_RDONLY) == 0 ||
++	    strcmp(vfs_statfs(mnt)->f_fstypename, "bindfs") != 0) {
++		return EPERM;
++	}
++	int expected = 0;
++	if (!__atomic_compare_exchange_n(&gaokun_bindfs_lc_claimed, &expected, 1,
++	    false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
++		return EEXIST;
++	}
++	if (__atomic_load_n(&gaokun_bindfs_lc_sealed, __ATOMIC_ACQUIRE) != 0) {
++		return EPERM;
++	}
++	gaokun_bindfs_lc_mount = mnt;
++	gaokun_bindfs_lc_fileid = fileid;
++	memcpy(gaokun_bindfs_lc_identity, identity, id_len + 1);
++	__atomic_store_n(&gaokun_bindfs_lc_active, 1, __ATOMIC_RELEASE);
++	return 0;
++#else
++#pragma unused(mnt, fileid, identity)
++	return ENOTSUP;
++#endif
++}
++
++bool gaokun_bindfs_launch_constraint_match(proc_t curp, struct image_params *imgp);
++bool
++gaokun_bindfs_launch_constraint_match(proc_t curp, struct image_params *imgp)
++{
++#if defined(XNU_OWNER_DATA_MOUNT) && XNU_OWNER_DATA_MOUNT && defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
++	if (__atomic_load_n(&gaokun_bindfs_lc_sealed, __ATOMIC_ACQUIRE) != 1 ||
++	    __atomic_load_n(&gaokun_bindfs_lc_active, __ATOMIC_ACQUIRE) != 1 ||
++	    gaokun_bindfs_lc_mount == NULL || gaokun_bindfs_lc_fileid == 0 ||
++	    gaokun_bindfs_lc_identity[0] == '\0') {
++		return false;
++	}
++	if (curp == NULL || imgp == NULL || imgp->ip_mac_return != 0 || imgp->ip_cs_error != OS_REASON_NULL) {
++		return false;
++	}
++	vnode_t vp = imgp->ip_vp;
++	if (vp == NULLVP || vnode_vtype(vp) != VREG || vnode_mount(vp) != gaokun_bindfs_lc_mount ||
++	    (vfs_flags(vnode_mount(vp)) & MNT_RDONLY) == 0 ||
++	    strcmp(vfs_statfs(vnode_mount(vp))->f_fstypename, "bindfs") != 0) {
++		return false;
++	}
++	proc_t caller = current_proc();
++	const struct _posix_spawnattr *psa = (const struct _posix_spawnattr *)imgp->ip_px_sa;
++	if (caller == NULL || proc_original_ppid(curp) != 1 || psa == NULL ||
++	    psa->psa_launch_type != CS_LAUNCH_TYPE_SYSTEM_SERVICE) {
++		return false;
++	}
++	bool caller_ok = false;
++	if ((imgp->ip_flags & IMGPF_SPAWN) != 0 && proc_getpid(caller) == 1) {
++		caller_ok = true;
++	} else if ((imgp->ip_flags & IMGPF_EXEC) != 0 && proc_original_ppid(caller) == 1 &&
++	    (proc_getcsflags(caller) & (CS_VALID | CS_SIGNED)) == (CS_VALID | CS_SIGNED) &&
++	    csproc_get_platform_binary(caller) != 0) {
++		struct cs_blob *cblob = csproc_get_blob(caller);
++		const char *cident = (cblob != NULL &&
++		    csblob_get_validation_category(cblob) == CS_VALIDATION_CATEGORY_PLATFORM) ?
++		    csblob_get_identity(cblob) : NULL;
++		if (cident != NULL && strcmp(cident, "com.apple.xpc.proxy") == 0) {
++			caller_ok = true;
++		}
++	}
++	if (!caller_ok) {
++		return false;
++	}
++	struct vnode_attr va;
++	VATTR_INIT(&va);
++	VATTR_WANTED(&va, va_fileid);
++	if (vnode_getattr(vp, &va, vfs_context_current()) != 0 ||
++	    !VATTR_IS_SUPPORTED(&va, va_fileid) || va.va_fileid != gaokun_bindfs_lc_fileid) {
++		return false;
++	}
++	struct cs_blob *blob = csproc_get_blob(curp);
++	if (blob == NULL || csproc_get_platform_binary(curp) == 0 ||
++	    csblob_get_validation_category(blob) != CS_VALIDATION_CATEGORY_PLATFORM ||
++	    (proc_getcsflags(curp) & (CS_VALID | CS_SIGNED)) != (CS_VALID | CS_SIGNED)) {
++		return false;
++	}
++	const char *ident = csblob_get_identity(blob);
++	if (ident == NULL || strcmp(ident, gaokun_bindfs_lc_identity) != 0) {
++		return false;
++	}
++	return true;
++#else
++#pragma unused(curp, imgp)
++	return false;
++#endif
++}
++
++void gaokun_bindfs_launch_constraint_observe(proc_t curp, struct image_params *imgp, int native_error);
++void
++gaokun_bindfs_launch_constraint_observe(proc_t curp, struct image_params *imgp, int native_error)
++{
++	if (__atomic_load_n(&gaokun_bindfs_lc_sealed, __ATOMIC_ACQUIRE) != 1 ||
++	    __atomic_load_n(&gaokun_bindfs_lc_active, __ATOMIC_ACQUIRE) != 1) {
++		return;
++	}
++	if (!gaokun_bindfs_launch_constraint_match(curp, imgp)) {
++		return;
++	}
++	__atomic_fetch_add(&gaokun_bindfs_lc_matched, 1, __ATOMIC_RELAXED);
++	if (native_error == 0) {
++		__atomic_fetch_add(&gaokun_bindfs_lc_native_allowed, 1, __ATOMIC_RELAXED);
++	} else {
++		__atomic_fetch_add(&gaokun_bindfs_lc_native_denied, 1, __ATOMIC_RELAXED);
++		__atomic_store_n(&gaokun_bindfs_lc_last_native_err, native_error, __ATOMIC_RELAXED);
++	}
++}
+ 
+ static int
+ load_init_program_at_path(proc_t p, user_addr_t scratch_addr, const char* path, user_addr_t envp)
+@@ -9901,6 +10083,7 @@
+ 	 * the proc isn't running yet, it's stable.
+ 	 */
+ 	set_security_token(p, proc_ucred_unsafe(p));
++	gaokun_bindfs_lc_seal();
+ 
+ 	return execve(p, &init_exec_args, retval);
+ }
+--- a/security/mac_process.c
++++ b/security/mac_process.c
+@@ -1038,6 +1038,9 @@
+ 	if (fatal_failure_desc_len > 0 && fatal_failure_desc != NULL) {
+ 		kfree_data(fatal_failure_desc, fatal_failure_desc_len);
+ 	}
+ 
++	extern void gaokun_bindfs_launch_constraint_observe(proc_t curp, struct image_params *imgp, int native_error);
++	gaokun_bindfs_launch_constraint_observe(curp, imgp, error);
++
+ 	return error;
+ }

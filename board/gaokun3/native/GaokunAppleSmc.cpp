@@ -72,6 +72,19 @@ __attribute__((weak)) bool gaokun_pm_policy_on_smc_zetm(const uint8_t *payload, 
     (void)len;
     return false;
 }
+__attribute__((weak)) bool gaokun_nvme_smart_telemetry(
+    int *compositeDeciC, int *sensor1DeciC, int *sensor2DeciC,
+    uint8_t *tempValidMask, uint8_t *percentUsed, uint8_t *availSpare,
+    uint8_t *criticalWarning) {
+    if (compositeDeciC) *compositeDeciC = -32768;
+    if (sensor1DeciC) *sensor1DeciC = -32768;
+    if (sensor2DeciC) *sensor2DeciC = -32768;
+    if (tempValidMask) *tempValidMask = 0u;
+    if (percentUsed) *percentUsed = 0u;
+    if (availSpare) *availSpare = 0u;
+    if (criticalWarning) *criticalWarning = 0u;
+    return false;
+}
 }
 
 namespace {
@@ -195,6 +208,20 @@ public:
             snap.pdValid = true;
             snap.pdVoltageMv = pdMv;
             snap.pdWatts = pdW;
+        }
+
+        int ssdComp = -32768, ssdS1 = -32768, ssdS2 = -32768;
+        uint8_t ssdMask = 0u, ssdUsed = 0u, ssdSpare = 0u, ssdWarn = 0u;
+        if (gaokun_nvme_smart_telemetry(&ssdComp, &ssdS1, &ssdS2, &ssdMask,
+                                        &ssdUsed, &ssdSpare, &ssdWarn)) {
+            snap.nvmeSmartValid      = true;
+            snap.nvmeCompositeDeciC  = ssdComp;
+            snap.nvmeSensor1DeciC    = ssdS1;
+            snap.nvmeSensor2DeciC    = ssdS2;
+            snap.nvmeTempValidMask   = ssdMask;
+            snap.nvmePercentUsed     = ssdUsed;
+            snap.nvmeAvailSpare      = ssdSpare;
+            snap.nvmeCriticalWarning = ssdWarn;
         }
     }
 

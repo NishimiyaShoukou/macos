@@ -5,6 +5,7 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include <atomic>
+#include <initializer_list>
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
@@ -28,6 +29,35 @@ static inline int nm_v2_compute_tiled63_mip_layout(
 }
 
 #include "heap_ubwc.inc"
+
+
+static BOOL test_a690_standalone_1mip_ubwc(MTLTextureDescriptor *desc, uint16_t fmt, uint32_t chipId, BOOL gkM9Ubwc, BOOL isWs) {
+    const BOOL isDepthStencil = NO;
+    const BOOL is3D = NO;
+    const BOOL isPrivOrMem = (desc.storageMode == MTLStorageModePrivate || desc.storageMode == MTLStorageModeMemoryless);
+    const NSUInteger sampleCount = 1, mips = desc.mipmapLevelCount, layers = 1;
+    const BOOL a690DsBlocked = (chipId == 0x06090000u) && isDepthStencil;
+    // Matches staged stage_m9 a690ColorUbwcOk + ubwcEligible standalone guard
+    const BOOL gkTarget = gkM9Ubwc && isPrivOrMem && !isDepthStencil && !is3D &&
+                          desc.width >= 64 && desc.height >= 64 &&
+                          ((desc.usage & MTLTextureUsageRenderTarget) != 0) &&
+                          ((desc.usage & MTLTextureUsageShaderWrite) == 0) &&
+                          (fmt == NM_FMT_RGBA16_FLOAT || !isWs);
+    const BOOL a690ColorUbwcOk = (chipId != 0x06090000u) || gkTarget ||
+        ((desc.pixelFormat == MTLPixelFormatBGRA8Unorm || desc.pixelFormat == MTLPixelFormatRGBA8Unorm) &&
+         !isDepthStencil && !is3D && isPrivOrMem && sampleCount == 1 && mips == 1 && layers == 1 &&
+         desc.width >= 256 && desc.height >= 256 && desc.allowGPUOptimizedContents &&
+         ((desc.usage & MTLTextureUsageRenderTarget) != 0) &&
+         ((desc.usage & (MTLTextureUsageShaderWrite | MTLTextureUsagePixelFormatView)) == 0));
+    return !a690DsBlocked && a690ColorUbwcOk &&
+           (chipId != 0x06090000u || (desc.usage != 0x10005u && (desc.usage & MTLTextureUsageShaderWrite) == 0));
+}
+
+static BOOL test_a690_standalone_3mip_ubwc(MTLTextureDescriptor *desc, uint32_t chipId) {
+    const BOOL isRtOrStorage = ((desc.usage & (MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite)) != 0);
+    return isRtOrStorage &&
+           (chipId != 0x06090000u || (desc.usage != 0x10005u && (desc.usage & MTLTextureUsageShaderWrite) == 0));
+}
 
 static MTLTextureDescriptor *makeDesc(NSUInteger mips, MTLTextureUsage usage) {
     MTLTextureDescriptor *d = [MTLTextureDescriptor
@@ -62,6 +92,32 @@ int main() {
         gGkM9Flags.store(0u, std::memory_order_release);
         assert(nm_v2_heap_color_layout_for_desc(makeDesc(1, (MTLTextureUsage)0x5u), fmt, 1, 1, NO, 1, a690) != NM_LAYOUT_UBWC_4);
         assert(nm_v2_heap_color_layout_for_desc(makeDesc(3, (MTLTextureUsage)0x5u), fmt, 1, 3, NO, 1, a690) != NM_LAYOUT_UBWC_4);
+
+        // WindowServer compositor MUST preserve pre-PR98 non-UBWC heap policy even when M9 is armed
+        gGkM9Flags.store(3u, std::memory_order_release);
+        gTestIsWindowServer = YES;
+        assert(nm_v2_heap_color_layout_for_desc(makeDesc(1, (MTLTextureUsage)0x5u), fmt, 1, 1, NO, 1, a690) != NM_LAYOUT_UBWC_4);
+        assert(nm_v2_heap_color_layout_for_desc(makeDesc(3, (MTLTextureUsage)0x5u), fmt, 1, 3, NO, 1, a690) != NM_LAYOUT_UBWC_4);
+        gTestIsWindowServer = NO;
+
+        // Standalone 1-mip 512x512 Private usage=0x10005 MUST be rejected for BGRA8, RGBA8, and FP16
+        // across both Apple4 entry points (compile-time --ws-compute-blur and runtime NM_V2_ENABLE_WS_APPLE4=1)
+        for (MTLPixelFormat pf : {MTLPixelFormatBGRA8Unorm, MTLPixelFormatRGBA8Unorm, MTLPixelFormatRGBA16Float}) {
+            MTLTextureDescriptor *sd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:pf width:512 height:512 mipmapped:NO];
+            sd.storageMode = MTLStorageModePrivate;
+            sd.allowGPUOptimizedContents = YES;
+            sd.usage = (MTLTextureUsage)0x10005u;
+            uint16_t sfmt = (pf == MTLPixelFormatRGBA16Float) ? NM_FMT_RGBA16_FLOAT : NM_FMT_BGRA8_UNORM;
+            assert(!test_a690_standalone_1mip_ubwc(sd, sfmt, a690, YES, YES));
+            assert(!test_a690_standalone_1mip_ubwc(sd, sfmt, a690, YES, NO));
+        }
+        // Pure-render FP16 (0x4 / 0x5) remains allowed
+        assert(test_a690_standalone_1mip_ubwc(makeDesc(1, (MTLTextureUsage)0x4u), fmt, a690, YES, YES));
+        assert(test_a690_standalone_1mip_ubwc(makeDesc(1, (MTLTextureUsage)0x5u), fmt, a690, YES, YES));
+        // Standalone 3-mip usage=0x7 (ShaderWrite) MUST be rejected even with NATIVE_METAL_DISABLE_UBWC=0
+        assert(!test_a690_standalone_3mip_ubwc(makeDesc(3, (MTLTextureUsage)0x7u), a690));
+        assert(!test_a690_standalone_3mip_ubwc(makeDesc(3, (MTLTextureUsage)0x10005u), a690));
+        assert(test_a690_standalone_3mip_ubwc(makeDesc(3, (MTLTextureUsage)0x5u), a690));
 
         printf("[m9-heap-ubwc] PASS: A690 0x10005 & 0x7 excluded (1-mip & 3-mip), 0x5 UBWC4 enabled (ASan/UBSan)\n");
         return 0;

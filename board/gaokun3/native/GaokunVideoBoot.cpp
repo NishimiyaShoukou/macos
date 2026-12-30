@@ -8,10 +8,15 @@
 #include "GaokunFirmwareFile.h"
 #include "GaokunVideoFirmware.h"
 #include "GaokunVideoDecode.h"
+#if defined(GK3_IRIS_ARP_TRIAL) && GK3_IRIS_VT
+#include "iris/GaokunAvcFrame.h"
+#endif
 #include <kern/thread.h>
 #include <kern/clock.h>
 extern "C" int armcpu_spi_attach(uint32_t,bool,void (*)(void *),void *,uint32_t *,uint64_t *);
 extern "C" int armcpu_spi_mask(uint32_t,bool);
+extern "C" __attribute__((weak)) int gaokun_scm_pas_acquire(void) { return 0; }
+extern "C" __attribute__((weak)) int gaokun_scm_pas_release(void) { return 0; }
 #include "GaokunVideoDomain.h"
 #include "GaokunVideoPower.h"
 #include "QcomScm.h"
@@ -22,6 +27,30 @@ extern "C" int armcpu_spi_mask(uint32_t,bool);
 #include "iris/GaokunIrisRuntime.h"
 #endif
 namespace gaokun::video {
+#if defined(GK3_IRIS_ARP_TRIAL) && GK3_IRIS_VT
+// Single writer under gVideoBusy, immutable after a successful shutdown.
+static gen1::AccessUnit fixture[cp::maxJobs]{};
+static unsigned visible=0;
+extern "C" unsigned gaokun_avc_fixture(const uint8_t **out);
+extern "C" unsigned gaokun_avc_fixture(const uint8_t **out) {
+    const unsigned ticket=__atomic_load_n(&visible,__ATOMIC_ACQUIRE);
+    if (!ticket || ticket>cp::maxJobs || !out) return 0;
+    const auto &v=fixture[ticket-1];
+    if (!v.size || v.size>sizeof(v.bytes)) return 0;
+    *out=v.bytes;
+    return v.size;
+}
+// A read already holding a pointer remains valid even across a second run.
+void withdrawFixture();
+void withdrawFixture() {__atomic_store_n(&visible,0u,__ATOMIC_RELEASE);}
+bool publishFixture(unsigned index);
+bool publishFixture(unsigned index) {
+    if (index>=cp::maxJobs || !fixture[index].complete()) return false;
+    __atomic_store_n(&visible,index+1,__ATOMIC_RELEASE);
+    return true;
+}
+#endif
+
 namespace {
 #include "IrisCache.inc"
 #include "IrisScm.inc"
@@ -154,6 +183,13 @@ __attribute__((noinline)) int decodeFrame(gkusb::Window &dev, unsigned stage, Fr
 #endif
             {
                 rc=gen1::selectErrors(core);
+#if defined(GK3_IRIS_ARP_TRIAL) && GK3_IRIS_VT
+                if (!rc && r.picture) {
+                    gen1::AvcFrame enc{core,*mem,r,r.dec,fixture[r.picture->index]};
+                    rc=enc.run(r.picture->ready && !r.picture->bank.held &&
+                               r.picture->bank.attached==2 && r.picture->bank.seen==52);
+                } else
+#endif
                 if (!rc) rc=gen1::decodeRuns(core,*mem,clip,verifyPicture,7+(stage-7)%3,stage>=13 ? 3 : 1);
                 // The debug queue need not signal an IRQ. Collect late
                 // hints even on timeout, before removing the mappings.
@@ -165,7 +201,11 @@ __attribute__((noinline)) int decodeFrame(gkusb::Window &dev, unsigned stage, Fr
             r.dec.line=dev.read(kIrisRegIntrStatus);
             // The live owner returns only when all clients have closed.
             // It uses no diagnostic frame arena or session counter.
-            if (!rc && (r.sessions || !mem)) r.dec.pc=prepareIdle();
+            if (!rc && (r.sessions || !mem
+#if defined(GK3_IRIS_ARP_TRIAL) && GK3_IRIS_VT
+                        || r.encoderClosed
+#endif
+                        )) r.dec.pc=prepareIdle();
         }
     }
     dev.ptr[kMask/4]=prior;
@@ -187,6 +227,15 @@ bool record(BootReport &r, ScmResult result) {
 // __qcom_scm_is_call_available() takes owner + function ID as its
 // argument, without the SMC64 bit. This never invokes the queried
 // operations or takes ownership of an existing shared memory bridge.
+static int serviceAvailable(uint32_t service,uint32_t command) {
+    const auto id=qcom_scm_fn(service,command) & ~(1u<<30);
+    const auto reply=scm(GK_SCM_SVC_INFO,GK_SCM_INFO_IS_CALL_AVAIL,1,id,0,0,0);
+    return availability(reply.x0,reply.x1);
+}
+int queryAssignSupport() {
+    return serviceAvailable(kSvcMp,GK_SCM_MP_ASSIGN);
+}
+
 void queryBootServices(BootReport &r) {
     constexpr uint8_t items[][2] = {
         {QCOM_SCM_SVC_PIL, QCOM_SCM_PAS_IS_SUPPORTED},
@@ -202,10 +251,9 @@ void queryBootServices(BootReport &r) {
     };
     uint32_t bit = 1;
     for (auto &item : items) {
-        const auto id = qcom_scm_fn(item[0],item[1]) & ~(1u<<30);
-        auto reply = scm(GK_SCM_SVC_INFO,GK_SCM_INFO_IS_CALL_AVAIL,1,id,0,0,0);
-        if (reply.x0 || reply.x1>1) r.queryErrors |= bit;
-        else if (reply.x1) r.caps |= bit;
+        const int supported=serviceAvailable(item[0],item[1]);
+        if (supported<0) r.queryErrors |= bit;
+        else if (supported) r.caps |= bit;
         bit <<= 1;
     }
 }
@@ -230,6 +278,11 @@ int testBoot(unsigned stage, void *uc, uint32_t iova, BootReport &r, FirmwareDom
     #include "IrisVectors.inc"
     FirmwareFile sample;
     gen1::Clip clip{};
+#if defined(GK3_IRIS_ARP_TRIAL) && GK3_IRIS_VT
+    if (r.picture) {
+        if (stage!=7 || !child || !frames || !r.picture->cpu || r.picture->index>=cp::maxJobs || r.encoderProbe) return -335;
+    } else
+#endif
     if (stage>=7 && stage<=15) {
         if (!frames || !child) return -226;
         const auto &vec=vectors[stage>=13 ? stage-10 : stage-7];
@@ -243,10 +296,23 @@ int testBoot(unsigned stage, void *uc, uint32_t iova, BootReport &r, FirmwareDom
     PinnedDma meta;
     bool preset = false;
     Wrapper hw{dev};
+    struct ScmPasGuard {
+        bool held = false;
+        int acquire() {
+            const int rc = gaokun_scm_pas_acquire();
+            if (!rc) held = true;
+            return rc;
+        }
+        ~ScmPasGuard() {
+            if (held) (void)gaokun_scm_pas_release();
+        }
+    };
     const auto startPas = [&]() -> int {
         // Match the authenticated A690 cold boot and Linux DMA-coherent
         // metadata lifetime. Do not map the same page as both WB and WC.
         if ((r.caps & 0x3f)!=0x3f) return -159;
+        ScmPasGuard pasGuard;
+        if (pasGuard.acquire()) return -149;
         const auto support = scm(QCOM_SCM_SVC_PIL,QCOM_SCM_PAS_IS_SUPPORTED,1,kPasId,0,0,0);
         r.support0 = uint32_t(support.x0);
         r.support1 = uint32_t(support.x1);
@@ -306,6 +372,10 @@ int testBoot(unsigned stage, void *uc, uint32_t iova, BootReport &r, FirmwareDom
         return child->start(hw);
     };
     int rc=child ? startChild() : startPas();
+#if defined(GK3_IRIS_ARP_TRIAL) && GK3_IRIS_VT
+    auto bootAndStop=[&](bool mapped)->int {
+        if (!rc && r.picture && !mapped) rc=-336;
+#endif
     if (!rc) {
         r.phase = 6;
         core.io = &io;
@@ -339,6 +409,11 @@ int testBoot(unsigned stage, void *uc, uint32_t iova, BootReport &r, FirmwareDom
         if (child) {
             if (!child->stop(hw)) r.retained=true;
         } else {
+            ScmPasGuard stopPas;
+            if (stopPas.acquire()) {
+                meta.retainForReboot();
+                return rc ? rc : -155;
+            }
             const auto stop = scm(QCOM_SCM_SVC_PIL,QCOM_SCM_PAS_SHUTDOWN,1,kPasId,0,0,0);
             r.stop0 = uint32_t(stop.x0);
             r.stop1 = uint32_t(stop.x1);
@@ -370,6 +445,25 @@ int testBoot(unsigned stage, void *uc, uint32_t iova, BootReport &r, FirmwareDom
             if (r.noc && !rc) rc = -156;
         }
     }
+#if defined(GK3_IRIS_ARP_TRIAL) && GK3_IRIS_VT
+        if (r.picture) r.picture->drained=r.canRelease() && r.hwOff && child && child->reset(hw);
+        return rc;
+    };
+    if (!rc && r.picture) {
+        rc=cp::duringBoot(*r.picture,&bootAndStop,
+            [](void *fn,bool ready){return (*static_cast<decltype(bootAndStop) *>(fn))(ready);});
+        if (r.picture->bank.held) r.retained=true;
+    } else rc=bootAndStop(false);
+#endif
+#ifdef GK3_IRIS_AVC
+    // A lost END reply leaves the protected allocation with the hardware.
+    // Only after reset and a full NoC drain may the worker reclaim it.
+    if (stage==runtime::serviceStage && !runtime::closeEncoderAfterReset(
+            child && r.canRelease() && r.hwOff && child->reset(hw))) {
+        r.retained=true;
+        if (!rc) rc=-339;
+    }
+#endif
     if (child && !child->finish(hw)) {
         r.retained=true;
         if (!rc) rc=-212;

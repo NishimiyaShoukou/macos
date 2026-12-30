@@ -238,6 +238,7 @@ static bool desktopTask() {
 extern "C" unsigned gaokun_ttbr_mode(void);
 extern "C" IOReturn gaokun_create_process_vm(void **,NativeAdrenoVm **);
 extern "C" IOReturn gaokun_destroy_process_vm(void *);
+extern "C" void gaokun_quarantine_process_vm(void *);
 // Per-process pagetable (gpu-ttbr=1/2): every non-desktop process gets its own
 // isolated NativeAdrenoVm + ASID + full 3.5 GiB VA window with no slot cap.
 // Legacy gk-apps=1/2: shared-VM fallback with 12 slots.
@@ -434,7 +435,7 @@ static bool appTask() {
         require(sh.count(sub_sig) == 1, "Submit.h submit sig changed")
         sh = sh.replace(sub_sig, (
             "    IOReturn ensureTable(NativeAdrenoVm *target,const NativeAdrenoRingClock *clock,bool immediate=false);\n"
-            "    void forgetVm(NativeAdrenoVm *vm,const NativeAdrenoRingClock *clock);\n"
+            "    bool forgetVm(NativeAdrenoVm *vm,const NativeAdrenoRingClock *clock);\n"
             "    IOReturn submit(const NativeAdrenoSubmitBuffer *,size_t,uint32_t queue,\n"
             "        uint32_t *fence,const gkcache::Plan *plan=nullptr,NativeAdrenoVm *jobVm=nullptr,const NativeAdrenoRingClock *clock=nullptr);"
         ), 1)
@@ -495,8 +496,11 @@ static bool appTask() {
             "    table_vm_=target;\n"
             "    return kIOReturnSuccess;\n"
             "}\n"
-            "void NativeAdrenoSubmit::forgetVm(NativeAdrenoVm *vm,const NativeAdrenoRingClock *clock)\n{\n"
-            "    if(vm && vm!=vm_ && table_vm_==vm){if(!ensureTable(vm_,clock,true) && clock)(void)ring_->wait(ring_->lastSubmitted(),clock,500000,nullptr);}\n"
+            "bool NativeAdrenoSubmit::forgetVm(NativeAdrenoVm *vm,const NativeAdrenoRingClock *clock)\n{\n"
+            "    if(!vm || vm==vm_ || table_vm_!=vm)return true;\n"
+            "    if(ensureTable(vm_,clock,true)!=kIOReturnSuccess)return false;\n"
+            "    if(clock && ring_->wait(ring_->lastSubmitted(),clock,500000,nullptr)!=NativeAdrenoRingFenceComplete)return false;\n"
+            "    return true;\n"
             "}\n"
             "IOReturn NativeAdrenoSubmit::release(Job &job)\n{\n"
             "    NativeAdrenoVm *avm=job.vm?job.vm:vm_;\n"
@@ -656,8 +660,9 @@ static bool appTask() {
         close_new = (
             "            if(kernel_)g.kernel_client=false;\n"
             "            else if(perProc_) {\n"
-            "                if(g.submit)g.submit->forgetVm(procVmObj_,&g.clock);\n"
-            "                (void)gaokun_destroy_process_vm(procVm_);\n"
+            "                const bool switchedOff=!g.submit || g.submit->forgetVm(procVmObj_,&g.clock);\n"
+            "                if(!switchedOff)gaokun_quarantine_process_vm(procVm_);\n"
+            "                else (void)gaokun_destroy_process_vm(procVm_);\n"
             "                procVm_=nullptr;procVmObj_=nullptr;perProc_=false;\n"
             "            } else if(slot_<NativeAdrenoMaxClients)g.slots[slot_]=false;"
         )
@@ -1140,6 +1145,7 @@ static bool appTask() {
 
         pub.write_text(pc)
         run("git", "apply", "--no-index", GPU / "ro-cache-skip.patch", cwd=ring)
+        run("git", "apply", "--no-index", GPU / "bo-import-unlock.patch", cwd=ring)
         sc = (ring / "NativeAdrenoSubmit.cpp").read_text()
         sc_sub_ts = "    job->submit_ns=submitNs;job->accounting=acct;job->accounting_gen=acctGen;"
         require(sc.count(sc_sub_ts) == 1, "Submit.cpp submit_ns anchor changed")
@@ -1199,7 +1205,7 @@ static bool appTask() {
     new_rp = (
         'extern "C" void gaokun_gpu_note_fault(void);\n'
         "IOReturn NativeAdrenoRing::poison()\n{\n"
-        "    if(!poisoned_) {poisoned_=true;gaokun_gpu_note_fault();}\n"
+        "    if(!__atomic_exchange_n(&poisoned_,true,__ATOMIC_ACQ_REL))gaokun_gpu_note_fault();\n"
         "    return kIOReturnIOError;\n}"
     )
     require(rc.count(old_rp) == 1, "NativeAdrenoRing::poison changed")

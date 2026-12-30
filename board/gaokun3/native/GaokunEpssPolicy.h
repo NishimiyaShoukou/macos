@@ -31,6 +31,10 @@ constexpr uint32_t kBurstReleaseFrames   = 4u;
 
 constexpr uint64_t kInputBoostHoldMs        = 320u;
 constexpr uint64_t kLegacyInputBoostHoldMs  = 150u;
+constexpr uint64_t kQuietInputBoostHoldMs   = 160u;
+constexpr uint64_t kQuietInputUiHoldMs      = 240u;
+constexpr uint64_t kQuietInputCooldownMs    = 250u;
+constexpr unsigned kQuietIdlePollMs         = 100u;
 constexpr uint64_t kUnblankBoostHoldMs      = 600u;
 constexpr uint64_t kFrameBoostHoldMs     = 500u;
 constexpr uint64_t kLoadBoostHoldMs      = 500u;
@@ -108,14 +112,15 @@ struct PerfLadder {
     GearTarget gear[kGearCount]{};
     bool valid = false;
 
-    bool build(const Table &little, const Table &big, const Table &l3) {
+    bool build(const Table &little, const Table &big, const Table &l3, bool quietFloor = false) {
         valid = false;
         if (!little.count || !big.count || !l3.count) return false;
         const unsigned lFloor = l3.original[0] < l3.count ? l3.original[0] : 0u;
         const unsigned lFloorKHz = l3.level[lFloor];
         if (!lFloorKHz) return false;
 
-        constexpr struct { unsigned e, p, l; } kTargets[kGearCount] = {
+        struct LadderSpec { unsigned e, p, l; };
+        constexpr LadderSpec kLegacyTargets[kGearCount] = {
             { 800000u,  900000u, 1267200u}, // Gear 0: Quiet / energy-knee idle
             {1113600u, 1286400u, 1267200u}, // Gear 1: Light desktop / thermal floor
             {1450000u, 1550000u, 1480000u}, // Gear 2: Balanced
@@ -123,12 +128,29 @@ struct PerfLadder {
             {2112000u, 2400000u, 1689600u}, // Gear 4: Foreground / interactive / gkfq=2
             {      0u,       0u, 1689600u}, // Gear 5: Burst (max valid all-core LUT slot)
         };
+        constexpr LadderSpec kQuietTargets[kGearCount] = {
+            {      0u,       0u,       0u}, // Gear 0: Hardware LUT min valid (300/825.6 MHz + L3 row 0)
+            { 806400u,  940800u,  960000u}, // Gear 1: Light desktop floor
+            {1450000u, 1550000u, 1267200u}, // Gear 2: Balanced
+            {1670400u, 1747200u, 1480000u}, // Gear 3: Normal / GPU thermal yield cap
+            {2112000u, 2400000u, 1689600u}, // Gear 4: Foreground / interactive / gkfq=2
+            {      0u,       0u, 1689600u}, // Gear 5: Burst (max valid all-core LUT slot)
+        };
+        const LadderSpec *targets = quietFloor ? kQuietTargets : kLegacyTargets;
         for (unsigned g = 0; g < kGearCount; ++g) {
-            const int es = (g == kBurstGear) ? little.maxValidSlot() : little.slotCeil(kTargets[g].e);
-            const int ps = (g == kBurstGear) ? big.maxValidSlot()    : big.slotCeil(kTargets[g].p);
-            const int lsRaw = (g == kQuietGear) ? int(lFloor) : l3.slotCeil(kTargets[g].l);
+            const int es = (g == kBurstGear) ? little.maxValidSlot()
+                         : (quietFloor && g == kQuietGear) ? little.minValidSlot()
+                         : little.slotCeil(targets[g].e);
+            const int ps = (g == kBurstGear) ? big.maxValidSlot()
+                         : (quietFloor && g == kQuietGear) ? big.minValidSlot()
+                         : big.slotCeil(targets[g].p);
+            const int lsRaw = quietFloor
+                ? ((g == kQuietGear) ? l3.minValidSlot() : l3.slotCeil(targets[g].l))
+                : ((g == kQuietGear) ? int(lFloor) : l3.slotCeil(targets[g].l));
             if (es < 0 || ps < 0 || lsRaw < 0) return false;
-            const unsigned ls = unsigned(lsRaw) > lFloor ? unsigned(lsRaw) : lFloor;
+            unsigned ls = quietFloor ? unsigned(lsRaw)
+                                     : (unsigned(lsRaw) > lFloor ? unsigned(lsRaw) : lFloor);
+            if (quietFloor && g > 0u && ls < gear[g - 1u].lSlot) ls = gear[g - 1u].lSlot;
             if (ls >= l3.count || !little.level[es] || !big.level[ps] || !l3.level[ls]) return false;
             gear[g] = {unsigned(es), unsigned(ps), ls, little.level[es], big.level[ps], l3.level[ls]};
         }
@@ -330,6 +352,7 @@ struct Decision {
 
 struct Governor {
     bool fastInteractiveRamp = true;
+    bool quietInputBoost = false;
     bool initialized = false;
     bool hot = false;
     bool wasPanelOff = false;
@@ -341,6 +364,7 @@ struct Governor {
     uint32_t calmFrames = 0;
     uint32_t burstSubTargetFrames = 0;
     uint64_t inputUntilMs = 0;
+    uint64_t inputCooldownUntilMs = 0;
     uint64_t uiHoldUntilMs = 0;
     uint64_t boostUntilMs = 0;
     uint64_t normalUntilMs = 0;
@@ -488,6 +512,7 @@ struct Governor {
         if (s.panelOff) {
             wasPanelOff = true;
             inputUntilMs = s.nowMs;
+            inputCooldownUntilMs = s.nowMs;
             uiHoldUntilMs = s.nowMs;
             boostUntilMs = s.nowMs;
             normalUntilMs = s.nowMs;
@@ -555,10 +580,16 @@ struct Governor {
         }
 
         if (newInput) {
-            const uint64_t inputHold = fastInteractiveRamp ? kInputBoostHoldMs : kLegacyInputBoostHoldMs;
-            extend(inputUntilMs, s.nowMs + inputHold);
-            extend(uiHoldUntilMs, s.nowMs + inputHold);
-            extend(normalUntilMs, s.nowMs + kNormalCooldownMs);
+            if (quietInputBoost) {
+                extend(inputUntilMs, s.nowMs + kQuietInputBoostHoldMs);
+                extend(uiHoldUntilMs, s.nowMs + kQuietInputUiHoldMs);
+                extend(inputCooldownUntilMs, s.nowMs + kQuietInputCooldownMs);
+            } else {
+                const uint64_t inputHold = fastInteractiveRamp ? kInputBoostHoldMs : kLegacyInputBoostHoldMs;
+                extend(inputUntilMs, s.nowMs + inputHold);
+                extend(uiHoldUntilMs, s.nowMs + inputHold);
+                extend(normalUntilMs, s.nowMs + kNormalCooldownMs);
+            }
             calmFrames = 0;
             burstSubTargetFrames = 0;
         }
@@ -673,12 +704,20 @@ struct Governor {
             }
 
             unsigned pFloor = kQuietGear;
-            if (s.nowMs < inputUntilMs || s.nowMs < boostUntilMs) pFloor = kForegroundGear;
-            else if (s.nowMs < normalUntilMs) pFloor = kNormalGear;
-            else if (s.frameDelta > 0u) pFloor = kLightGear;
+            if (quietInputBoost) {
+                if (s.nowMs < boostUntilMs) pFloor = kForegroundGear;
+                else if (s.nowMs < normalUntilMs) pFloor = kNormalGear;
+                else if (s.nowMs < inputUntilMs) pFloor = kBalancedGear;
+                else if (s.nowMs < inputCooldownUntilMs || s.frameDelta > 0u) pFloor = kLightGear;
+            } else {
+                if (s.nowMs < inputUntilMs || s.nowMs < boostUntilMs) pFloor = kForegroundGear;
+                else if (s.nowMs < normalUntilMs) pFloor = kNormalGear;
+                else if (s.frameDelta > 0u) pFloor = kLightGear;
+            }
 
             // Interactive floor (input/frames/media) excluding pure single-core compute.
-            const bool uiActive = (s.nowMs < inputUntilMs || frameWant >= kForegroundGear || s.mediaBoost);
+            const bool uiHeavyActive = (frameWant >= kForegroundGear || s.mediaBoost);
+            const bool uiActive = (s.nowMs < inputUntilMs || uiHeavyActive);
 
             unsigned pWant = pFloor;
             if (frameWant > pWant) pWant = frameWant;
@@ -732,7 +771,12 @@ struct Governor {
             unsigned eFloor = kQuietGear;
             if (s.nowMs < eBoostUntilMs) eFloor = kForegroundGear;
             else if (s.nowMs < eNormalUntilMs) eFloor = kNormalGear;
-            else if (uiActive) eFloor = kBalancedGear;
+            else if (quietInputBoost) {
+                if (uiHeavyActive) eFloor = kBalancedGear;
+                else if (s.nowMs < inputUntilMs) eFloor = kLightGear;
+            } else if (uiActive) {
+                eFloor = kBalancedGear;
+            }
 
             unsigned eWant = eFloor > eBusyWant ? eFloor : eBusyWant;
             if (eWant < currentETier) {
@@ -778,9 +822,16 @@ struct Governor {
         }
 
         unsigned floorWant = kQuietGear;
-        if (s.nowMs < inputUntilMs || s.nowMs < boostUntilMs) floorWant = kForegroundGear;
-        else if (s.nowMs < normalUntilMs) floorWant = kNormalGear;
-        else if (s.frameDelta > 0u) floorWant = kLightGear;
+        if (quietInputBoost) {
+            if (s.nowMs < boostUntilMs) floorWant = kForegroundGear;
+            else if (s.nowMs < normalUntilMs) floorWant = kNormalGear;
+            else if (s.nowMs < inputUntilMs) floorWant = kBalancedGear;
+            else if (s.nowMs < inputCooldownUntilMs || s.frameDelta > 0u) floorWant = kLightGear;
+        } else {
+            if (s.nowMs < inputUntilMs || s.nowMs < boostUntilMs) floorWant = kForegroundGear;
+            else if (s.nowMs < normalUntilMs) floorWant = kNormalGear;
+            else if (s.frameDelta > 0u) floorWant = kLightGear;
+        }
 
         unsigned want = floorWant;
         if (frameWant > want) want = frameWant;
@@ -818,7 +869,8 @@ struct Governor {
 
     unsigned pollIntervalMs(bool staticPin, bool panelOff) const {
         if (staticPin) return 100u;
-        if (panelOff || currentTier == kQuietGear) return 50u;
+        if (panelOff || currentTier == kQuietGear)
+            return quietInputBoost ? kQuietIdlePollMs : 50u;
         return 20u;
     }
 

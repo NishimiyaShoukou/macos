@@ -120,6 +120,8 @@ def modules(tree, out, cc):
     extra = []
     cover_links = {}
     board_hid = None
+    hid_sensors = None
+    slpi_als = None
     if kind == "stable":
         extra.extend(port.objects(tree, out, cc, includes))
         # FrameTrace bridge: only the unified stable kernel has GK3_MAIN and
@@ -146,8 +148,20 @@ def modules(tree, out, cc):
         extra.append(compile_obj(SOURCE / "GaokunVideoPackets.c"))
         if enable_vt:
             import iris_vt
-            vt = iris_vt.stage(out)
+            avc = os.environ.get("GK3_IRIS_AVC") == "1"
+            vt = iris_vt.stage(out, avc=avc)
             includes.extend([f"-I{vt}", f"-I{SOURCE}/iris", "-DQCOM_IRIS_HEAP_TABLES=1"])
+            if avc or os.environ.get("GK3_IRIS_ARP_TRIAL")=="1":
+                import iris_arp
+                import iris_encode
+                iris_arp.stage(vt)
+                if avc:
+                    includes.extend(["-DGK3_IRIS_AVC=1", "-DQCOM_IRIS_ENABLE_ENCODER=1"])
+                extra.extend(compile_obj(src) for src in iris_encode.picture(vt/"iris-avc",live=avc))
+                extra.append(compile_obj(iris_arp.stage_bank(vt)))
+                if not avc:
+                    includes.append("-DGK3_IRIS_ARP_TRIAL=1")
+                extra.append(compile_obj(SOURCE/"iris/GaokunVideoArp.cpp"))
             for unit in (vt/"IrisSessionBase.c", SOURCE/"iris/GaokunIrisSession.cpp",
                          SOURCE/"iris/GaokunIrisRuntime.cpp", vt/"IrisMedia.cpp", vt/"VtHost.cpp"):
                 extra.append(compile_obj(unit))
@@ -174,9 +188,13 @@ def modules(tree, out, cc):
                 compile_obj(out / "GaokunEcBattery.cpp", True),
                 compile_obj(SOURCE / "GaokunAppleSmc.cpp", True),
                 compile_obj(SOURCE / "GaokunTelemetrySysctl.c"),
+                compile_obj(SOURCE / "GaokunRscSysctl.c"),
+                compile_obj(SOURCE / "GaokunLlcc.cpp"),
+                compile_obj(SOURCE / "GaokunLlccSysctl.c"),
                 compile_obj(SOURCE / "GaokunPmPolicy.cpp"),
                 compile_obj(SOURCE / "GaokunDpuPcc.cpp"),
                 compile_obj(SOURCE / "GaokunThermal.cpp", True),
+                compile_obj(SOURCE / "GaokunDisplayReport.cpp", True),
                 compile_obj(out / "GaokunButtons.cpp"),
                 compile_obj(out / "GaokunRtc.cpp"),
                 compile_obj(SOURCE / "GaokunCoverPhy.cpp"),
@@ -194,12 +212,21 @@ def modules(tree, out, cc):
             adsp_obj = out / (adsp_src.stem + ".o")
             cc(tree, adsp_src, adsp_obj, [*includes, *adsp_incs])
             extra.append(adsp_obj)
+        extra.append(compile_obj(SOURCE / "GaokunIpcc.cpp"))
         audio_service = adsp_build.output_service(out)
         adsp_driver_obj = out / "GaokunAdsp.o"
         cc(tree, SOURCE / "GaokunAdsp.cpp", adsp_driver_obj, [*includes, *adsp_incs])
         extra.append(adsp_driver_obj)
+        slpi_driver_obj = out / "GaokunSlpi.o"
+        cc(tree, SOURCE / "GaokunSlpi.cpp", slpi_driver_obj, [*includes, *adsp_incs])
+        extra.append(slpi_driver_obj)
+        import cdsp as cdsp_build
+        extra.extend(cdsp_build.objects(tree, out, cc, includes, adsp_incs, SOURCE))
         extra.append(compile_obj(audio_service,True))
         board_hid = compile_obj(SOURCE / "GaokunBoardHid.cpp", True)
+        hid_sensors = compile_obj(SOURCE / "GaokunHidSensors.cpp", True)
+        slpi_als = compile_obj(SOURCE / "GaokunSlpiAls.cpp", True)
+        extra.extend([hid_sensors, slpi_als])
         probe = (out / "GaokunWifiProbe.o").read_bytes()
         # W2 (gaokun-wifi=2) permits strictly reversible temporary ATU0 programming;
         # require the restore path whenever ATU0 verification is compiled in.
@@ -246,6 +273,8 @@ def modules(tree, out, cc):
         board_hid=board_hid,
         cover=cover_links,
         gpu_client=gpu_client,
+        hid_sensors=hid_sensors,
+        slpi_als=slpi_als,
     )
     return [
         driver,
@@ -278,6 +307,7 @@ def xnu_base_patches(*, assertions=False):
         (
             "edge-scheduler.patch",
             "batched-refmod-tlbi.patch",
+            "precise-user-kernel-time.patch",
             "rt-cluster-spill.patch",
             "daemon-ecore-pinning.patch",
             "fg-pcore-guard.patch",
@@ -288,6 +318,7 @@ def xnu_base_patches(*, assertions=False):
             "05-macos-lockdown-mode-state-public.patch",
             "native-isa.patch",
             "sleh-irq-null-guard.patch",
+            "necp-signing-identifier.patch",
             "native-journal.patch",
             "platform-transition.patch",
             "platform-serial-string.patch",
@@ -295,6 +326,7 @@ def xnu_base_patches(*, assertions=False):
             "gaokun3-16g-fullmem.patch",
             "boot-media.patch",
             "scanout.patch",
+            "scoped-bindfs-launch-constraint.patch",
         )
     )
     return tuple(patches)
@@ -381,7 +413,7 @@ def configure(*, assertions=False):
     )
 
 
-def build(kind="stable", *, iris_vt=False, system_keychain=False, assertions=False):
+def build(kind="stable", *, iris_vt=False, iris_arp_check=False, iris_avc=False, system_keychain=False, assertions=False):
     require(not system_keychain or (kind == "stable" and rebuild.BUILD == "26C62"),
             "system Keychain development requires stable 26C62")
     os.environ.pop("GK3_SYSTEM_KEYCHAIN", None)
@@ -389,12 +421,18 @@ def build(kind="stable", *, iris_vt=False, system_keychain=False, assertions=Fal
     os.environ["GK3_BUILD_KIND"] = kind
     # Construct the clean board before forwarding explicit feature switches.
     os.environ.pop("GK3_IRIS_VT", None)
+    os.environ.pop("GK3_IRIS_ARP_TRIAL", None)
+    os.environ.pop("GK3_IRIS_AVC", None)
+    require(not iris_avc or (iris_vt and not iris_arp_check),"AVC requires VT without diagnostics")
+    require(not iris_arp_check or iris_vt,"ARP trial requires VT")
     os.umask(0o077)
     configure(assertions=assertions)
     if system_keychain:
         os.environ["GK3_SYSTEM_KEYCHAIN"] = "1"
     if iris_vt:
         os.environ["GK3_IRIS_VT"] = "1"
+        if iris_avc: os.environ["GK3_IRIS_AVC"]="1"
+        if iris_arp_check: os.environ["GK3_IRIS_ARP_TRIAL"]="1"
     rebuild.configure()
     native_volumes.build()
     desktop_addon.stage(OUT)
@@ -417,6 +455,8 @@ def build(kind="stable", *, iris_vt=False, system_keychain=False, assertions=Fal
                 require(any(line.endswith(" " + hook) for line in syms.splitlines()),
                         "missing AKS board hook " + hook)
         if kind == "stable":
+            import cdsp as cdsp_build
+            cdsp_build.verify_symbols(syms)
             for prefix in ("_Iris", "_ArmSmmu4K"):
                 for op in ("CheckFaultedStreams", "AttachStreams", "ObserveStreams", "FaultStreams"):
                     require(prefix+op in syms, f"missing separate SMMU implementation {prefix}{op}")
@@ -429,7 +469,11 @@ def build(kind="stable", *, iris_vt=False, system_keychain=False, assertions=Fal
             "_gaokun_wifi_smmu_status",
         ):
             require((name in syms) == (kind == "stable"), "unexpected Wi-Fi linkage " + name)
-        require("_qcom_iris_encoder_" not in syms, "unexpected Iris encoder linkage")
+        require(("_qcom_iris_encoder_" in syms)==iris_avc, "unexpected Iris encoder linkage")
+        for op in ("_qcom_iris_encoder_start_input", "_qcom_iris_encoder_drain",
+                   "_gaokun_avc_info_read", "_gk_avc_acquire", "_gk_avc_release"):
+            require((op in syms)==iris_avc, "mismatched AVC linkage " + op)
+        require(("_gaokun_avc_fixture" in syms)==iris_arp_check, "unexpected synthetic frame interface")
         for name in ("_gaokun_vt_info_read", "_gaokun_vt_boot_start", "_vt_paravirt_attach", "_gk_iris_reply"):
             require((name in syms)==iris_vt, "mismatched opt-in Iris host " + name)
         for op in ("attachWifi", "detachWifi"):
@@ -536,12 +580,14 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--variant", choices=VARIANTS, default="stable")
     parser.add_argument("--iris-vt", action="store_true")
+    parser.add_argument("--iris-avc", action="store_true")
+    parser.add_argument("--iris-arp-check", action="store_true")
     parser.add_argument("--system-keychain", action="store_true")
     parser.add_argument("--assertions", action="store_true")
     args = parser.parse_args()
     build(
         args.variant,
-        iris_vt=args.iris_vt,
+        iris_vt=args.iris_vt, iris_arp_check=args.iris_arp_check, iris_avc=args.iris_avc,
         system_keychain=args.system_keychain,
         assertions=args.assertions,
     )

@@ -41,13 +41,21 @@ GaokunScanout gkScanout{};
 GaokunPanelHandoff gPanelHandoff{};
 GaokunRuntimeRate gRuntimeRate{};
 extern "C" void gaokun_display_rate_changed(void);
+extern "C" __attribute__((weak)) int gaokun_rsc_notify_panel_hz(unsigned hz) { (void)hz; return 0; }
 extern "C" bool gaokun_scan_gate(bool,bool);
 extern "C" unsigned gaokun_runtime_hz(void);
 extern "C" unsigned gaokun_runtime_hz(void) {return gRuntimeRate.hz();}
+#if GK3_SPI
+extern "C" void gaokun_touch_wake_waiter(void);
+#endif
 extern "C" int gaokun_request_hz(unsigned);
 extern "C" int gaokun_request_hz(unsigned target) {
-    return GaokunTouchStats::get(gTouch.ready) && GaokunTouchStats::get(gTouch.bus)==3 &&
-           gRuntimeRate.request(target);
+    const int ok = GaokunTouchStats::get(gTouch.ready) && GaokunTouchStats::get(gTouch.bus)==3 &&
+                   gRuntimeRate.request(target);
+#if GK3_SPI
+    if (ok) gaokun_touch_wake_waiter();
+#endif
+    return ok;
 }
 static GaokunDpuRefresh::TimingReceipt gPanelTiming{};
 // Session writer. Rows 0..4 are immutable after the first desktop.
@@ -85,6 +93,8 @@ void gaokun_pm_policy_start(void);
 void gaokun_dpu_pcc_start(void);
 void gaokun_thermal_start(void);
 void gaokun_thermal_tick(void);
+void gaokun_display_report_start(void);
+void gaokun_hid_sensors_start(void);
 void gaokun_buttons_probe(void);
 bool gaokun_input_init(void);
 void gaokun_bl_stats(char *,size_t);
@@ -112,6 +122,10 @@ bool gaokun_rotation_active(void);
 void gaokun_wifi_w1_probe(void);
 void gaokun_video_probe(void);
 void gaokun_speaker_start(void);
+void gaokun_slpi_start(void);
+void gaokun_cdsp_start(void);
+void gaokun_llcc_start(void);
+void gaokun_slpi_als_poll_start(void);
 #if GK3_IRIS_VT
 bool gaokun_desktop_live(void);
 void gaokun_vt_boot_start(void);
@@ -659,6 +673,7 @@ void run(void *,wait_result_t) {
     gaokun_dpu_pcc_start();
     gaokun_smc_start();
     gaokun_thermal_start();
+    gaokun_display_report_start();
 #endif
     for (;;) {
 #if GK3_MAIN
@@ -945,8 +960,14 @@ void run(void *,wait_result_t) {
             // without a usable first frame. Keep firmware timing until the
             // desktop and a bound, working hardware SPI device both exist.
             if(dpu120) {
-                gPanelHandoff.request(desktop && get(gTouch.ready) && get(gTouch.bound) &&
-                                      get(gTouch.bus)==3 && get(gTouch.rawOk)>=2);
+                const bool req = desktop && get(gTouch.ready) && get(gTouch.bound) &&
+                                 get(gTouch.bus)==3 && get(gTouch.rawOk)>=2;
+                const bool changed = gPanelHandoff.request(req);
+#if GK3_SPI
+                if(changed && req) gaokun_touch_wake_waiter();
+#else
+                (void)changed;
+#endif
             }
             const bool switched=dpu120 && gPanelHandoff.done();
             if(desktop && (!dpu120 || switched)) {
@@ -971,7 +992,11 @@ void run(void *,wait_result_t) {
             gaokun_parallel_start();
             gaokun_backlight_probe();
             gaokun_ec_battery_probe();
+            gaokun_hid_sensors_start();
             gaokun_video_probe();
+        }
+        if (desktop) {
+            gaokun_slpi_als_poll_start();
         }
 #endif
 #if GK3_MAIN
@@ -996,12 +1021,25 @@ static bool applyRuntimeRate(bool loss,bool (*postScan)(void *),void *context) {
     const auto next=gRuntimeRate.claim(loss);
     bool restored=false;
     if(next) {
+        // Raise MC0 display scanout floor BEFORE switching DPU/DSI clocks up to 120 Hz
+        // (zero locks held; no-op when Step 2 MC0/SH0 unlock is inactive).
+        // Abort before any panel lease or DPU/DSI write if the bandwidth raise fails.
+        if(next==120) {
+            const int rscRc = gaokun_rsc_notify_panel_hz(120u);
+            if(rscRc != 0) {
+                gRuntimeRate.complete(60u,7u);
+                gaokun_display_rate_changed();
+                IOLog("GK3Rate: target=120 hz=60 result=rsc-floor-err rc=%d\n",rscRc);
+                return false;
+            }
+        }
         // Serialize R35 backlight packets against both directions of a
         // bonded modeset. This is a sleeping lock, separate from CTL0.
         if(gAdoptPanel && (!gShortenLock || !gaokun_panel_lease(true))) {
             // Separate a missing DSI lease from DPU geometry rejection.
             gRuntimeRate.complete(180-next,6);
             gaokun_display_rate_changed();
+            if(next==120)(void)gaokun_rsc_notify_panel_hz(60u);
             return false;
         }
         auto timingGate=[](bool acquire,void *)->bool {
@@ -1089,6 +1127,9 @@ static bool applyRuntimeRate(bool loss,bool (*postScan)(void *),void *context) {
         }
         gRuntimeRate.complete(applied,code);
         gaokun_display_rate_changed();
+        // Lower MC0 display scanout floor strictly AFTER DPU/DSI clocks are confirmed at 60 Hz
+        // (covers both 120->60 downscale and failed 60->120 rollback; retains 120 floor if unknown).
+        if(applied==60)(void)gaokun_rsc_notify_panel_hz(60u);
         IOLog("GK3Rate: target=%u hz=%u result=%s rc=%u w=%x %s\n",
               next,applied,result?result:"no-receipt",code,unsigned(rep.writesMask),fetchLog);
     }
@@ -1101,11 +1142,21 @@ void gaokun_refresh_idle(bool (*postScan)(void *),void *context) {
         (void)applyRuntimeRate(false,postScan,context);
         return;
     }
+    const int rscRc = gaokun_rsc_notify_panel_hz(120u);
+    if(rscRc != 0) {
+        snprintf(gPanelHandoff.result,sizeof(gPanelHandoff.result),
+                 "DPU3 end=rsc-floor rc=%d hz=60",rscRc);
+        IOLog("GK3Touch: %s\n",gPanelHandoff.result);
+        gPanelHandoff.finish(true);
+        return;
+    }
     gaokun::ReadBus mdss;
     DpuRwBus dpu,dsi0,dsi1;
     GaokunDpuProbe::Survey s{};
     GaokunDpuRefresh::SwitchReport rep{};
     const char *sw=GaokunDpuRefresh::switchTo120Hz(mdss,dpu,dsi0,dsi1,s,rep,postScan,context,&gPanelTiming);
+    if(!gPanelTiming.armed && (rep.writesMask==0 || (rep.rolledBack && rep.rollbackVerified)))
+        (void)gaokun_rsc_notify_panel_hz(60u);
     GaokunDpuRefresh::formatRow(sw,rep,gPanelHandoff.result,sizeof(gPanelHandoff.result));
     IOLog("GK3Touch: %s\n",gPanelHandoff.result);
     gPanelHandoff.finish(!rep.rolledBack || rep.rollbackVerified);
@@ -1139,6 +1190,9 @@ extern "C" void gaokun_wallpaper_denied(const char *name) {
 extern "C" void gaokun_session_start(void) {
 #if GK3_MAIN
     gaokun_speaker_start();
+    gaokun_slpi_start();
+    gaokun_cdsp_start();
+    gaokun_llcc_start();
 #endif
     unsigned enabled=0;
     if (!GK_BOOT_ARG("gaokun-log",&enabled,sizeof(enabled)) || enabled!=1) return;

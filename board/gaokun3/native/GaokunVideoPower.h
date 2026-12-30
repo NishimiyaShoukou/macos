@@ -3,11 +3,32 @@
 // Keep discovery, clocks, translation, PAS and the VT service separate.
 #pragma once
 #include "GaokunVideoBoard.h"
+#include "GaokunThermalMap.h"
+#include "../../../gpu/native/GaokunDcvs.h"
 #include "Sm8550VideoCc.h"
 
 namespace gaokun::video {
 static_assert(SM8550_GCC_BASE == kGccVideoPagePa && SM8550_GCC_SIZE == kGccVideoPageSize);
 static_assert(SM8550_VIDEO_CC_BASE == kVideoccBasePa && SM8550_VIDEO_CC_SIZE == kVideoccSize);
+
+// gaokun_video_supply refuses the shared GPU budget before voting any rail.
+inline constexpr int kVideoBudgetHold = -90;
+inline constexpr int kVideoThermalHold = -102;
+
+// For VT, stop at the first board SoC escalation on either local sensor.
+// Manual probes and incomplete snapshots keep the original cold limit.
+constexpr bool canStartVideo(unsigned gpuMask, int gpu, bool service,
+                             int video, uint32_t pressure) {
+    if (gpuMask!=0xffu || gpu<1) return false;
+    if (!service) return gpu<=dcvs::cool;
+    constexpr int warmLimit=thermal::PressureGovernor::kSocEsc[0];
+    if (gpu>=warmLimit || video>=warmLimit) return false;
+    if (video!=thermal::kInvalidDeciC && video<1) return false;
+    if (pressure!=UINT32_MAX && pressure>=thermal::kLevelTrapping) return false;
+    if (video==thermal::kInvalidDeciC || pressure==UINT32_MAX)
+        return gpu<=dcvs::cool && video<=dcvs::cool;
+    return true;
+}
 
 inline bool firmwareRoute(const SmmuAudit &a) {
     // Initial readback on this UEFI: only the firmware stream is live.

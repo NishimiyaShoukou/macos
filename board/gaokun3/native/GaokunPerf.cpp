@@ -17,6 +17,7 @@
 #include "GaokunEpss.h"
 #include "GaokunEpssPolicy.h"
 #include "GaokunPmPolicy.h"
+#include "GaokunPowerPolicy.h"
 #include "GaokunThermalMap.h"
 
 extern "C" {
@@ -29,6 +30,7 @@ void gaokun_frame_timing(uint64_t,uint64_t,uint64_t);
 void gaokun_perf_sample(char (*)[96]);
 unsigned gaokun_cpu_temperatures(int outDeciC[10]);
 unsigned gaokun_tsens_ext_temperatures(int outDeciC[8]);
+bool gaokun_tsens_snapshot_raw(gaokun::thermal::TsensRaw46 *out);
 void gaokun_tsens_set_skin(int deciC,bool valid);
 void gaokun_tsens_poll_all(void);
 bool gaokun_perf_power_telemetry(uint32_t *eKHz,uint32_t *pKHz,uint32_t *l3KHz,
@@ -41,12 +43,17 @@ __attribute__((weak)) bool gaokun_cpu_usage_mach(int,uint64_t *,uint64_t *) {
     return false;
 }
 __attribute__((weak)) void gaokun_sched_set_pcluster_throttled(bool) {}
+__attribute__((weak)) uint32_t gaokun_pm_p0_mask(void) {
+    return gaokun::power_p0::kPmAllP0;
+}
+void gaokun_perf_notify_pm_policy(void);
 #if GK3_MAIN
 unsigned gaokun_gpuss_temperature(int *);
 unsigned gaokun_gpuss_temperature_cached(int *, int *);
 unsigned gaokun_gpuss_temperature_stats(int *, int *);
 int gaokun_cpu8_online(void);
 void gaokun_dcvs_notify_input(void);
+void gaokun_dcvs_set_panel_off(bool);
 #endif
 host_t host_self(void);
 kern_return_t host_statistics(host_t,host_flavor_t,host_info_t,mach_msg_type_number_t *);
@@ -81,7 +88,7 @@ int32_t gpussPeakDeciC,gpussAvgDeciC;
 uint32_t gpussMask;
 uint64_t gpussUpdatedMs;
 #endif
-uint32_t inputSeq,mediaBurstSeq,epssWakeArmed,epssWakePending,epssWakes,epssSwitches,epssPolicyMode,panelOffState,lowPowerState,activeGear;
+uint32_t inputSeq,mediaBurstSeq,pmPolicySeq,epssWakeArmed,epssWakePending,epssWakes,epssSwitches,epssPolicyMode,panelOffState,lowPowerState,activeGear;
 uint64_t nowMs() {
     uint64_t ns=0;
     absolutetime_to_nanoseconds(mach_absolute_time(),&ns);
@@ -94,15 +101,16 @@ void wakeEpss() {
             thread_wakeup(event_t(&epssWakePending));
     }
 }
-void sleepOrWake(unsigned ms,bool allowEarly,uint32_t expectedInput,uint32_t expectedMediaBurst,uint64_t expectedFrame,bool expectedPanelOff,bool expectedLowPower) {
+void sleepOrWake(unsigned ms,bool allowEarly,uint32_t expectedInput,uint32_t expectedMediaBurst,uint64_t expectedFrame,bool expectedPanelOff,bool expectedLowPower,uint32_t expectedPmSeq) {
     if (!allowEarly) {
         IOSleep(ms);
         return;
     }
-    auto wakeNeeded=[expectedInput,expectedMediaBurst,expectedFrame,expectedPanelOff,expectedLowPower]() -> bool {
+    auto wakeNeeded=[expectedInput,expectedMediaBurst,expectedFrame,expectedPanelOff,expectedLowPower,expectedPmSeq]() -> bool {
         const bool curOff=load(panelOffState)!=0u;
         if (curOff!=expectedPanelOff) return true;
         if ((load(lowPowerState)!=0u)!=expectedLowPower) return true;
+        if (load(pmPolicySeq)!=expectedPmSeq) return true;
         if (!curOff && load(inputSeq)!=expectedInput) return true;
         if (!curOff && load(mediaBurstSeq)!=expectedMediaBurst) return true;
         if (!curOff && load(frameCount)!=expectedFrame &&
@@ -163,12 +171,11 @@ struct Region {
 };
 // One mapping of the containing native page, never alias the 4 KiB domains.
 Region epss{},sensors{},sensors1{};
-// Compute aggregated thermal zones locally on read from per-bank atomic snapshots.
+// Read freshness-gated 46-channel atomic TSENS snapshot without touching MMIO.
 // Each bank stores valid decoded int16_t values BEFORE publishing its mask bit (RELEASE),
 // and never overwrites valid slots with invalid sentinels — eliminating cross-thread
 // clobbering and torn -32768 reads between gaokun-epss, gaokun-dcvs, and gaokun-session.
-gaokun::thermal::ThermalZones readAggregatedZones() {
-    const uint64_t curMs=nowMs();
+gaokun::thermal::TsensRaw46 readRawSnapshot(uint64_t curMs) {
     auto isFresh=[curMs](uint64_t updMs) -> bool {
         return curMs<updMs || (curMs-updMs)<=kMaxThermalSampleAgeMs;
     };
@@ -188,6 +195,14 @@ gaokun::thermal::ThermalZones readAggregatedZones() {
     for (unsigned i=0;i<gaokun::thermal::kTsens1Channels;++i) raw.t1[i]=load(rawT1[i]);
     for (unsigned i=0;i<gaokun::thermal::kTsens2Channels;++i) raw.t2[i]=load(rawT2[i]);
     for (unsigned i=0;i<gaokun::thermal::kTsens3Channels;++i) raw.t3[i]=load(rawT3[i]);
+    return raw;
+}
+gaokun::thermal::ThermalZones readAggregatedZones() {
+    const uint64_t curMs=nowMs();
+    auto isFresh=[curMs](uint64_t updMs) -> bool {
+        return curMs<updMs || (curMs-updMs)<=kMaxThermalSampleAgeMs;
+    };
+    const gaokun::thermal::TsensRaw46 raw=readRawSnapshot(curMs);
     const bool skinValid=load(tsensSkinValid)!=0u;
     const bool skinOk=skinValid && isFresh(load(tsensSkinUpdatedMs));
     const int32_t skinVal=load(tsensSkinDeciC);
@@ -210,10 +225,13 @@ struct Domain : gkepss::Table {
     }
 };
 Domain little{},big{},l3{};
-bool apply(const gkepss::GearTarget &t) {
-    // Preserve the firmware's L3 floor. Raise L3 before changing the
-    // domains, and lower our own request only after both CPUs acknowledge.
-    const unsigned next=t.lSlot>l3.original[0]?t.lSlot:l3.original[0];
+bool apply(const gkepss::GearTarget &t, bool allowBelowBootL3) {
+    // Raise L3 before changing the CPU domains, and lower L3 only after both
+    // CPU clusters acknowledge. When P0-A4 quietFloor is enabled, allow L3 to
+    // step down to hardware LUT row 0 (l3.restore() still restores original[0]).
+    const unsigned next=allowBelowBootL3
+        ? t.lSlot
+        : (t.lSlot>l3.original[0]?t.lSlot:l3.original[0]);
     const unsigned old=epss.read(0x90);
     if (old>=l3.count || (next>old && !l3.set(next))) return false;
     if (!little.set(t.eSlot) || !big.set(t.pSlot)) return false;
@@ -222,6 +240,19 @@ bool apply(const gkepss::GearTarget &t) {
     store(requested[1],t.pKHz);
     store(cacheKHz,l3.level[next]);
     return true;
+}
+void restoreAll() {
+    // Preserve L3-before-CPU-up / CPU-before-L3-down ordering on failure rollback too.
+    const unsigned curL3=epss.read(0x90);
+    if (curL3>=l3.count || l3.original[0]>curL3) {
+        l3.restore();
+        little.restore();
+        big.restore();
+    } else {
+        little.restore();
+        big.restore();
+        l3.restore();
+    }
 }
 void run(void *,wait_result_t) {
     thread_set_thread_name(current_thread(),"gaokun-epss");
@@ -253,8 +284,9 @@ void run(void *,wait_result_t) {
         return;
     }
     store(perCpu,(little.lanes==4?1u:0u)|(big.lanes==4?2u:0u));
-    gkepss::PerfLadder ladder{};
-    if (!ladder.build(little,big,l3)) {
+    gkepss::PerfLadder legacyLadder{};
+    gkepss::PerfLadder quietLadder{};
+    if (!legacyLadder.build(little,big,l3,false) || !quietLadder.build(little,big,l3,true)) {
         store(mode,9u);
         IOLog("GK3EPSS: unable to build 6-gear ladder counts=%u/%u/%u\n",little.count,big.count,l3.count);
         thread_terminate(current_thread());
@@ -263,11 +295,14 @@ void run(void *,wait_result_t) {
     unsigned fastRampArg=1u;
     GK_BOOT_ARG("gk-epss-fast",&fastRampArg,sizeof(fastRampArg));
     const bool fastRamp=(fastRampArg!=0u);
-    IOLog("GK3EPSS: original kHz=%u/%u L3=%u per-core=%x G0=%u/%u G3=%u/%u G4=%u/%u G5=%u/%u fast=%u sboost=%u@%u/%u@%u\n",
+    bool lastQuietOn=(gaokun_pm_p0_mask() & gaokun::power_p0::kPmEpssQuietFloor)!=0u;
+    const auto &bootLadder=lastQuietOn?quietLadder:legacyLadder;
+    IOLog("GK3EPSS: original kHz=%u/%u L3=%u per-core=%x G0=%u/%u/%u G3=%u/%u G4=%u/%u G5=%u/%u fast=%u pmq=%u sboost=%u@%u/%u@%u\n",
         little.level[little.original[0]],big.level[big.original[0]],l3.level[l3.original[0]],load(perCpu),
-        ladder.gear[0].eKHz,ladder.gear[0].pKHz,ladder.gear[3].eKHz,ladder.gear[3].pKHz,
-        ladder.gear[4].eKHz,ladder.gear[4].pKHz,ladder.gear[5].eKHz,ladder.gear[5].pKHz,
-        fastRamp?1u:0u,little.singleBoostKHz,little.singleBoostSlot,big.singleBoostKHz,big.singleBoostSlot);
+        bootLadder.gear[0].eKHz,bootLadder.gear[0].pKHz,bootLadder.gear[0].lKHz,
+        bootLadder.gear[3].eKHz,bootLadder.gear[3].pKHz,
+        bootLadder.gear[4].eKHz,bootLadder.gear[4].pKHz,bootLadder.gear[5].eKHz,bootLadder.gear[5].pKHz,
+        fastRamp?1u:0u,lastQuietOn?1u:0u,little.singleBoostKHz,little.singleBoostSlot,big.singleBoostKHz,big.singleBoostSlot);
     bool changed=false;
     unsigned selectedE=UINT32_MAX,selectedP=UINT32_MAX,selectedL=UINT32_MAX;
     const bool staticPin=(load(epssPolicyMode)==2u);
@@ -276,6 +311,7 @@ void run(void *,wait_result_t) {
     const bool splitWanted=(splitArg!=0u);
     gkepss::Governor gov{};
     gov.fastInteractiveRamp=fastRamp;
+    gov.quietInputBoost=lastQuietOn;
     gkepss::CpuSampler cpuSampler{};
     gkepss::ClusterBusySampler clusterSampler{};
     uint64_t prevRawFrames=load(frameCount);
@@ -332,6 +368,15 @@ void run(void *,wait_result_t) {
         }
         const uint32_t curInput=load(inputSeq);
         const uint32_t curMediaBurst=load(mediaBurstSeq);
+        const uint32_t curPmSeq=load(pmPolicySeq);
+        const bool quietOn=(gaokun_pm_p0_mask() & gaokun::power_p0::kPmEpssQuietFloor)!=0u;
+        if (quietOn!=lastQuietOn) {
+            lastQuietOn=quietOn;
+            gov.quietInputBoost=quietOn;
+            selectedE=selectedP=selectedL=UINT32_MAX;
+            publishPending=true;
+        }
+        const auto &activeLadder=quietOn?quietLadder:legacyLadder;
         const uint64_t rawFrameSeq=load(frameCount);
         const bool freshTiming=(rawFrameSeq!=prevRawFrames);
         prevRawFrames=rawFrameSeq;
@@ -402,11 +447,11 @@ void run(void *,wait_result_t) {
         bool switched=false;
         if ((effE!=selectedE || effP!=selectedP || effL!=selectedL) && (temp || changed)) {
             const gkepss::GearTarget target{
-                ladder.gear[effE].eSlot,ladder.gear[effP].pSlot,ladder.gear[effL].lSlot,
-                ladder.gear[effE].eKHz,ladder.gear[effP].pKHz,ladder.gear[effL].lKHz
+                activeLadder.gear[effE].eSlot,activeLadder.gear[effP].pSlot,activeLadder.gear[effL].lSlot,
+                activeLadder.gear[effE].eKHz,activeLadder.gear[effP].pKHz,activeLadder.gear[effL].lKHz
             };
-            if (!apply(target)) {
-                little.restore(); big.restore(); l3.restore();
+            if (!apply(target,quietOn)) {
+                restoreAll();
                 if (pThrottledState) {
                     pThrottledState=false;
                     gaokun_sched_set_pcluster_throttled(false);
@@ -429,16 +474,16 @@ void run(void *,wait_result_t) {
             publishPending=false;
             nextPropMs=tMs+2000ULL;
             if (auto *plat=IOService::getPlatform()) {
-                char info[256];
+                char info[288];
                 snprintf(info,sizeof info,
-                         "mode=%u tier=%u ep=%u/%u cap=%u yld=%u lmh=%u pth=%u req=%u/%u obs=%u/%u L3=%u temp=%u/%u busy=%u epb=%u/%u off=%u lpm=%u sw=%u wakes=%u fast=%u sb=%u@%u",
+                         "mode=%u tier=%u ep=%u/%u cap=%u yld=%u lmh=%u pth=%u req=%u/%u obs=%u/%u L3=%u temp=%u/%u busy=%u epb=%u/%u off=%u lpm=%u sw=%u wakes=%u fast=%u pmq=%u sb=%u@%u",
                          dec.mode,effTier,effE,effP,dec.thermalCap,dec.gpuYield?1u:0u,dec.lmhLimited?1u:0u,
                          dec.pClusterThrottled?1u:0u,
                          load(requested[0]),load(requested[1]),
                          load(observed[0]),load(observed[1]),load(cacheKHz),
                          temp,gpuTemp,curBusy,cSample.eAvgPermille,cSample.pMaxCorePermille,
                          panelOff?1u:0u,lowPower?1u:0u,load(epssSwitches),load(epssWakes),
-                         fastRamp?1u:0u,big.singleBoostKHz,big.singleBoostSlot);
+                         fastRamp?1u:0u,quietOn?1u:0u,big.singleBoostKHz,big.singleBoostSlot);
                 if (auto *s=OSString::withCString(info)) {
                     plat->setProperty("GaokunEpss",s);
                     s->release();
@@ -446,7 +491,7 @@ void run(void *,wait_result_t) {
             }
         }
         sleepOrWake(gov.pollIntervalMs(staticPin,panelOff),gov.allowEarlyWake(staticPin,panelOff),
-                    curInput,curMediaBurst,rawFrameSeq,panelOff,rawLowPower);
+                    curInput,curMediaBurst,rawFrameSeq,panelOff,rawLowPower,curPmSeq);
     }
     thread_terminate(current_thread());
 }
@@ -567,6 +612,11 @@ extern "C" unsigned gaokun_tsens_ext_temperatures(int outDeciC[8]) {
     }
     return z.extMask;
 }
+extern "C" bool gaokun_tsens_snapshot_raw(gaokun::thermal::TsensRaw46 *out) {
+    if (!out) return false;
+    *out=readRawSnapshot(nowMs());
+    return (out->m0 | out->m1 | out->m2 | out->m3)!=0u;
+}
 extern "C" void gaokun_tsens_set_skin(int deciC,bool valid) {
     if (valid) {
         store(tsensSkinDeciC,int32_t(deciC));
@@ -601,11 +651,18 @@ extern "C" void gaokun_perf_set_panel_off(bool off) {
     const uint32_t next=off?1u:0u;
     if (__atomic_exchange_n(&panelOffState,next,__ATOMIC_ACQ_REL)!=next)
         wakeEpss();
+#if GK3_MAIN
+    gaokun_dcvs_set_panel_off(off);
+#endif
 }
 extern "C" void gaokun_perf_set_low_power(bool enabled) {
     const uint32_t next=enabled?1u:0u;
     if (__atomic_exchange_n(&lowPowerState,next,__ATOMIC_ACQ_REL)!=next)
         wakeEpss();
+}
+extern "C" void gaokun_perf_notify_pm_policy(void) {
+    __atomic_fetch_add(&pmPolicySeq,1u,__ATOMIC_RELEASE);
+    wakeEpss();
 }
 extern "C" void gaokun_perf_notify_media_burst(unsigned durationMs) {
     if (!durationMs) return;

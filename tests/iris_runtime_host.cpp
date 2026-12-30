@@ -114,7 +114,15 @@ template<class F> void until(F done) {
 }
 }
 namespace gaokun::video::runtime {
-int cycle() {
+static std::atomic<int> nextStart{0};
+static bool proveShutdown=false;
+static std::atomic<unsigned> starts{0};
+int cycle(bool &thermalHold) {
+    ++starts;
+    const int refused=nextStart.exchange(0);
+    thermalHold=refused==1 || refused==3;
+    if (refused==3) return kVideoBudgetHold;
+    if (refused) return kVideoThermalHold;
     qcom_iris_vpu_io io{nullptr,fakeRead,fakeWrite,delay};
     memset(bytes,0,sizeof(bytes));
     chip.io=&io;chip.report=&report;chip.q={bytes,0x25800000};
@@ -134,6 +142,7 @@ int cycle() {
         result=pump(chip);
     }
     assert(reclaim());
+    if (proveShutdown) confirmColdShutdown();
     ++reclaimed;
     return result;
 }
@@ -155,6 +164,85 @@ int main(int argc, char **argv) {
     using namespace gaokun::video::runtime;
     using namespace gaokun::video;
     assert(!published() && !QcomIrisDeviceReady());
+    if (argc>1 && (!strcmp(argv[1],"flush") || !strcmp(argv[1],"no-proof"))) {
+        proveShutdown=!strcmp(argv[1],"flush");
+        assert(!publishAtBoot(false));
+        auto *lock=QcomIrisDeviceLock();
+        auto *core=QcomIrisDeviceCore();
+        IOLockLock(lock);
+        assert(!qcom_iris_core_get(core));
+        gk_iris_quarantine(nullptr,HFI_MSG_SESSION_FLUSH);
+        assert(!QcomIrisDeviceReady());
+        until([]{return !owner.running && !owner.winding;});
+        assert(owner.fault==HFI_MSG_SESSION_FLUSH);
+        if (proveShutdown) {
+            assert(QcomIrisDeviceReady() && qcom_iris_core_get(core)==-EAGAIN);
+            owner.retryAt=0;
+            assert(qcom_iris_core_get(core)==-EAGAIN); // existing usage
+            qcom_iris_core_put(core);
+            qcom_iris_session prev{};
+            core->sessions[0]=&prev;
+            assert(qcom_iris_core_get(core)==-EAGAIN);
+            core->sessions[0]=nullptr;
+            assert(!qcom_iris_core_get(core) && !owner.fault && owner.flushRestarts==1);
+            qcom_iris_core_put(core);
+            until([]{return !owner.running && !owner.winding;});
+        } else {
+            qcom_iris_core_put(core);
+            assert(!QcomIrisDeviceReady() && qcom_iris_core_get(core)==-ENODEV);
+        }
+        IOLockUnlock(lock);
+        puts("PASS lost FLUSH rearm only after cold teardown, no clients and no leases");
+        return 0;
+    }
+    if (argc>1 && !strcmp(argv[1],"thermal")) {
+        constexpr int missing=gaokun::thermal::kInvalidDeciC;
+        static_assert(!canStartVideo(0xfe,500,true,490,0) && !canStartVideo(0xff,0,true,490,0));
+        static_assert(canStartVideo(0xff,550,false,missing,UINT32_MAX));
+        static_assert(!canStartVideo(0xff,551,false,510,0));
+        static_assert(canStartVideo(0xff,628,true,611,2));
+        static_assert(canStartVideo(0xff,649,true,649,2));
+        static_assert(canStartVideo(0xff,650,true,610,0));
+        static_assert(canStartVideo(0xff,749,true,749,2));
+        static_assert(!canStartVideo(0xff,750,true,610,0));
+        static_assert(!canStartVideo(0xff,540,true,750,0));
+        static_assert(!canStartVideo(0xff,540,true,0,UINT32_MAX));
+        static_assert(!canStartVideo(0xff,540,true,650,UINT32_MAX));
+        static_assert(!canStartVideo(0xff,628,true,611,3));
+        static_assert(!canStartVideo(0xff,628,true,missing,2));
+        static_assert(!canStartVideo(0xff,628,true,611,UINT32_MAX));
+        static_assert(canStartVideo(0xff,550,true,missing,UINT32_MAX));
+        assert(!publishAtBoot());
+        auto *core=QcomIrisDeviceCore();
+        auto *lock=QcomIrisDeviceLock();
+        IOLockLock(lock);
+        nextStart.store(1);
+        assert(qcom_iris_core_get(core)==-EAGAIN);
+        assert(owner.result==kVideoThermalHold && !owner.starting && !owner.running);
+        assert(!owner.fault && !owner.maps && !owner.bytes && !core->usage);
+        assert(QcomIrisDeviceReady() && gaokun_iris_hevc_enabled());
+        for(unsigned n=0;n<12;++n)assert(qcom_iris_core_get(core)==-EAGAIN);
+        assert(starts==1 && owner.cycles==0);
+        until([]{return mach_absolute_time()>=owner.retryAt;});
+        nextStart.store(3);
+        assert(qcom_iris_core_get(core)==-EAGAIN);
+        assert(owner.result==kVideoBudgetHold && !owner.running && !owner.starting);
+        assert(QcomIrisDeviceReady() && !owner.fault && !owner.maps && !owner.bytes);
+        for(unsigned n=0;n<12;++n) assert(qcom_iris_core_get(core)==-EAGAIN);
+        until([]{return mach_absolute_time()>=owner.retryAt;});
+        assert(starts==2 && !qcom_iris_core_get(core));
+        assert(starts==3 && owner.cycles==1 && !owner.result && !owner.retryAt);
+        qcom_iris_core_put(core);
+        until([]{return !owner.running && !owner.winding;});
+        assert(!owner.fault && reclaimed==1 && !owner.maps && !core->usage);
+        // An unrelated return with the same number must still quarantine.
+        nextStart.store(2);
+        assert(qcom_iris_core_get(core)==-EIO);
+        assert(!QcomIrisDeviceReady() && owner.fault==102 && starts==4);
+        IOLockUnlock(lock);
+        puts("PASS pre-power thermal refusal, bounded re-open and unrelated fault quarantine");
+        return 0;
+    }
     if (argc>1 && !strcmp(argv[1],"boot")) {
         assert(publish()==-ENXIO && !qualified());
         assert(!publishAtBoot() && published() && QcomIrisDeviceReady());
@@ -227,6 +315,13 @@ int main(int argc, char **argv) {
     assert(!gk_stats_match(&before,&after,4,true)); // simulated, no client
     after.opens=1;after.messages=8;
     assert(gk_stats_match(&before,&after,4,true));
+    before.result=-102;
+    assert(gk_stats_match(&before,&after,4,true));
+    after.result=-102;
+    assert(!gk_stats_match(&before,&after,4,true));
+    after.result=0;before.fault=102;
+    assert(!gk_stats_match(&before,&after,4,true));
+    before.fault=0;before.result=0;
     ++after.dropped;assert(!gk_stats_match(&before,&after,4,true));--after.dropped;
     ++after.skipped;assert(!gk_stats_match(&before,&after,4,true));--after.skipped;
     ++after.hosterr;assert(!gk_stats_match(&before,&after,4,true));--after.hosterr;
@@ -240,33 +335,39 @@ int main(int argc, char **argv) {
     const unsigned gpuBefore=gpuSubmitWakeCalls.load();
     assert(!qcom_iris_core_get(core) && !qcom_iris_core_get(core));
     assert(owner.running && core->usage==2 && owner.cycles==1);
+    assert(!gaokun_iris_decode_active());
     assert(mediaBurstCalls.load()==burstsBefore+1u && mediaBurstLastMs.load()==180u);
     assert(gpuSubmitWakeCalls.load()==gpuBefore+1u);
     {
-        // Attach a 1080p60 session -> must stay at 240 MHz (0 switches).
+        // Attach a 1080p60 session -> must stay at 240 MHz (0 switches) and publish decodeActive=true.
         qcom_iris_session s1080{};
         s1080.state=QcomIrisStreaming;
         s1080.src_width=1920u; s1080.src_height=1088u;
         s1080.g1.rate_measured=true; s1080.g1.measured_fps=60u;
         core->sessions[0]=&s1080;
+        until([]{return gaokun_iris_decode_active();});
         IOLockUnlock(lock);
         IOSleep(15);
         IOLockLock(lock);
         assert(__atomic_load_n(&dvfs.coreMHz,__ATOMIC_ACQUIRE)==240u);
         assert(__atomic_load_n(&dvfs.switches,__ATOMIC_RELAXED)==0u);
+        assert(gaokun_iris_decode_active());
         // Upgrade to 4K60 HEVC Main10 -> must dynamically scale up to 444 MHz (1332 MHz PLL0)!
         s1080.src_width=3840u; s1080.src_height=2160u;
         s1080.caps[QcomIrisCapBitDepth].value=0xa000au;
         until([]{return __atomic_load_n(&dvfs.coreMHz,__ATOMIC_ACQUIRE)==444u;});
         assert(__atomic_load_n(&dvfs.sourceMHz,__ATOMIC_ACQUIRE)==1332u);
         assert(__atomic_load_n(&dvfs.switches,__ATOMIC_RELAXED)>=1u);
+        assert(gaokun_iris_decode_active());
         char dvfsRow[256]{};
         assert(gaokun_video_dvfs_read(dvfsRow,sizeof(dvfsRow))>0 &&
                strstr(dvfsRow,"GK3VDVFS en=1 burst=1 mhz=444 src=1332")!=nullptr);
-        // Idle paused session advances its rate_window_ms without reporting demand so resume gets a fresh 500ms window.
+        // Idle paused session advances its rate_window_ms without reporting demand or decodeActive.
         s1080.g1.measured_fps=0u; s1080.g1.queued_frames=0u; s1080.g1.rate_window_ms=1ULL;
-        assert(computeVideoDemandLocked(5000ULL)==0u && s1080.g1.rate_window_ms==5000ULL);
+        bool decPaused=true;
+        assert(computeVideoDemandLocked(5000ULL,&decPaused)==0u && !decPaused && s1080.g1.rate_window_ms==5000ULL);
         core->sessions[0]=nullptr;
+        until([]{return !gaokun_iris_decode_active();});
     }
     // Verify gk-media-burst=0 suppresses bursts cleanly.
     __atomic_store_n(&gMediaBurstCached,0,__ATOMIC_RELEASE);

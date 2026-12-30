@@ -28,6 +28,7 @@ extern "C" bool gaokun_dp_usb_aborted(unsigned,unsigned) __attribute__((weak_imp
 #endif
 #include "GaokunBootArgs.h"
 #include "GaokunThreadPrio.h"
+#include "GaokunPowerPolicy.h"
 
 extern "C" {
 extern kmod_info_t g_kernel_kmod_info;
@@ -284,6 +285,10 @@ bool checkHost() {
 }
 }
 
+class GaokunCoverNub;
+namespace {
+GaokunCoverNub *gActiveCoverNubs[3]{};
+}
 // SC8280XP MP: three xHCI interrupters (#6129 HCS1=0x06000340),
 // one level SPI. Never broadcast or invoke an action under the lock.
 class GaokunCoverNub final:public IOService {
@@ -314,6 +319,7 @@ class GaokunCoverNub final:public IOService {
     unsigned registered=0,enabled=0,route=0;
     unsigned arrivals=0,unhandled=0,dispatched=0,secondary=0;
     unsigned spurious=0,fallback=0,inAction=0,startPort=UINT32_MAX;
+    uint32_t doorbellSeq=0,wakeSeq=0,wakeArmed=0,wakePending=0;
     // Append-only, one writer. If panic interrupts the writer, take the
     // previous complete sample without waiting, logging or accessing MMIO.
     struct Activation {
@@ -404,6 +410,9 @@ class GaokunCoverNub final:public IOService {
     static void handle(void *p) {
         auto *self=static_cast<GaokunCoverNub *>(p);
         bump(self->arrivals);
+        // Unconditionally bump wakeSeq + SEQ_CST before checking wakeArmed to close
+        // the Dekker lost-wakeup race when IM0 fires between seenWake and wakeArmed=1.
+        self->noteWake(false);
         if(self->live() && (self->active()&1u)) {
             // IP can clear before sampling. Never gate the real action on
             // this diagnostic read, or on activity of a different source.
@@ -415,10 +424,44 @@ class GaokunCoverNub final:public IOService {
         bump(self->unhandled);
         (void)self->syncPrimary();
     }
+    void noteWake(bool fromDoorbell) {
+        if(fromDoorbell) __atomic_fetch_add(&doorbellSeq,1u,__ATOMIC_RELEASE);
+        __atomic_fetch_add(&wakeSeq,1u,__ATOMIC_RELEASE);
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        if(__atomic_load_n(&wakeArmed,__ATOMIC_ACQUIRE)) {
+            if(!__atomic_exchange_n(&wakePending,1u,__ATOMIC_ACQ_REL))
+                thread_wakeup(event_t(&wakePending));
+        }
+    }
+    bool sleepInterruptible(unsigned ms,uint32_t seenWake) {
+        __atomic_store_n(&wakePending,0u,__ATOMIC_RELEASE);
+        __atomic_store_n(&wakeArmed,1u,__ATOMIC_RELEASE);
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        if(!live() || __atomic_load_n(&wakeSeq,__ATOMIC_ACQUIRE)!=seenWake ||
+           __atomic_load_n(&wakePending,__ATOMIC_ACQUIRE)!=0u) {
+            __atomic_store_n(&wakeArmed,0u,__ATOMIC_RELEASE);
+            return true;
+        }
+        if(assert_wait_timeout(event_t(&wakePending),THREAD_UNINT,ms,kMillisecondScale)==THREAD_WAITING) {
+            if(!live() || __atomic_load_n(&wakeSeq,__ATOMIC_ACQUIRE)!=seenWake ||
+               __atomic_load_n(&wakePending,__ATOMIC_ACQUIRE)!=0u) {
+                clear_wait(current_thread(),THREAD_AWAKENED);
+                __atomic_store_n(&wakeArmed,0u,__ATOMIC_RELEASE);
+                return true;
+            }
+            const wait_result_t wr=thread_block(THREAD_CONTINUE_NULL);
+            __atomic_store_n(&wakeArmed,0u,__ATOMIC_RELEASE);
+            return wr==THREAD_AWAKENED;
+        }
+        __atomic_store_n(&wakeArmed,0u,__ATOMIC_RELEASE);
+        return false;
+    }
     static void scanSecondaries(void *p,wait_result_t) {
         auto *self=static_cast<GaokunCoverNub *>(p);
         thread_set_thread_name(current_thread(),"gaokun-mp-events");
         unsigned scans=0, idlePolls=0, burstKicks=0, u3Ms=0;
+        bool wasEmpty=false;
+        uint32_t lastDoorbell=__atomic_load_n(&self->doorbellSeq,__ATOMIC_ACQUIRE);
         uint64_t nextOrientation=0, nextErrors=0, freq=0;
         unsigned lastLinks=UINT32_MAX, attempted=0;
         if(self->ssReady) __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(freq));
@@ -473,6 +516,12 @@ class GaokunCoverNub final:public IOService {
                 ++scans;
                 if(!(scans&(scans-1)))self->observeActivation();
             }
+            const uint32_t seenWake=__atomic_load_n(&self->wakeSeq,__ATOMIC_ACQUIRE);
+            const uint32_t curDoorbell=__atomic_load_n(&self->doorbellSeq,__ATOMIC_ACQUIRE);
+            if(curDoorbell!=lastDoorbell) {
+                lastDoorbell=curDoorbell;
+                idlePolls=0;
+            }
             bool kicked=false;
             for(unsigned src=1;src<vectors;++src) {
                 if(!self->live() || !(self->active()&(1u<<src)))continue;
@@ -483,25 +532,56 @@ class GaokunCoverNub final:public IOService {
             }
             if(kicked) {
                 idlePolls=0;
+                wasEmpty=false;
                 if((++burstKicks & 63u)==0u) { IOSleep(1); ++u3Ms; }
                 else IODelay(25);
-            } else if(idlePolls<16u) {
-                ++idlePolls;
-                IODelay(25);
-            } else if(idlePolls<64u) {
-                // Active swipe window (~48ms): 1ms cadence keeps 125Hz touchpad frames low-jitter.
-                ++idlePolls;
-                IOSleep(1);
-                ++u3Ms;
             } else {
-                burstKicks=0;
-                if(u3Ms>=250u) {
-                    u3Ms=0;
-                    if(isMp) resumeUsb2PortsIfU3(true);
-                    else resumePortSetIfU3(__atomic_load_n(&self->hostVa,__ATOMIC_ACQUIRE),1u,&self->u3Guard,false,true);
+                const uint32_t pmMask=gaokun_pm_p0_mask();
+                bool portsEmpty=false;
+                if(!isMp && idlePolls>=gaokun::power_p0::kUsbFastPolls &&
+                   (pmMask & gaokun::power_p0::kPmUsbEmptyGate)) {
+                    const uint32_t p1=self->view.core.read(gkusb::portsc(1));
+                    const uint32_t p2=self->view.core.read(gkusb::portsc(2));
+                    portsEmpty=gaokun::power_p0::usbPortsEmpty(p1,p2);
                 }
-                IOSleep(2);
-                u3Ms+=2;
+                if(portsEmpty) {
+                    wasEmpty=true;
+                    burstKicks=0;
+                    u3Ms=0;
+                    if(self->sleepInterruptible(gaokun::power_p0::kUsbEmptySleepMs,seenWake)) {
+                        idlePolls=0;
+                        wasEmpty=false;
+                    }
+                } else {
+                    if(wasEmpty) {
+                        wasEmpty=false;
+                        idlePolls=0;
+                    }
+                    const unsigned stepMs=gaokun::power_p0::usbIdleSleepMs(
+                        idlePolls,gaokun_pm_p0_usb_idle_ms(),
+                        (pmMask & gaokun::power_p0::kPmUsbIdleBackoff)!=0u);
+                    if(idlePolls<1000u) ++idlePolls;
+                    if(stepMs==0u) {
+                        IODelay(25);
+                    } else if(stepMs==1u) {
+                        // Active swipe window (~48ms): 1ms cadence keeps 125Hz touchpad frames low-jitter.
+                        IOSleep(1);
+                        ++u3Ms;
+                    } else {
+                        burstKicks=0;
+                        if(!(pmMask & gaokun::power_p0::kPmUsbNoBlindU3)) {
+                            if(u3Ms>=250u) {
+                                u3Ms=0;
+                                if(isMp) resumeUsb2PortsIfU3(true);
+                                else resumePortSetIfU3(__atomic_load_n(&self->hostVa,__ATOMIC_ACQUIRE),1u,&self->u3Guard,false,true);
+                            }
+                        } else {
+                            u3Ms=0;
+                        }
+                        (void)self->sleepInterruptible(stepMs,seenWake);
+                        u3Ms+=stepMs;
+                    }
+                }
             }
         }
         thread_terminate(current_thread());
@@ -532,6 +612,8 @@ public:
     void setHostVa(uintptr_t va) { __atomic_store_n(&hostVa,va,__ATOMIC_RELEASE); }
     bool superSpeedReady() const { return ssReady; }
     unsigned *u3GuardPtr() { return &u3Guard; }
+    void noteDoorbell() { noteWake(true); }
+    void notifyPolicyChange() { noteWake(false); }
     int qualify(bool host) {
         const int rc=gkusb::qualifyMP(host,mpContext,mpStage2);
         watchContext=host && !rc && mpContext.mapping;
@@ -555,6 +637,8 @@ public:
         thread_t thread=nullptr;
         if(kernel_thread_start(scanSecondaries,this,&thread)!=KERN_SUCCESS){quiesce();return false;}
         thread_deallocate(thread);
+        const unsigned nubIdx=(port==&gkusb::mp)?0u:(port==&gkusb::c0?1u:2u);
+        __atomic_store_n(&gActiveCoverNubs[nubIdx],this,__ATOMIC_RELEASE);
         return true;
     }
     void quiesce() {
@@ -566,6 +650,7 @@ public:
         IOSimpleLockUnlockEnableInterrupt(lock,prev);
         (void)syncPrimary();
         thread_wakeup_one(&route);
+        noteWake(false);
     }
     IOReturn getInterruptType(int src,int *type) override {
         if(!valid(src)||!type)return kIOReturnNoInterrupt;
@@ -1008,6 +1093,7 @@ public:
         const bool ss=!isMp && hp && nubRef && nubRef->superSpeedReady();
         // Pass all host PORTPMSC writes through, including suspend and reset.
         if(slot) {
+            if(nubRef) nubRef->noteDoorbell();
             if(isMp) resumeUsb2PortsIfU3(false);
             else resumePortSetIfU3(hp,1u,nubRef?nubRef->u3GuardPtr():nullptr,false,false);
         }
@@ -1415,6 +1501,7 @@ bool publish() {
         if(!hc || !hc->init()) {
             OSSafeReleaseNULL(hc);return false;
         }
+        hc->nubRef=nub;
         // Defer hc->configureRings() until after qualify() so WB vs WC matches verified SMMU coherence.
         if(!budget(hc,false) ||
            !hc->setProperty("UsbHostControllerUSB2LPMPolicy",false) ||
@@ -1475,6 +1562,13 @@ void worker(void *,wait_result_t) {
 bool gkusb::coverHostReady() {
     // Stage 5 follows both the one-shot DRV2 rail vote and hc->start().
     return __atomic_load_n(&phase,__ATOMIC_ACQUIRE)==5;
+}
+
+extern "C" void gaokun_cover_notify_pm_policy(void) {
+    for(unsigned i=0;i<3u;++i) {
+        if(auto *n=__atomic_load_n(&gActiveCoverNubs[i],__ATOMIC_ACQUIRE))
+            n->notifyPolicyChange();
+    }
 }
 
 extern "C" void gaokun_cover_start(void) {

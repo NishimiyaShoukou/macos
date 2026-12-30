@@ -77,7 +77,7 @@ static constexpr uint32_t kKeyTs1P     = fourcc('T', 's', '1', 'P'); // Skin sen
 static constexpr uint32_t kKeyTG0D     = fourcc('T', 'G', '0', 'D'); // GPU diode peak (Platform.all)
 static constexpr uint32_t kKeyTN0P     = fourcc('T', 'N', '0', 'P'); // Hexagon NSP
 static constexpr uint32_t kKeyTm02     = fourcc('T', 'm', '0', '2'); // LPDDR DRAM
-static constexpr uint32_t kKeyTH0x     = fourcc('T', 'H', '0', 'x'); // PCIe0 / NVMe
+static constexpr uint32_t kKeyTH0x     = fourcc('T', 'H', '0', 'x'); // Internal NVMe SMART Composite (NAND)
 static constexpr uint32_t kKeyTW0P     = fourcc('T', 'W', '0', 'P'); // PCIe1 / Wi-Fi
 static constexpr uint32_t kKeyTm0P     = fourcc('T', 'm', '0', 'P'); // EC NTC board median
 static constexpr uint32_t kKeyTm0S     = fourcc('T', 'm', '0', 'S'); // EC NTC board peak
@@ -219,6 +219,16 @@ struct SensorSnapshot {
     bool     pdValid      = false;
     uint32_t pdVoltageMv  = 0u;
     uint32_t pdWatts      = 0u;
+
+    // Internal NVMe SMART telemetry (O(1) seqlock snapshot from GaokunNvme.cpp).
+    bool     nvmeSmartValid      = false;
+    int32_t  nvmeCompositeDeciC  = -32768;
+    int32_t  nvmeSensor1DeciC    = -32768;
+    int32_t  nvmeSensor2DeciC    = -32768;
+    uint8_t  nvmeTempValidMask   = 0u;
+    uint8_t  nvmePercentUsed     = 0u;
+    uint8_t  nvmeAvailSpare      = 0u;
+    uint8_t  nvmeCriticalWarning = 0u;
 };
 
 enum class SmcIoStatus : uint8_t {
@@ -520,7 +530,12 @@ inline SmcCallPlan evaluateStructCall(const void *inBuf, size_t inSize,
             break;
         case kKeyTN0P: avail = readExtTempDeciC(snap, kExtNsp, dC);      if (avail) putFloatRatioLe(plan.out.bytes, dC, 10u); break;
         case kKeyTm02: avail = readExtTempDeciC(snap, kExtDram, dC);     if (avail) putFloatRatioLe(plan.out.bytes, dC, 10u); break;
-        case kKeyTH0x: avail = readExtTempDeciC(snap, kExtPcieNvme, dC); if (avail) putFloatRatioLe(plan.out.bytes, dC, 10u); break;
+        case kKeyTH0x:
+            // Strictly real internal NVMe SMART Composite temperature; never silently
+            // fall back to SC8280XP SoC TSENS3 PCIe0 when absent, stale, or USB-booted.
+            avail = snap.nvmeSmartValid && ((snap.nvmeTempValidMask & 1u) != 0u);
+            if (avail) putFloatRatioLe(plan.out.bytes, snap.nvmeCompositeDeciC, 10u);
+            break;
         case kKeyTW0P: avail = readExtTempDeciC(snap, kExtPcieWifi, dC); if (avail) putFloatRatioLe(plan.out.bytes, dC, 10u); break;
         case kKeyTm0P:
             avail = (snap.ntcValidMask != 0u) && (snap.ntcMedianDeciC != -32768);
@@ -589,6 +604,8 @@ inline int formatTelemetrySnapshot(char *text, size_t capacity,
     int32_t v = 0;
     const int ddrDc  = readExtTempDeciC(s, kExtDram, v) ? int(v) : -32768;
     const int nvmeDc = readExtTempDeciC(s, kExtPcieNvme, v) ? int(v) : -32768;
+    const int ssdDc  = (s.nvmeSmartValid && ((s.nvmeTempValidMask & 1u) != 0u))
+                           ? int(s.nvmeCompositeDeciC) : -32768;
     const int wifiDc = readExtTempDeciC(s, kExtPcieWifi, v) ? int(v) : -32768;
     const int skinDc = readExtTempDeciC(s, kExtSkin, v) ? int(v) : -32768;
     const int ntcMed = s.ntcValidMask ? int(s.ntcMedianDeciC) : -32768;
@@ -601,9 +618,9 @@ inline int formatTelemetrySnapshot(char *text, size_t capacity,
                                 : 0u;
     const int n = snprintf(
         text, capacity,
-        "v=1 mtpl_ok=%u mtpl=%d cpu=%d gpu=%d ddr=%d nvme=%d wifi=%d skin=%d ntc=%d/%d bat=%d "
+        "v=1 mtpl_ok=%u mtpl=%d cpu=%d gpu=%d ddr=%d nvme=%d ssd=%d wifi=%d skin=%d ntc=%d/%d bat=%d "
         "mv=%u ma=%d pct=%u ac=%u chg=%u lid=%u pbat=%u pd=%u/%u smc=%u/%u",
-        mtplOk, mtpl, cpuDc, gpuDc, ddrDc, nvmeDc, wifiDc, skinDc, ntcMed, ntcMax, batDc,
+        mtplOk, mtpl, cpuDc, gpuDc, ddrDc, nvmeDc, ssdDc, wifiDc, skinDc, ntcMed, ntcMax, batDc,
         s.batValid ? unsigned(s.batVoltageMv) : 0u,
         s.batValid ? int(s.batCurrentMa) : 0,
         s.batValid ? unsigned(s.batPercent) : 0u,

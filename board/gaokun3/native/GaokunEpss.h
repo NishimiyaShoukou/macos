@@ -74,6 +74,10 @@ struct Table {
         }
         return best;
     }
+    int minValidSlot() const {
+        for(unsigned i=0;i<count;++i)if(level[i])return int(i);
+        return -1;
+    }
     int maxValidSlot() const {
         for(int i=int(count)-1;i>=0;--i)if(level[i])return i;
         return -1;

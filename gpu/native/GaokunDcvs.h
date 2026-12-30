@@ -36,15 +36,20 @@ constexpr int warm = 600, warmMid = 625, hot = 650, cool = 550;
 // Bridges typical 200-300 ms interactive focus/click spacing without cold-dropping
 // to 270 MHz between consecutive clicks, while still returning promptly at idle.
 constexpr uint64_t idleUs = 350000;
-constexpr uint64_t kInputFloorHoldUs   = 380000ULL;  // Active human touch/trackpad/drag floor window
-constexpr uint64_t kOverBudgetHoldUs   = 320000ULL;  // Over-budget GPU frame floor hold window
-constexpr uint64_t kDeafBackoffUs      = 1000000ULL; // Non-GPU-bound stall backoff window (1.0 s)
-constexpr unsigned kDeafPollThreshold  = 8u;         // Consecutive stalled polls at cap before backoff
-constexpr unsigned kDeafBusyMaxPct     = 15u;        // Only classify deaf when GPU busy < 15%
-constexpr uint32_t kDeafFenceMinUs     = 12000u;     // And wait >= 12 ms (non-GPU-bound stall)
-constexpr unsigned kInteractiveFloorLv = 4u;         // L4 = 547 MHz interactive/drag floor
-constexpr unsigned kHeavyFrameFloorLv  = 5u;         // L5 = 606 MHz over-target single-frame floor
-constexpr unsigned kOverBudgetBoostLv  = 6u;         // L6 = 640 MHz deadline-miss boost
+constexpr uint64_t kInputFloorHoldUs       = 80000ULL;   // Brief cold-wake hold when inputFloorLv in [2, 3]
+constexpr uint64_t kLegacyInputFloorHoldUs = 380000ULL;  // Legacy hold when inputFloorLv == 4 (A/B compare)
+constexpr uint64_t kOverBudgetHoldUs       = 320000ULL;  // Over-budget GPU frame floor hold window
+constexpr uint64_t kDeafBackoffUs          = 1000000ULL; // Non-GPU-bound stall backoff window (GiveUpNs = 1.0 s)
+constexpr unsigned kDeafPollThreshold      = 8u;         // Consecutive stalled polls at cap before backoff
+constexpr unsigned kDeafBusyMaxPct         = 15u;        // Only classify deaf when GPU busy < 15%
+constexpr uint32_t kDeafFenceMinUs         = 12000u;     // 60 Hz non-GPU-bound stall threshold (120 Hz uses kOver120Us)
+constexpr unsigned kInteractiveFloorLv     = floorLevel; // Default L1 (270 MHz): rely on FenceTracker + busyPct
+constexpr unsigned kMaxInputFloorLv        = 4u;         // Runtime tunable ceiling (L4 = 547 MHz legacy A/B)
+constexpr unsigned kHeavyFrameFloorLv      = 5u;         // L5 = 606 MHz over-target single-frame floor
+constexpr unsigned kOverBudgetBoostLv      = 6u;         // L6 = 640 MHz deadline-miss boost
+constexpr uint64_t kWindowRefMaxDtUs       = 1000000ULL; // ReadingWindow reference ceiling (supports 200 ms quiet poll)
+constexpr uint64_t kWindowEarlyMaxDtUs     = 900000ULL;  // ReadingWindow early-wake ceiling (200 ms + 200 ms + jitter)
+constexpr unsigned kQuietPollMs            = 200u;       // Static idle poll cadence (5 Hz; WakeSubmit wakes in 0 ms)
 constexpr uint32_t kFrameUsClampMax    = 250000u;    // Clamp per-frame sample to 250 ms (overflow guard)
 constexpr uint32_t kTarget120Us        = 5600u;      // 120 Hz GPU budget (leaves 2.73 ms for rot+DPU)
 constexpr uint32_t kOver120Us          = 7200u;      // 120 Hz imminent flip-miss threshold
@@ -52,6 +57,13 @@ constexpr uint32_t kDownTarget120Us    = 4800u;      // 120 Hz predictive step-d
 constexpr uint32_t kTarget60Us         = 11200u;     // 60 Hz GPU budget
 constexpr uint32_t kOver60Us           = 14400u;     // 60 Hz imminent flip-miss threshold
 constexpr uint32_t kDownTarget60Us     = 9600u;      // 60 Hz predictive step-down hysteresis ceiling
+// Video-playback UI-redraw immunity (active only when Iris HW decode is live and
+// no recent user input): keeps periodic 1-3 Hz subtitle/scrubber/clock composites
+// calmly at L1 (270 MHz) instead of slamming A690 to L5/L6 for ~860 ms on a 120 Hz panel.
+constexpr uint64_t kVideoInputGraceUs      = 1000000ULL; // 1.0 s recent-input grace window during video
+constexpr unsigned kVideoOverConfirmPolls  = 2u;         // Consecutive over-budget polls needed under calm video
+constexpr unsigned kVideoUrgentBusyPct     = 50u;        // High-busy bypass for calm-video 2-poll confirm
+constexpr unsigned kVideoWakeBusyPct       = 20u;        // Suppress cold-wake L1->L2 below 20% busy under calm video
 enum Reason : unsigned { Quiet, Hold, Demand, Load, Warm, Cooling, Invalid, Shutdown };
 struct Decision { unsigned level; Reason reason; };
 
@@ -191,7 +203,7 @@ struct ReadingWindow {
         prev = {};
     }
 
-    const Reading *reference(uint64_t nowUs, bool checkCp, uint64_t maxDt = 500000) const {
+    const Reading *reference(uint64_t nowUs, bool checkCp, uint64_t maxDt = kWindowRefMaxDtUs) const {
         const uint64_t minDt = checkCp ? 30000u : 10000u;
         if (cur.us && nowUs > cur.us) {
             const uint64_t dt = nowUs - cur.us;
@@ -204,7 +216,7 @@ struct ReadingWindow {
         return nullptr;
     }
 
-    bool canEarlyWake(uint64_t sleepUs, bool checkCp, uint64_t maxDt = 450000) const {
+    bool canEarlyWake(uint64_t sleepUs, bool checkCp, uint64_t maxDt = kWindowEarlyMaxDtUs) const {
         const uint64_t minDt = checkCp ? 30000u : 10000u;
         if (!cur.us || !prev.us || cur.us <= prev.us) return false;
         const uint64_t span = cur.us - prev.us;
@@ -228,10 +240,12 @@ struct ReadingWindow {
     }
 };
 
-constexpr unsigned pollIntervalMs(bool checkCp, unsigned level, unsigned misses) {
-    if (misses >= 3) return 200u;
-    if (checkCp) return level == floorLevel ? 50u : 36u;
-    return level == floorLevel ? 25u : 16u;
+constexpr unsigned pollIntervalMs(bool checkCp, unsigned level, unsigned misses,
+                                  bool quiet = false, bool ordered = false) {
+    if (misses >= 3) return kQuietPollMs;
+    if (quiet && level == floorLevel) return kQuietPollMs;
+    if (checkCp || ordered) return level == floorLevel ? 50u : 36u;
+    return level == floorLevel ? 50u : 16u;
 }
 
 // The Gen6 table prologue resets CP counter SRAM before the user IB.
@@ -296,10 +310,22 @@ struct Policy {
     uint64_t inputHoldUntilUs = 0ULL;
     uint64_t overBudgetUntilUs = 0ULL;
     uint64_t deafUntilUs = 0ULL;
+    uint64_t lastInputUs = 0ULL;
     unsigned holdFloor = floorLevel;
+    unsigned inputFloorLv = kInteractiveFloorLv;
     unsigned deafStreak = 0u;
+    unsigned videoOverStreak = 0u;
     uint32_t lastFrameUs = 0u;
     bool frameBoosted = false;
+    bool videoCalmSuppressed = false;
+    bool videoCalmActive = false;
+
+    void setInputFloorLevel(unsigned lv) {
+        const unsigned clamped = lv < floorLevel ? floorLevel
+                               : (lv > kMaxInputFloorLv ? kMaxInputFloorLv : lv);
+        inputFloorLv = clamped;
+        if (clamped <= floorLevel) inputHoldUntilUs = 0ULL;
+    }
 
     void clearFrameHolds() {
         inputHoldUntilUs = 0ULL;
@@ -307,18 +333,24 @@ struct Policy {
         deafUntilUs = 0ULL;
         holdFloor = floorLevel;
         deafStreak = 0u;
+        videoOverStreak = 0u;
         lastFrameUs = 0u;
         frameBoosted = false;
+        videoCalmSuppressed = false;
+        videoCalmActive = false;
     }
 
     Decision step(unsigned level, uint64_t now, bool submitted, unsigned busyPct,
                   unsigned sensorMask, int peak, bool valid, bool input = false,
-                  const FrameSample &frame = {}) {
+                  const FrameSample &frame = {}, unsigned softCap = kMaxLevel,
+                  bool videoActive = false) {
         frameBoosted = false;
+        videoCalmSuppressed = false;
         if (!valid || sensorMask != 255 || peak <= 0 || peak > 1250 ||
             busyPct > 100 || now < lastDemand) {
             lowSamples = 0;
             lastDemand = 0;
+            lastInputUs = 0ULL;
             cooling = true;
             settledLow = false;
             rearm = 3;
@@ -334,10 +366,13 @@ struct Policy {
         if (cooling) {
             lowSamples = 0;
             lastDemand = 0;
+            lastInputUs = 0ULL;
             settledLow = false;
             clearFrameHolds();
             return {floorLevel, Cooling};
         }
+        if (input) lastInputUs = now;
+        else if (now < lastInputUs) lastInputUs = 0ULL;
         // High GPU busy alone (e.g. a stuck CP) never starts a boost.
         if (submitted) lastDemand = now;
         if (!lastDemand || now - lastDemand >= idleUs) {
@@ -356,22 +391,36 @@ struct Policy {
             lowSamples = 0;
             settledLow = false;
             deafStreak = 0u;
+            videoOverStreak = 0u;
+            videoCalmActive = false;
             return {cap, Warm};
         }
 
+        const bool prevVideoCalm = videoCalmActive;
+        const bool recentInput = input ||
+            (lastInputUs != 0ULL && now >= lastInputUs && (now - lastInputUs) < kVideoInputGraceUs);
+        const bool videoCalm = videoActive && !recentInput;
+        videoCalmActive = videoCalm;
+        if (prevVideoCalm && input) settledLow = false;
+        if (!videoCalm) videoOverStreak = 0u;
+
         // Frame-deadline & interactive hold solver (never overrides thermal cap above).
+        const unsigned effInputFloor = (inputFloorLv >= floorLevel && inputFloorLv <= kMaxInputFloorLv)
+            ? inputFloorLv : floorLevel;
+        const bool inputBoosts = !frame.enabled || (effInputFloor > floorLevel);
         unsigned activeFloor = floorLevel;
         bool vetoStepDown = false;
         bool frameUrgent = false;
         if (frame.enabled) {
             const bool highRefresh = (frame.panelHz >= 90u);
+            const bool effHighRefresh = highRefresh && !videoCalm;
             bool deafActive = (deafUntilUs && now < deafUntilUs);
-            const uint32_t targetUs = highRefresh ? kTarget120Us : kTarget60Us;
-            const uint32_t overUs   = highRefresh ? kOver120Us   : kOver60Us;
-            const uint32_t downUs   = highRefresh ? kDownTarget120Us : kDownTarget60Us;
+            const uint32_t targetUs = effHighRefresh ? kTarget120Us : kTarget60Us;
+            const uint32_t overUs   = effHighRefresh ? kOver120Us   : kOver60Us;
+            const uint32_t downUs   = effHighRefresh ? kDownTarget120Us : kDownTarget60Us;
 
             const uint32_t avgUs = frameAvgUs(frame);
-            const bool hitOver8 = highRefresh && (frame.over8 > 0u);
+            const bool hitOver8 = effHighRefresh && (frame.over8 > 0u);
             const bool haveFrame = (avgUs > 0u) || hitOver8;
             if (haveFrame) {
                 lastFrameUs = (hitOver8 && avgUs < 8000u) ? 8000u : avgUs;
@@ -380,19 +429,26 @@ struct Policy {
             const auto addSat = [](uint64_t a, uint64_t b) {
                 return a > UINT64_MAX - b ? UINT64_MAX : a + b;
             };
-            if (input) {
-                const uint64_t nextHold = addSat(now, kInputFloorHoldUs);
+            if (input && effInputFloor > floorLevel) {
+                const uint64_t holdUs = (effInputFloor >= kMaxInputFloorLv)
+                    ? kLegacyInputFloorHoldUs
+                    : kInputFloorHoldUs;
+                const uint64_t nextHold = addSat(now, holdUs);
                 if (nextHold > inputHoldUntilUs) inputHoldUntilUs = nextHold;
             }
-            if (inputHoldUntilUs && now < inputHoldUntilUs) {
-                if (kInteractiveFloorLv > activeFloor) activeFloor = kInteractiveFloorLv;
+            if (effInputFloor > floorLevel && inputHoldUntilUs && now < inputHoldUntilUs) {
+                if (effInputFloor > activeFloor) activeFloor = effInputFloor;
             }
 
             if (haveFrame) {
                 const uint32_t sampleUs = lastFrameUs;
                 if (!deafActive) {
-                    const bool nonGpuStall = (curLv >= cap) && (busyPct < kDeafBusyMaxPct) &&
-                                             (sampleUs >= kDeafFenceMinUs);
+                    const unsigned boundSoft = softCap < floorLevel ? floorLevel
+                                             : (softCap > kMaxLevel ? kMaxLevel : softCap);
+                    const unsigned deafCap = boundSoft < cap ? boundSoft : cap;
+                    const uint32_t deafMinUs = overUs < kDeafFenceMinUs ? overUs : kDeafFenceMinUs;
+                    const bool nonGpuStall = (curLv >= deafCap) && (busyPct < kDeafBusyMaxPct) &&
+                                             (hitOver8 || sampleUs >= deafMinUs);
                     if (nonGpuStall) {
                         if (deafStreak < kDeafPollThreshold) ++deafStreak;
                         if (deafStreak >= kDeafPollThreshold) {
@@ -414,32 +470,65 @@ struct Policy {
                     const unsigned frameAskLv = levelForMhz(needMhz);
 
                     if (hitOver8 || sampleUs >= overUs) {
-                        const unsigned boostLv = frameAskLv > kOverBudgetBoostLv ? frameAskLv : kOverBudgetBoostLv;
-                        if (boostLv > activeFloor) activeFloor = boostLv;
-                        if (boostLv > holdFloor || now >= overBudgetUntilUs) holdFloor = boostLv;
-                        overBudgetUntilUs = addSat(now, kOverBudgetHoldUs);
-                        frameUrgent = true;
-                        vetoStepDown = true;
-                    } else if (sampleUs >= targetUs) {
-                        const unsigned boostLv = frameAskLv > kHeavyFrameFloorLv ? frameAskLv : kHeavyFrameFloorLv;
-                        if (boostLv > activeFloor) activeFloor = boostLv;
-                        if (boostLv > holdFloor || now >= overBudgetUntilUs) holdFloor = boostLv;
-                        overBudgetUntilUs = addSat(now, kOverBudgetHoldUs);
-                        frameUrgent = true;
-                        vetoStepDown = true;
-                    } else if (curLv > floorLevel) {
-                        // Predictive step-down hysteresis: keep curLv if dropping to curLv-1
-                        // would push this frame past downUs (eliminates L5<->L4<->L3 sawtooth).
-                        if (uint64_t(kLevelMhz[curLv]) * uint64_t(sampleUs) >
-                            uint64_t(kLevelMhz[curLv - 1u]) * uint64_t(downUs)) {
+                        bool confirmBoost = true;
+                        if (videoCalm && busyPct < kVideoUrgentBusyPct) {
+                            if (videoOverStreak < kVideoOverConfirmPolls) ++videoOverStreak;
+                            if (videoOverStreak < kVideoOverConfirmPolls) {
+                                confirmBoost = false;
+                                videoCalmSuppressed = true;
+                            }
+                        } else {
+                            videoOverStreak = 0u;
+                        }
+                        if (confirmBoost) {
+                            const unsigned boostLv = frameAskLv > kOverBudgetBoostLv ? frameAskLv : kOverBudgetBoostLv;
+                            if (boostLv > activeFloor) activeFloor = boostLv;
+                            if (boostLv > holdFloor || now >= overBudgetUntilUs) holdFloor = boostLv;
+                            overBudgetUntilUs = addSat(now, kOverBudgetHoldUs);
+                            frameUrgent = true;
                             vetoStepDown = true;
                         }
+                    } else if (sampleUs >= targetUs) {
+                        bool confirmBoost = true;
+                        if (videoCalm && busyPct < kVideoUrgentBusyPct) {
+                            if (videoOverStreak < kVideoOverConfirmPolls) ++videoOverStreak;
+                            if (videoOverStreak < kVideoOverConfirmPolls) {
+                                confirmBoost = false;
+                                videoCalmSuppressed = true;
+                            }
+                        } else {
+                            videoOverStreak = 0u;
+                        }
+                        if (confirmBoost) {
+                            const unsigned boostLv = frameAskLv > kHeavyFrameFloorLv ? frameAskLv : kHeavyFrameFloorLv;
+                            if (boostLv > activeFloor) activeFloor = boostLv;
+                            if (boostLv > holdFloor || now >= overBudgetUntilUs) holdFloor = boostLv;
+                            overBudgetUntilUs = addSat(now, kOverBudgetHoldUs);
+                            frameUrgent = true;
+                            vetoStepDown = true;
+                        }
+                    } else {
+                        videoOverStreak = 0u;
+                        if (videoCalm && highRefresh && (frame.over8 > 0u || sampleUs >= kTarget120Us)) {
+                            videoCalmSuppressed = true;
+                        }
+                        if (curLv > floorLevel) {
+                            // Predictive step-down hysteresis: keep curLv if dropping to curLv-1
+                            // would push this frame past downUs (eliminates L5<->L4<->L3 sawtooth).
+                            if (uint64_t(kLevelMhz[curLv]) * uint64_t(sampleUs) >
+                                uint64_t(kLevelMhz[curLv - 1u]) * uint64_t(downUs)) {
+                                vetoStepDown = true;
+                            }
+                        }
                     }
+                } else {
+                    videoOverStreak = 0u;
                 }
             } else {
-                // Only genuinely consecutive stalled polls count toward deaf backoff;
-                // a no-wait/healthy poll breaks any prior stall streak.
+                // Only genuinely consecutive stalled/over-budget polls count;
+                // a no-wait/healthy poll breaks any prior streak.
                 deafStreak = 0u;
+                videoOverStreak = 0u;
             }
 
             if (!deafActive && overBudgetUntilUs && now < overBudgetUntilUs) {
@@ -461,10 +550,21 @@ struct Policy {
                               (curLv == 5 && busyPct < 32) ||
                               (curLv == 4 && busyPct < 24) ||
                               (curLv == 3 && busyPct < 18) ||
-                              (curLv == 2 && busyPct < 12 && !input);
+                              (curLv == 2 && busyPct < 12 && !(input && inputBoosts));
         const bool low = wouldLow && !vetoStepDown;
         if (wouldLow && vetoStepDown) frameBoosted = true;
-        lowSamples = low ? lowSamples + 1 : 0;
+        if (low) {
+            ++lowSamples;
+        } else if (videoCalm && !frameUrgent) {
+            // Under calm video playback, decay lowSamples by 1 on non-urgent
+            // ticks instead of zeroing so 1-3 Hz UI redraws cannot trap elevated OPPs.
+            if (lowSamples > 0u) {
+                --lowSamples;
+                videoCalmSuppressed = true;
+            }
+        } else {
+            lowSamples = 0u;
+        }
         if (lowSamples >= 3) {
             lowSamples = 0;
             if (curLv <= 2) {
@@ -477,6 +577,7 @@ struct Policy {
             if (frameUrgent && activeFloor > curLv) {
                 const unsigned target = activeFloor > cap ? cap : activeFloor;
                 if (target > curLv) {
+                    lowSamples = 0u;
                     settledLow = false;
                     frameBoosted = true;
                     return {target, activeFloor > cap ? Warm : Demand};
@@ -487,10 +588,18 @@ struct Policy {
         unsigned want = curLv;
         Reason why = Hold;
         if (curLv == floorLevel) {
-            if (!settledLow || input) {
-                // Fresh wake from idle/quiet or explicit user input: instant boost.
+            const bool inputWakeBoost = input && inputBoosts;
+            if (videoCalm && busyPct < kVideoWakeBusyPct) {
+                // Under calm video playback, suppress cold-wake L1->L2 jumps for
+                // light (<20% busy) subtitle/scrubber/video composites.
+                if (!settledLow) videoCalmSuppressed = true;
+                settledLow = true;
+                want = floorLevel;
+                why = Hold;
+            } else if (!settledLow || inputWakeBoost) {
+                // Fresh wake from idle/quiet or explicit boostable user input: instant boost.
                 settledLow = false;
-                want = busyPct >= 60 ? 5u : ((busyPct >= 25 || (input && busyPct >= 15)) ? 4u : 2u);
+                want = busyPct >= 60 ? 5u : ((busyPct >= 25 || (inputWakeBoost && busyPct >= 15)) ? 4u : 2u);
                 why = Demand;
             } else if (busyPct >= 60) {
                 settledLow = false;
@@ -542,6 +651,7 @@ struct Policy {
             why = activeFloor > cap ? Warm : Demand;
             frameBoosted = true;
         }
+        if (want > curLv) lowSamples = 0u;
         if (want > cap) return {cap, Warm};
         return {want, why};
     }

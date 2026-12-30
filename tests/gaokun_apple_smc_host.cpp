@@ -84,9 +84,12 @@ static void testProtocolAndMeasuredSensors() {
     snap.extDeciC[kExtCpuSs]    = 405; // TC0P: 40.5 C (also highest -> TC0D: 40.5 C)
     snap.extDeciC[kExtNsp]      = 365; // TN0P: 36.5 C
     snap.extDeciC[kExtDram]     = 355; // Tm02: 35.5 C
-    snap.extDeciC[kExtPcieNvme] = 420; // TH0x: 42.0 C
+    snap.extDeciC[kExtPcieNvme] = 420; // TSENS3 PCIe0 (hw.gaokun.telemetry nvme=, NOT TH0x!)
     snap.extDeciC[kExtPcieWifi] = 390; // TW0P: 39.0 C
     snap.extDeciC[kExtSkin]     = 312; // Ts1P: 31.2 C
+    snap.nvmeSmartValid         = true;
+    snap.nvmeCompositeDeciC     = 430; // TH0x: 43.0 C (real NVMe SMART Composite)
+    snap.nvmeTempValidMask      = 1u;
     snap.gpuValid = true;
     snap.gpuPeakDeciC = 412; // TG0D: 41.2 C
     snap.gpuAvgDeciC  = 396;
@@ -198,7 +201,16 @@ static void testProtocolAndMeasuredSensors() {
     plan = readKey(kKeyTm02, snap);
     assert(out.result == kSmcSuccess && fabsf(decodeLeFloat(out.bytes) - 35.5f) < 0.01f);
     plan = readKey(kKeyTH0x, snap);
-    assert(out.result == kSmcSuccess && fabsf(decodeLeFloat(out.bytes) - 42.0f) < 0.01f);
+    assert(out.result == kSmcSuccess && fabsf(decodeLeFloat(out.bytes) - 43.0f) < 0.01f);
+    // TH0x must NEVER silently fall back to SoC TSENS3 PCIe0 when NVMe SMART is absent/stale!
+    SensorSnapshot noSmart = snap;
+    noSmart.nvmeSmartValid = false;
+    plan = readKey(kKeyTH0x, noSmart);
+    assert(plan.ioStatus == SmcIoStatus::Success && out.result == kSmcKeyNotFound);
+    SensorSnapshot badMask = snap;
+    badMask.nvmeTempValidMask = 0x02u; // bit0 (Composite) missing
+    plan = readKey(kKeyTH0x, badMask);
+    assert(plan.ioStatus == SmcIoStatus::Success && out.result == kSmcKeyNotFound);
     plan = readKey(kKeyTW0P, snap);
     assert(out.result == kSmcSuccess && fabsf(decodeLeFloat(out.bytes) - 39.0f) < 0.01f);
     plan = readKey(kKeyTm0P, snap);
@@ -367,6 +379,7 @@ static void testTelemetrySnapshotFormat() {
     assert(n > 0 && static_cast<size_t>(n) <= sizeof(buf));
     assert(static_cast<size_t>(n) == strlen(buf) + 1u);
     assert(strstr(buf, "v=1 mtpl_ok=0 mtpl=-1 cpu=-32768 ") != nullptr);
+    assert(strstr(buf, "nvme=-32768 ssd=-32768 ") != nullptr);
     assert(strstr(buf, "smc=31/0") != nullptr);
     // Confirm zero modeled rail power fields appear in hw.gaokun.telemetry.
     assert(strstr(buf, "psys=") == nullptr && strstr(buf, "pcpu=") == nullptr &&
@@ -414,9 +427,13 @@ static void testTelemetrySnapshotFormat() {
     maxSnap.pdValid = true;
     maxSnap.pdVoltageMv = 48000u;
     maxSnap.pdWatts = 240u;
+    maxSnap.nvmeSmartValid = true;
+    maxSnap.nvmeCompositeDeciC = -2147483647;
+    maxSnap.nvmeTempValidMask = 1u;
 
     n = formatTelemetrySnapshot(buf, sizeof(buf), maxSnap, UINT32_MAX);
     assert(n > 0 && static_cast<size_t>(n) <= sizeof(buf));
+    assert(strstr(buf, "ssd=-2147483647 ") != nullptr);
 }
 
 int main() {

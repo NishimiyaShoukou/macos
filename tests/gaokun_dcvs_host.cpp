@@ -246,20 +246,35 @@ int main() {
     assert(loadPct(*win.reference(wActive.us, true), wActive, pct, true) && pct >= 60);
     win.record(wActive, true);
     assert(win.prev.us == wBurst.us && win.cur.us == wActive.us);
-    // Guard aging: once prev + sleep would exceed maxDt (450 ms), disarm early wake.
+    // Guard aging: once prev + sleep would exceed maxDt (900 ms), disarm early wake.
+    // Also verify 200 ms quiet polling stays armed reliably and resolves +2 ms early wake via prev!
+    ReadingWindow quietWin{};
+    const Reading q0{{1920000, 1000000, 100000, 10, 10}, 100000};
+    const Reading q1{{5760000, 2000000, 200000, 10, 10}, 300000}; // +200 ms quiet poll
+    quietWin.record(q0, false);
+    quietWin.record(q1, false);
+    assert(quietWin.canEarlyWake(200000, false));
+    const Reading qWake{{5798400, 2010000, 210000, 10, 10}, 302000}; // +2 ms WakeSubmit
+    const Reading *qRef = quietWin.reference(qWake.us, false);
+    assert(qRef == &quietWin.prev && qWake.us - qRef->us == 202000);
+    assert(loadPct(*qRef, qWake, pct, false) && pct == 2);
+
     ReadingWindow aged{};
     aged.record({{960000, 1000000, 100000, 10, 10}, 100000}, true);
-    aged.record({{8640000, 9000000, 200000, 10, 12}, 500000}, true);
-    assert(aged.cur.us - aged.prev.us == 400000);
-    assert(aged.canEarlyWake(50000, true));
-    assert(!aged.canEarlyWake(51000, true));
+    aged.record({{16320000, 9000000, 200000, 10, 12}, 900000}, true);
+    assert(aged.cur.us - aged.prev.us == 800000);
+    assert(aged.canEarlyWake(100000, true));
+    assert(!aged.canEarlyWake(101000, true));
     aged.reset();
-    assert(!aged.canEarlyWake(50000, true) && aged.reference(600000, true) == nullptr);
+    assert(!aged.canEarlyWake(50000, true) && aged.reference(1000000, true) == nullptr);
     assert(pollIntervalMs(true, floorLevel, 0) == 50);
+    assert(pollIntervalMs(true, floorLevel, 0, true, true) == 200);
     assert(pollIntervalMs(true, 4, 0) == 36);
     assert(pollIntervalMs(true, 6, 3) == 200);
-    assert(pollIntervalMs(false, floorLevel, 0) == 25);
-    assert(pollIntervalMs(false, 4, 0) == 16);
+    assert(pollIntervalMs(false, floorLevel, 0) == 50);
+    assert(pollIntervalMs(false, floorLevel, 0, true, true) == 200);
+    assert(pollIntervalMs(false, 4, 0, false, true) == 36);
+    assert(pollIntervalMs(false, 4, 0, false, false) == 16);
 
     // Interactive focus-switch regressions:
     // 1. Explicit user input from floorLevel wakes to L4 at >=15% busy (L2 below 15%)
@@ -500,27 +515,70 @@ int main() {
         }
     }
 
-    // 4f. Human drag inputHold (380 ms L4 floor) + clean release back to L1.
+    // 4f. P0-B3 input floor trim:
+    //   (i) Default L1 (270 MHz): light cursor glide (input=true, 10% busy, 1.5 ms frame)
+    //       MUST NOT pin L4 (547 MHz) for 380 ms; settles to L1 and stays L1 while input continues,
+    //       while a real heavy frame (7.4 ms) STILL boosts immediately to L6 via FenceTracker!
+    //   (ii) Tuned L2 (410 MHz): brief 80 ms cold-wake hold, then decays cleanly to L1.
+    //   (iii) Tuned L4 (547 MHz): legacy 380 ms hold preserved for live A/B comparison.
     {
+        static_assert(kInteractiveFloorLv == floorLevel, "P0-B3 default input floor must be L1 (270 MHz)");
         Policy p{};
         uint64_t t = 100000ULL;
-        auto d0 = p.step(floorLevel, t, true, 10u, 255u, 460, true, true, {0u, 0u, 0u, 120u, true});
-        assert(d0.level == kInteractiveFloorLv && p.frameBoosted);
+        auto d0 = p.step(floorLevel, t, true, 10u, 255u, 460, true, true, {1u, 1500u, 0u, 120u, true});
+        assert(d0.level == 2u && !p.frameBoosted && p.inputHoldUntilUs == 0ULL);
         unsigned lv = d0.level;
-        // Hold L4 through light submits within 380 ms window
+        // 3 consecutive light cursor frames decay 2 -> 1 even with input=true, and stay at L1!
+        for (unsigned i = 1; i <= 10; ++i) {
+            t += 36000ULL;
+            auto d = p.step(lv, t, true, 10u, 255u, 460, true, true, {1u, 1500u, 0u, 120u, true});
+            lv = d.level;
+        }
+        assert(lv == floorLevel && p.settledLow);
+        // Real heavy drag/scroll frame immediately boosts L1 -> L6 via FenceTracker!
+        t += 36000ULL;
+        auto heavy = p.step(lv, t, true, 18u, 255u, 460, true, true, {1u, 7400u, 0u, 120u, true});
+        assert(heavy.level == 6u && heavy.reason == Demand && p.frameBoosted);
+
+        // Tuned L2 brief 80 ms hold (live A/B option)
+        Policy p2{};
+        p2.setInputFloorLevel(2u);
+        uint64_t t2 = 100000ULL;
+        auto b0 = p2.step(floorLevel, t2, true, 10u, 255u, 460, true, true, {0u, 0u, 0u, 120u, true});
+        assert(b0.level == 2u && p2.inputHoldUntilUs == t2 + kInputFloorHoldUs);
+        assert(kInputFloorHoldUs == 80000ULL);
+        unsigned lv2 = b0.level;
+        // Held within 80 ms (36 ms, 72 ms), decays cleanly to L1 once 80 ms expires!
+        for (unsigned i = 1; i <= 2; ++i) {
+            t2 += 36000ULL;
+            auto d = p2.step(lv2, t2, true, 10u, 255u, 460, true, false, {1u, 1500u, 0u, 120u, true});
+            assert(d.level == 2u);
+            lv2 = d.level;
+        }
+        for (unsigned i = 1; i <= 5; ++i) {
+            t2 += 36000ULL;
+            lv2 = p2.step(lv2, t2, true, 10u, 255u, 460, true, false, {1u, 1500u, 0u, 120u, true}).level;
+        }
+        assert(lv2 == floorLevel);
+
+        // Tuned L4 legacy 380 ms hold (live A/B baseline)
+        Policy p4{};
+        p4.setInputFloorLevel(4u);
+        uint64_t t4 = 100000ULL;
+        auto l0 = p4.step(floorLevel, t4, true, 10u, 255u, 460, true, true, {0u, 0u, 0u, 120u, true});
+        assert(l0.level == 4u && p4.frameBoosted && p4.inputHoldUntilUs == t4 + kLegacyInputFloorHoldUs);
+        unsigned lv4 = l0.level;
         for (unsigned i = 1; i <= 9; ++i) {
-            t += 36000ULL;
-            auto d = p.step(lv, t, true, 10u, 255u, 460, true, false, {1u, 1500u, 0u, 120u, true});
-            assert(d.level == kInteractiveFloorLv);
-            lv = d.level;
+            t4 += 36000ULL;
+            auto d = p4.step(lv4, t4, true, 10u, 255u, 460, true, false, {1u, 1500u, 0u, 120u, true});
+            assert(d.level == 4u);
+            lv4 = d.level;
         }
-        // After 380 ms expires with light 1.5 ms frames & 10% busy -> decays 4 -> 3 -> 2 -> 1
         for (unsigned i = 1; i <= 20; ++i) {
-            t += 36000ULL;
-            auto d = p.step(lv, t, true, 10u, 255u, 460, true, false, {1u, 1500u, 0u, 120u, true});
-            lv = d.level;
+            t4 += 36000ULL;
+            lv4 = p4.step(lv4, t4, true, 10u, 255u, 460, true, false, {1u, 1500u, 0u, 120u, true}).level;
         }
-        assert(lv == floorLevel);
+        assert(lv4 == floorLevel);
     }
 
     // 4g. 60 Hz mode: 8.5 ms frame with over8=1 MUST NOT trigger 120 Hz boost,
@@ -584,6 +642,58 @@ int main() {
         }
     }
 
+    // 4h-3. P0-B3 strengthened GiveUpNs=1s backoff:
+    //   (i) 120 Hz CPU-bound 9.0 ms deadline miss (< 12 ms legacy threshold, busy=6%) at L6
+    //       cleanly triggers 1.0 s deaf backoff on 8th consecutive poll and decays L6 -> L1/L2!
+    //   (ii) Same under LPM (softCap=L3): 8 consecutive CPU-bound polls at L3 trigger deaf
+    //        backoff and release L3 -> L1 instead of pinning L3 forever!
+    {
+        Policy p{};
+        unsigned lv = 6u;
+        uint64_t t = 100000ULL;
+        for (unsigned i = 1; i <= 7; ++i) {
+            t += 36000ULL;
+            auto d = p.step(lv, t, true, 6u, 255u, 470, true, false, {1u, 9000u, 1u, 120u, true});
+            assert(d.level == 6u && p.deafUntilUs == 0ULL);
+            lv = d.level;
+        }
+        t += 36000ULL;
+        lv = p.step(lv, t, true, 6u, 255u, 470, true, false, {1u, 9000u, 1u, 120u, true}).level;
+        assert(p.deafUntilUs == t + kDeafBackoffUs);
+        for (unsigned i = 1; i <= 15; ++i) {
+            t += 36000ULL;
+            lv = p.step(lv, t, true, 6u, 255u, 470, true, false, {1u, 9000u, 1u, 120u, true}).level;
+        }
+        assert(lv <= 2u);
+
+        Policy pLpm{};
+        unsigned lvLpm = kLowPowerMaxLevel;
+        uint64_t tLpm = 100000ULL;
+        for (unsigned i = 1; i <= 7; ++i) {
+            tLpm += 36000ULL;
+            auto d = clampDecisionForLowPower(
+                pLpm.step(lvLpm, tLpm, true, 6u, 255u, 470, true, false,
+                          {1u, 9000u, 1u, 120u, true}, kLowPowerMaxLevel),
+                true);
+            assert(d.level == kLowPowerMaxLevel && pLpm.deafUntilUs == 0ULL);
+            lvLpm = d.level;
+        }
+        tLpm += 36000ULL;
+        lvLpm = clampDecisionForLowPower(
+            pLpm.step(lvLpm, tLpm, true, 6u, 255u, 470, true, false,
+                      {1u, 9000u, 1u, 120u, true}, kLowPowerMaxLevel),
+            true).level;
+        assert(pLpm.deafUntilUs == tLpm + kDeafBackoffUs);
+        for (unsigned i = 1; i <= 10; ++i) {
+            tLpm += 36000ULL;
+            lvLpm = clampDecisionForLowPower(
+                pLpm.step(lvLpm, tLpm, true, 6u, 255u, 470, true, false,
+                          {1u, 9000u, 1u, 120u, true}, kLowPowerMaxLevel),
+                true).level;
+        }
+        assert(lvLpm == floorLevel);
+    }
+
     // 4i. Thermal wall ABSOLUTE priority over frame-budget + inputHold!
     {
         Policy p{};
@@ -611,6 +721,9 @@ int main() {
         assert(r.level == 2u && !off.frameBoosted && off.lastFrameUs == 0u);
         // Out-of-range level and UINT64_MAX timestamp saturation safety.
         Policy sat{};
+        auto s0 = sat.step(0u, UINT64_MAX - 10ULL, true, 20u, 255u, 460, true, true, {1u, 9000u, 1u, 120u, true});
+        assert(s0.level == 6u && sat.overBudgetUntilUs == UINT64_MAX && sat.inputHoldUntilUs == 0ULL);
+        sat.setInputFloorLevel(4u);
         auto s1 = sat.step(0u, UINT64_MAX - 10ULL, true, 20u, 255u, 460, true, true, {1u, 9000u, 1u, 120u, true});
         assert(s1.level == 6u && sat.overBudgetUntilUs == UINT64_MAX && sat.inputHoldUntilUs == UINT64_MAX);
         auto s2 = sat.step(99u, UINT64_MAX, true, 20u, 255u, 460, true, false, {1u, 9000u, 1u, 120u, true});
@@ -686,5 +799,217 @@ int main() {
         assert(quieted.level == floorLevel && quieted.reason == Quiet);
     }
 
-    std::puts("PASS A690 DCVS counters, switch retirement, thermal limits, frame-budget solver and LPM cap");
+    // 6. Video-playback GPU DCVS UI-redraw immunity (`videoActive == true`):
+    //    6a. 10 s calm 120 Hz video + 1-3 Hz subtitle/scrubber composites (busy 5..18%,
+    //        6.5..10.5 ms waits with over8=1, plus isolated 1-poll 13.5 ms redraws):
+    //        must stay strictly at L1 (270 MHz) with 0 spikes, whereas videoActive=false
+    //        on the identical trace spikes to L6 (bit-for-bit unchanged!).
+    {
+        Policy vid{}, novid{};
+        unsigned lvVid = floorLevel, lvNoVid = floorLevel;
+        unsigned vidSuppressed = 0u, noVidSpikes = 0u;
+        uint64_t t = 100000ULL;
+        for (unsigned i = 1u; i <= 280u; ++i) {
+            // Mix steady 36 ms video cadence and occasional >idleUs (400 ms) sparse subtitle gaps.
+            t += (i % 40u == 0u) ? 400000ULL : 36000ULL;
+            if (i % 40u == 0u) {
+                auto qv = vid.step(lvVid, t - 40000ULL, false, 0u, 255u, 460, true, false, {0u, 0u, 0u, 120u, true}, kMaxLevel, true);
+                auto qn = novid.step(lvNoVid, t - 40000ULL, false, 0u, 255u, 460, true, false, {0u, 0u, 0u, 120u, true}, kMaxLevel, false);
+                lvVid = qv.level;
+                lvNoVid = qn.level;
+            }
+            const bool isolatedHeavy = (i % 25u == 10u); // isolated 1-poll 13.5 ms subtitle fade
+            const uint32_t waitUs = isolatedHeavy ? 13500u : ((i % 7u == 0u) ? 9200u : 6800u);
+            const unsigned busy = isolatedHeavy ? 16u : (5u + (i % 13u));
+            const FrameSample fs{1u, waitUs, waitUs >= 8000u ? 1u : 0u, 120u, true};
+
+            auto dv = vid.step(lvVid, t, true, busy, 255u, 460, true, false, fs, kMaxLevel, true);
+            assert(dv.level == floorLevel);
+            if (vid.videoCalmSuppressed) ++vidSuppressed;
+            lvVid = dv.level;
+
+            auto dn = novid.step(lvNoVid, t, true, busy, 255u, 460, true, false, fs, kMaxLevel, false);
+            if (dn.level >= 5u) ++noVidSpikes;
+            lvNoVid = dn.level;
+        }
+        assert(lvVid == floorLevel && vidSuppressed > 20u);
+        assert(noVidSpikes > 100u);
+    }
+
+    //    6b. lowSamples decay-by-1 under videoCalm: periodic 1-poll non-urgent UI ticks
+    //        above tier low threshold cannot trap elevated OPPs at L5..L2, whereas
+    //        videoActive=false keeps exact 3-consecutive-low reset semantics.
+    {
+        Policy vid{}, novid{};
+        unsigned lvVid = 5u, lvNoVid = 5u;
+        uint64_t t = 100000ULL;
+        for (unsigned i = 1u; i <= 45u; ++i) {
+            t += 36000ULL;
+            // 2 low polls (8% busy) followed by 1 non-urgent UI redraw (35% busy at L5 -> >32%!).
+            // Note 35% is below L5's 52% promote threshold and below 40% at L3/L2.
+            const bool uiTick = (i % 3u == 0u);
+            const unsigned busy = uiTick ? 35u : 8u;
+            const FrameSample fs{1u, 3000u, 0u, 120u, true};
+            // On L2/L3 use 19% for uiTick (above L2 12% & L3 18%, below L2 28% / L3 40% promote).
+            const unsigned vidBusy = (lvVid <= 3u && uiTick) ? 19u : busy;
+            lvVid = vid.step(lvVid, t, true, vidBusy, 255u, 460, true, false, fs, kMaxLevel, true).level;
+            lvNoVid = novid.step(lvNoVid, t, true, busy, 255u, 460, true, false, fs, kMaxLevel, false).level;
+        }
+        assert(lvVid == floorLevel);
+        assert(lvNoVid == 5u); // non-video 3-consecutive-low contract bit-for-bit preserved!
+    }
+
+    //    6c. User input breaks videoCalm immediately for kVideoInputGraceUs (1.0 s),
+    //        restoring full 120 Hz boost, then smoothly re-engaging videoCalm after 1.0 s.
+    {
+        Policy p{};
+        uint64_t t = 200000ULL;
+        const FrameSample frame8ms{1u, 8500u, 1u, 120u, true};
+        // Calm video stays at L1 on 8.5 ms frame.
+        auto calm = p.step(floorLevel, t, true, 10u, 255u, 460, true, false, frame8ms, kMaxLevel, true);
+        assert(calm.level == floorLevel && p.videoCalmSuppressed);
+        // Touch/mouse click arrives -> instant 120 Hz boost to L6!
+        t += 36000ULL;
+        auto onIn = p.step(floorLevel, t, true, 10u, 255u, 460, true, true, frame8ms, kMaxLevel, true);
+        assert(onIn.level == 6u && p.frameBoosted && !p.videoCalmSuppressed);
+        // 500 ms later (input=false, still within 1.0 s grace window, even after Quiet):
+        // delayed window animation still gets full 120 Hz boost!
+        t += 400000ULL;
+        auto q = p.step(onIn.level, t, false, 0u, 255u, 460, true, false, {0u, 0u, 0u, 120u, true}, kMaxLevel, true);
+        assert(q.level == floorLevel && q.reason == Quiet);
+        t += 100000ULL; // +500 ms from input (< 1.0 s)
+        auto anim = p.step(floorLevel, t, true, 10u, 255u, 460, true, false, frame8ms, kMaxLevel, true);
+        assert(anim.level == 6u && p.frameBoosted);
+        // After 1.0 s grace expires (t > lastInputUs + kVideoInputGraceUs), videoCalm re-engages!
+        t += kVideoInputGraceUs;
+        auto q2 = p.step(anim.level, t, false, 0u, 255u, 460, true, false, {0u, 0u, 0u, 120u, true}, kMaxLevel, true);
+        assert(q2.level == floorLevel && q2.reason == Quiet);
+        t += 36000ULL;
+        auto backCalm = p.step(floorLevel, t, true, 10u, 255u, 460, true, false, frame8ms, kMaxLevel, true);
+        assert(backCalm.level == floorLevel && p.videoCalmSuppressed);
+    }
+
+    //    6d. Genuine sustained heavy load or high busyPct STILL boosts during calm video,
+    //        and upward promotion clears stale lowSamples; thermal/LPM walls stay authoritative.
+    {
+        // (i) 2 consecutive >= 11.2 ms polls at low busy: poll 1 suppressed, poll 2 -> L5!
+        Policy p5{};
+        uint64_t t = 100000ULL;
+        auto s1 = p5.step(floorLevel, t, true, 14u, 255u, 460, true, false, {1u, 12500u, 1u, 120u, true}, kMaxLevel, true);
+        assert(s1.level == floorLevel && p5.videoCalmSuppressed && p5.videoOverStreak == 1u);
+        t += 36000ULL;
+        auto s2 = p5.step(floorLevel, t, true, 14u, 255u, 460, true, false, {1u, 12500u, 1u, 120u, true}, kMaxLevel, true);
+        assert(s2.level == 5u && p5.frameBoosted);
+
+        // (ii) 2 consecutive >= 14.4 ms polls at low busy: poll 1 suppressed, poll 2 -> L6!
+        Policy p6{};
+        auto o1 = p6.step(floorLevel, 100000ULL, true, 14u, 255u, 460, true, false, {1u, 15000u, 1u, 120u, true}, kMaxLevel, true);
+        assert(o1.level == floorLevel && p6.videoCalmSuppressed);
+        auto o2 = p6.step(floorLevel, 136000ULL, true, 14u, 255u, 460, true, false, {1u, 15000u, 1u, 120u, true}, kMaxLevel, true);
+        assert(o2.level == 6u && p6.frameBoosted);
+
+        // (iii) High busy (>= 50%) bypasses 2-poll confirm for instant 1-poll boost!
+        Policy pHi{};
+        auto hi = pHi.step(floorLevel, 100000ULL, true, 55u, 255u, 460, true, false, {1u, 12500u, 1u, 120u, true}, kMaxLevel, true);
+        assert(hi.level == 5u && pHi.frameBoosted && pHi.videoOverStreak == 0u);
+
+        // (iv) Real busy >= 25% at L1 wakes L1 -> L4 immediately even under calm video!
+        Policy pMed{};
+        auto med = pMed.step(floorLevel, 100000ULL, true, 25u, 255u, 460, true, false, {1u, 4000u, 0u, 120u, true}, kMaxLevel, true);
+        assert(med.level == 4u && !pMed.videoCalmSuppressed);
+
+        // (v) Upward promotion resets stale lowSamples (never carries credit to higher OPP).
+        Policy pClr{};
+        assert(pClr.step(2u, 100000ULL, true, 5u, 255u, 460, true, false, {1u, 2000u, 0u, 120u, true}, kMaxLevel, true).level == 2u);
+        assert(pClr.step(2u, 136000ULL, true, 5u, 255u, 460, true, false, {1u, 2000u, 0u, 120u, true}, kMaxLevel, true).level == 2u);
+        assert(pClr.lowSamples == 2u);
+        auto up = pClr.step(2u, 172000ULL, true, 45u, 255u, 460, true, false, {1u, 2000u, 0u, 120u, true}, kMaxLevel, true);
+        assert(up.level == 4u && pClr.lowSamples == 0u);
+
+        // (vi) Thermal hot clears lastInputUs & videoOverStreak; LPM caps confirmed boost to L3.
+        Policy pTh{};
+        (void)pTh.step(floorLevel, 100000ULL, true, 10u, 255u, 460, true, true, {1u, 8500u, 1u, 120u, true}, kMaxLevel, true);
+        assert(pTh.lastInputUs == 100000ULL);
+        auto cooled = pTh.step(6u, 136000ULL, true, 10u, 255u, hot, true, true, {1u, 15000u, 1u, 120u, true}, kMaxLevel, true);
+        assert(cooled.level == floorLevel && cooled.reason == Cooling && pTh.lastInputUs == 0ULL && pTh.videoOverStreak == 0u);
+        auto lpmCap = clampDecisionForLowPower(
+            p6.step(floorLevel, 172000ULL, true, 55u, 255u, 460, true, false, {1u, 15000u, 1u, 120u, true}, kLowPowerMaxLevel, true),
+            true);
+        assert(lpmCap.level == kLowPowerMaxLevel);
+    }
+
+    //    6e. videoCalmActive lifecycle & real causal-order WakeInput -> WakeSubmit transition:
+    //        - On hardware, HID input arrives BEFORE WindowServer submits the gesture's first GPU frame.
+    //        - When input breaks calm video on a submitted=false poll, videoCalmActive clears to false
+    //          AND calm-video-latched settledLow clears to false so GaokunDcvs.inc disarms WakeInput
+    //          (zero 120-240 Hz HID wake storms) and arms WakeSubmit for the GPU frame 2-3 ms later.
+    //        - Non-video settledLow behavior remains bit-for-bit unchanged (prevVideoCalm == false).
+    {
+        Policy p{};
+        uint64_t t = 200000ULL;
+        const FrameSample frame8ms{1u, 8500u, 1u, 120u, true};
+        const FrameSample light1ms{1u, 1500u, 0u, 120u, true};
+        // Enter calm video at L1: both videoCalmActive and settledLow latch true.
+        auto calm = p.step(floorLevel, t, true, 10u, 255u, 460, true, false, frame8ms, kMaxLevel, true);
+        assert(calm.level == floorLevel && p.videoCalmActive && p.settledLow && p.videoCalmSuppressed);
+
+        // Touch IRQ fires 5 ms later BEFORE WindowServer submits (input=true, submitted=false):
+        t += 5000ULL;
+        auto onTouch = p.step(floorLevel, t, false, 10u, 255u, 460, true, true, {0u, 0u, 0u, 120u, true}, kMaxLevel, true);
+        assert(onTouch.level == floorLevel && onTouch.reason == Hold);
+        assert(!p.videoCalmActive && !p.settledLow); // WakeInput disarmed, WakeSubmit armed!
+
+        // 3 ms later, WindowServer submits the gesture's first frame (even a light 1.5 ms frame, input=false):
+        // because settledLow was cleared, it immediately wakes L1 -> L2!
+        t += 3000ULL;
+        auto firstLight = p.step(floorLevel, t, true, 10u, 255u, 460, true, false, light1ms, kMaxLevel, true);
+        assert(firstLight.level == 2u && firstLight.reason == Demand && !p.videoCalmActive);
+
+        // Repeat with a heavy 8.5 ms first gesture frame -> immediate L1 -> L6 boost!
+        Policy pHeavy{};
+        t = 200000ULL;
+        assert(pHeavy.step(floorLevel, t, true, 10u, 255u, 460, true, false, frame8ms, kMaxLevel, true).level == floorLevel);
+        assert(pHeavy.videoCalmActive && pHeavy.settledLow);
+        t += 5000ULL;
+        assert(pHeavy.step(floorLevel, t, false, 10u, 255u, 460, true, true, {0u, 0u, 0u, 120u, true}, kMaxLevel, true).level == floorLevel);
+        assert(!pHeavy.videoCalmActive && !pHeavy.settledLow);
+        t += 3000ULL;
+        auto firstHeavy = pHeavy.step(floorLevel, t, true, 10u, 255u, 460, true, false, frame8ms, kMaxLevel, true);
+        assert(firstHeavy.level == 6u && firstHeavy.reason == Demand && pHeavy.frameBoosted && !pHeavy.videoCalmActive);
+
+        // Verify videoCalmActive clears on Warm, Quiet, Cooling, Invalid, and !videoActive.
+        Policy pClear{};
+        assert(pClear.step(2u, 200000ULL, true, 15u, 255u, 460, true, false, light1ms, kMaxLevel, true).level == 2u);
+        assert(pClear.videoCalmActive);
+        assert(pClear.step(5u, 236000ULL, true, 15u, 255u, warm, true, false, light1ms, kMaxLevel, true).reason == Warm);
+        assert(!pClear.videoCalmActive);
+        assert(pClear.step(floorLevel, 272000ULL, true, 10u, 255u, 460, true, false, frame8ms, kMaxLevel, true).level == floorLevel);
+        assert(pClear.videoCalmActive);
+        assert(pClear.step(floorLevel, 272000ULL + idleUs, false, 0u, 255u, 460, true, false, {0u, 0u, 0u, 120u, true}, kMaxLevel, true).reason == Quiet);
+        assert(!pClear.videoCalmActive);
+        assert(pClear.step(floorLevel, 700000ULL, true, 10u, 255u, 460, true, false, frame8ms, kMaxLevel, true).level == floorLevel);
+        assert(pClear.videoCalmActive);
+        assert(pClear.step(floorLevel, 736000ULL, true, 10u, 255u, hot, true, false, frame8ms, kMaxLevel, true).reason == Cooling);
+        assert(!pClear.videoCalmActive);
+        Policy pInv{};
+        assert(pInv.step(floorLevel, 200000ULL, true, 10u, 255u, 460, true, false, frame8ms, kMaxLevel, true).level == floorLevel);
+        assert(pInv.videoCalmActive);
+        assert(pInv.step(floorLevel, 236000ULL, true, 10u, 255u, 460, false, false, frame8ms, kMaxLevel, true).reason == Invalid);
+        assert(!pInv.videoCalmActive);
+        Policy pOff{};
+        assert(pOff.step(floorLevel, 200000ULL, true, 10u, 255u, 460, true, false, frame8ms, kMaxLevel, true).level == floorLevel);
+        assert(pOff.videoCalmActive);
+        assert(pOff.step(floorLevel, 236000ULL, true, 10u, 255u, 460, true, false, light1ms, kMaxLevel, false).level == floorLevel);
+        assert(!pOff.videoCalmActive);
+
+        // Non-video invariance: when videoActive=false and settledLow=true (inlv=1 light glide),
+        // an input=true, submitted=false poll leaves settledLow untouched (prevVideoCalm == false).
+        Policy pNoVid{};
+        pNoVid.lastDemand = 200000ULL;
+        pNoVid.settledLow = true;
+        auto nv = pNoVid.step(floorLevel, 205000ULL, false, 10u, 255u, 460, true, true, {0u, 0u, 0u, 120u, true}, kMaxLevel, false);
+        assert(nv.level == floorLevel && nv.reason == Hold && pNoVid.settledLow && !pNoVid.videoCalmActive);
+    }
+
+    std::puts("PASS A690 DCVS counters, switch retirement, thermal limits, frame-budget solver, video-calm and LPM cap");
 }

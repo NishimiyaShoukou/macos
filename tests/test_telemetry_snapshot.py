@@ -313,6 +313,7 @@ class TelemetrySnapshotTest(unittest.TestCase):
 #include <mach/host_info.h>
 #include <mach/kmod.h>
 #include "GaokunAppleSmcProto.h"
+#include "GaokunEcBus.h"
 #include "GaokunTouchStats.h"
 
 GaokunTouchStats gTouch{};
@@ -329,6 +330,7 @@ unsigned gaokun_gpuss_temperature(int *peak);
 unsigned gaokun_gpuss_temperature_cached(int *peakDeciC, int *avgDeciC);
 int  gaokun_cpu8_online(void) { return 1; }
 void gaokun_dcvs_notify_input(void) {}
+void gaokun_dcvs_set_panel_off(bool) {}
 void gaokun_touch_stats(uint64_t *, uint64_t *, uint64_t *, uint64_t *) {}
 host_t mock_host_self(void) { return nullptr; }
 int mock_host_statistics(host_t, host_flavor_t, host_info_t, mach_msg_type_number_t *) { return -1; }
@@ -337,7 +339,26 @@ int mock_host_statistics(host_t, host_flavor_t, host_info_t, mach_msg_type_numbe
 static uint32_t gMockMtpl = UINT32_MAX;
 extern "C" uint32_t gaokun_thermal_pressure_level(void) { return gMockMtpl; }
 
+static bool gMockSmartValid = false;
+static int gMockSmartComp = -32768;
+static uint8_t gMockSmartMask = 0u;
+extern "C" bool gaokun_nvme_smart_telemetry(
+    int *compositeDeciC, int *sensor1DeciC, int *sensor2DeciC,
+    uint8_t *tempValidMask, uint8_t *percentUsed, uint8_t *availSpare,
+    uint8_t *criticalWarning) {
+    if (compositeDeciC) *compositeDeciC = gMockSmartValid ? gMockSmartComp : -32768;
+    if (sensor1DeciC) *sensor1DeciC = -32768;
+    if (sensor2DeciC) *sensor2DeciC = -32768;
+    if (tempValidMask) *tempValidMask = gMockSmartValid ? gMockSmartMask : 0u;
+    if (percentUsed) *percentUsed = 0u;
+    if (availSpare) *availSpare = 100u;
+    if (criticalWarning) *criticalWarning = 0u;
+    return gMockSmartValid;
+}
+
+static uint64_t gNowMs = 0ULL;
 static bool gMockBatValid = false;
+static uint64_t gMockBatUpdatedMs = 0ULL;
 static unsigned gMockBatMv = 0u;
 static int gMockBatMa = 0;
 static bool gMockBatAc = false;
@@ -345,7 +366,8 @@ static bool gMockBatChg = false;
 extern "C" bool gaokun_ec_battery_telemetry(
     int *tempDeciC, bool *tempValid, unsigned *voltageMv, int *currentMa,
     unsigned *percent, bool *acOnline, bool *charging) {
-    if (!gMockBatValid) return false;
+    if (!gaokun_ec::isBatteryTelemetryFresh(gMockBatValid, gMockBatUpdatedMs, gNowMs))
+        return false;
     if (tempDeciC) *tempDeciC = 320;
     if (tempValid) *tempValid = true;
     if (voltageMv) *voltageMv = gMockBatMv;
@@ -356,7 +378,6 @@ extern "C" bool gaokun_ec_battery_telemetry(
     return true;
 }
 
-static uint64_t gNowMs = 0ULL;
 uint64_t mach_absolute_time(void) { return gNowMs * 1000000ULL; }
 task_t current_task(void) { return reinterpret_cast<task_t>(0x1001); }
 bool PE_parse_boot_argn(const char *, void *, int) { return false; }
@@ -421,10 +442,24 @@ int main() {
     char snap[512]{};
     assert(readSmcKey(uc, gaokun_smc::kKeyTG0D, bytes) == gaokun_smc::kSmcKeyNotFound);
     assert(readSmcKey(uc, gaokun_smc::fourcc('T','g','0','5'), bytes) == gaokun_smc::kSmcKeyNotFound);
+    assert(readSmcKey(uc, gaokun_smc::kKeyTH0x, bytes) == gaokun_smc::kSmcKeyNotFound);
     assert(gaokun_telemetry_read(snap, sizeof(snap)) > 0);
     assert(strstr(snap, "mtpl_ok=0 mtpl=-1 ") != nullptr);
     assert(strstr(snap, "gpu=-32768 ") != nullptr);
+    assert(strstr(snap, "ssd=-32768 ") != nullptr);
     assert(gMapCalls == 0u && gMmioReads == 0u);
+
+    // 1b. Real NVMe SMART telemetry surfaces on TH0x + hw.gaokun.telemetry ssd= with ZERO MMIO.
+    gMockSmartValid = true;
+    gMockSmartComp = 410;
+    gMockSmartMask = 1u;
+    assert(readSmcKey(uc, gaokun_smc::kKeyTH0x, bytes) == gaokun_smc::kSmcSuccess);
+    assert(fabsf(decodeFltLe(bytes) - 41.0f) < 0.01f);
+    assert(gaokun_telemetry_read(snap, sizeof(snap)) > 0);
+    assert(strstr(snap, "ssd=410 ") != nullptr);
+    assert(gMapCalls == 0u && gMmioReads == 0u);
+    gMockSmartValid = false;
+    assert(readSmcKey(uc, gaokun_smc::kKeyTH0x, bytes) == gaokun_smc::kSmcKeyNotFound);
 
     // 2. Valid GPU poll at t=0ms (zero-clock safe; 1 channel @ 58.0C, 7 @ 50.0C -> peak=580, avg=510).
     setGpuRegs(true, 580, 500);
@@ -487,6 +522,7 @@ int main() {
     assert(readSmcKey(uc, gaokun_smc::kKeyIBAC, bytes) == gaokun_smc::kSmcKeyNotFound);
     // Pure battery discharge -> PSTR = |V*I| W, IBAC = negative A.
     gMockBatValid = true;
+    gMockBatUpdatedMs = gNowMs;
     gMockBatMv = 8200u;
     gMockBatMa = -1500;
     gMockBatAc = false;
@@ -510,7 +546,23 @@ int main() {
     assert(readSmcKey(uc, gaokun_smc::kKeyPSTR, bytes) == gaokun_smc::kSmcKeyNotFound);
     assert(readSmcKey(uc, gaokun_smc::kKeyIBAC, bytes) == gaokun_smc::kSmcSuccess);
     assert(fabsf(decodeFltLe(bytes) - 0.0f) < 0.001f);
+
+    // 7. EC battery producer-stall TTL expiry (30 s): valid at +30000 ms, 0x84 at +30001 ms!
+    gMockBatAc = false;
+    gMockBatMa = -1500;
+    gMockBatUpdatedMs = gNowMs;
+    gNowMs = gMockBatUpdatedMs + gaokun_ec::kBatteryTelemetryMaxAgeMs;
+    assert(readSmcKey(uc, gaokun_smc::kKeyTB1T, bytes) == gaokun_smc::kSmcSuccess);
+    assert(readSmcKey(uc, gaokun_smc::kKeyVB0R, bytes) == gaokun_smc::kSmcSuccess);
+    assert(readSmcKey(uc, gaokun_smc::kKeyPSTR, bytes) == gaokun_smc::kSmcSuccess);
+    gNowMs = gMockBatUpdatedMs + gaokun_ec::kBatteryTelemetryMaxAgeMs + 1ULL;
+    assert(readSmcKey(uc, gaokun_smc::kKeyTB1T, bytes) == gaokun_smc::kSmcKeyNotFound);
+    assert(readSmcKey(uc, gaokun_smc::kKeyVB0R, bytes) == gaokun_smc::kSmcKeyNotFound);
+    assert(readSmcKey(uc, gaokun_smc::kKeyIBAC, bytes) == gaokun_smc::kSmcKeyNotFound);
+    assert(readSmcKey(uc, gaokun_smc::kKeyPSTR, bytes) == gaokun_smc::kSmcKeyNotFound);
+    assert(readSmcKey(uc, gaokun_smc::kKeyPPBR, bytes) == gaokun_smc::kSmcKeyNotFound);
     assert(gaokun_telemetry_read(snap, sizeof(snap)) > 0);
+    assert(strstr(snap, "bat=0 ") != nullptr);
     assert(strstr(snap, "smc=31/0") != nullptr);
 
     uc->release();

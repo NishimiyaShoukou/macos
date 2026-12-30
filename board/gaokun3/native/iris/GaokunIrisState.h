@@ -23,5 +23,9 @@ struct gk_gen1_state {
     uint64_t rate_window_ms;
     uint32_t queued_frames, queued_bytes, queued_peak_bytes;
     uint32_t measured_fps, measured_bps, measured_peak_bytes;
+#ifdef GK3_IRIS_AVC
+    uint32_t encRaw,encCapacity,arpAddress;
+    bool arp,encFlushed;
+#endif
     bool loaded, streaming, closing, flushing, changing, order_selected, configured, seeking, rate_measured;
 };

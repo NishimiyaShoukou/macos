@@ -716,6 +716,13 @@ static unsigned gStep = 0u;
 static std::vector<unsigned> gHfiLevels;
 static bool gTestingRollback = false;
 static bool gTestingEarlyLpm = false;
+static bool gTestingIfpcOn = false;
+static unsigned gIfpcIdleTicks = 0u;
+static unsigned gIfpcPanelOffTicks = 0u;
+static unsigned gAccessibleGxCalls = 0u;
+static unsigned gAccessibleCxOnlyCalls = 0u;
+static unsigned gReadCpCalls = 0u;
+static unsigned gReadCxOnlyCalls = 0u;
 
 static uint64_t mach_absolute_time(void) { return gNowUs * 1000ULL; }
 static void absolutetime_to_nanoseconds(uint64_t t, uint64_t *ns) { *ns = t; }
@@ -732,7 +739,7 @@ struct A690GmuStartup { bool completed = true; };
 struct A690GmuDevice { bool poisoned = false; A690GmuHfi hfi{}; A690GmuStartup startup{}; };
 struct GxState { bool gx_on = true; uint32_t vote_status = 0, vote_error = 0; };
 struct HfiGpuEntry { uint64_t hz = 0; };
-struct HfiTable { unsigned gpu_count = 9; HfiGpuEntry gpu[9]{}; };
+struct HfiTable { unsigned gpu_count = 9; unsigned bandwidth_count = 1; HfiGpuEntry gpu[9]{}; uint32_t ddr_data[16][8]{}; };
 struct Device { A690GmuDevice gmu{}; GxState gx{}; HfiTable hfi{}; };
 struct Rsc {};
 struct Platform { Device *device = nullptr; Rsc rsc{}; unsigned io[8]{}; };
@@ -750,13 +757,23 @@ static int AdrenoHfiExchange(A690GmuHfi *, unsigned cmd, const uint32_t *req, si
 
 extern "C" {
 uint32_t gk_display_submit = 1u;
+bool gaokun_ifpc_active(void) { return gTestingIfpcOn; }
+void gaokun_ifpc_idle_tick(bool panelOff) {
+    ++gIfpcIdleTicks;
+    if (panelOff) ++gIfpcPanelOffTicks;
+}
+uint32_t gaokun_ifpc_sleep_cap_ms(bool) { return 0u; }
 }
 namespace gaokun {
 static bool dcvsBudget(const Rsc &, const Device &, unsigned lv) { return lv >= 1u && lv <= 6u; }
 static void publishPerfStats(unsigned, bool, unsigned, uint64_t, bool) {}
 static unsigned gaokun_runtime_hz(void) { return 120u; }
 namespace telemetry {
-static bool accessible(const Platform &) { return true; }
+static bool accessible(const Platform &, bool needGx = true) {
+    if (needGx) ++gAccessibleGxCalls;
+    else ++gAccessibleCxOnlyCalls;
+    return true;
+}
 static bool word(unsigned, unsigned off, uint32_t &out) {
     if (off == 0x5000) { out = 0u; return true; }
     if (off == 0x5180) { out = 1u; return true; }
@@ -772,7 +789,9 @@ static uint64_t gLastReadUs = 0ULL;
 
 #include "GaokunDcvs.h"
 namespace gaokun::telemetry {
-static unsigned readCounters(const Platform &, Counters &c, bool) {
+static unsigned readCounters(const Platform &, Counters &c, bool includeCP) {
+    if (includeCP) ++gReadCpCalls;
+    else ++gReadCxOnlyCalls;
     const uint64_t dt = gLastReadUs ? (gNowUs - gLastReadUs) : 36000ULL;
     gLastReadUs = gNowUs;
     const uint64_t ticks = dt * 192ULL / 10ULL;
@@ -828,6 +847,24 @@ wait_result_t thread_block(thread_continue_t) {
         const auto s = readDcvs();
         assert(s.find("ack=3 ") != std::string::npos);
         assert(s.find("lpm=1") != std::string::npos);
+        gaokun::dcvs::put(gaokun::dcvs::st.stop, 1u);
+        return THREAD_AWAKENED;
+    }
+    if (gTestingIfpcOn) {
+        if (gStep <= 3u) { gNowUs += 25000ULL; return THREAD_TIMED_OUT; }
+        if (gStep == 4u) {
+            // Verify CX-only telemetry & send(), plus idle tick invocation; then wake on panel-off!
+            assert(gAccessibleGxCalls == 0u && gAccessibleCxOnlyCalls > 0u);
+            assert(gReadCpCalls == 0u && gReadCxOnlyCalls > 0u);
+            assert(gIfpcIdleTicks >= 4u && gIfpcPanelOffTicks == 0u);
+            const unsigned wakesBefore = gWakeupCalls;
+            gNowUs += 5000ULL;
+            gaokun_dcvs_set_panel_off(true);
+            assert(gWakeupCalls == wakesBefore + 1u); // WakePanel fired!
+            return THREAD_AWAKENED;
+        }
+        assert(gIfpcPanelOffTicks >= 1u);
+        assert(gaokun::dcvs::get(gaokun::dcvs::st.bad) == 0u);
         gaokun::dcvs::put(gaokun::dcvs::st.stop, 1u);
         return THREAD_AWAKENED;
     }
@@ -917,15 +954,27 @@ int main(int argc, char **argv) {
     } else if (argc > 1 && !strcmp(argv[1], "--early-lpm")) {
         gTestingEarlyLpm = true;
         gaokun_dcvs_set_low_power(true); // LPM toggled before DCVS thread starts
+    } else if (argc > 1 && !strcmp(argv[1], "--ifpc")) {
+        gTestingIfpcOn = true;
     }
     try { gaokun::dcvs::run(&plat, 0); } catch (const StopDcvs &) {}
     assert(gaokun::dcvs::get(gaokun::dcvs::st.error) == 0u);
-    if (gTestingRollback)
-        puts("PASS GaokunDcvs.inc gk-lpm-gpu=0 rollback ignores LPM (ASan/UBSan)");
-    else if (gTestingEarlyLpm)
-        puts("PASS GaokunDcvs.inc pre-start LPM caps at L3 from poll 1 (ASan/UBSan)");
-    else
-        puts("PASS GaokunDcvs.inc WakeLpm L6->L3 clamp + 0-bad ReadingWindow + 65C Cooling + L3->L6 restore (ASan/UBSan)");
+    if (gTestingIfpcOn) {
+        assert(gAccessibleGxCalls == 0u && gAccessibleCxOnlyCalls > 0u);
+        assert(gReadCpCalls == 0u && gReadCxOnlyCalls > 0u);
+        puts("PASS GaokunDcvs.inc IFPC-on CX-only + WakePanel idle ticks (ASan/UBSan)");
+    } else {
+        // IFPC-off invariant: ALWAYS check GX power + CP counters, ZERO idle ticks!
+        assert(gAccessibleCxOnlyCalls == 0u && gAccessibleGxCalls > 0u);
+        assert(gReadCxOnlyCalls == 0u && gReadCpCalls > 0u);
+        assert(gIfpcIdleTicks == 0u);
+        if (gTestingRollback)
+            puts("PASS GaokunDcvs.inc gk-lpm-gpu=0 rollback ignores LPM (ASan/UBSan)");
+        else if (gTestingEarlyLpm)
+            puts("PASS GaokunDcvs.inc pre-start LPM caps at L3 from poll 1 (ASan/UBSan)");
+        else
+            puts("PASS GaokunDcvs.inc WakeLpm L6->L3 clamp + 0-bad ReadingWindow + 65C Cooling + L3->L6 restore (ASan/UBSan)");
+    }
     return 0;
 }
 """
@@ -949,6 +998,7 @@ int main(int argc, char **argv) {
             subprocess.run([exe], check=True)
             subprocess.run([exe, "--rollback"], check=True)
             subprocess.run([exe, "--early-lpm"], check=True)
+            subprocess.run([exe, "--ifpc"], check=True)
 
 
 if __name__ == "__main__":

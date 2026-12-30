@@ -39,6 +39,13 @@ constexpr size_t   kNtcBatchSize    = 4U;
 constexpr int16_t  kInvalidTempDeciC = -32768;
 constexpr int16_t  kNtcMinDeciC      = 1;     // +0.1 C (unsigned EC register; rejects 0x0000 & 0xFFFF)
 constexpr int16_t  kNtcMaxDeciC      = 1200;  // +120.0 C
+// Per-source monotonic freshness TTLs (each matched to hardware poll cadence):
+//   - TSENS (GaokunPerf.cpp):         10 s (1 s poll)
+//   - EC Battery (this header):       30 s (5 s status poll; 6x cadence headroom)
+//   - NVMe SMART (GaokunNvmeSmart.h): 35 s (10 s poll)
+//   - EC 20-ch NTC (below):           45 s (4-ch/5 s = 25 s full sweep)
+constexpr uint64_t kBatteryTelemetryMaxAgeMs = 30000ULL;
+
 // Healthy 4-of-20 polling at 5 s/batch completes a full sweep in 25 s; 45 s gives
 // headroom for occasional lid-edge/recovery skips while expiring stalled EC snapshots.
 constexpr uint64_t kNtcMaxAgeMs      = 45000ULL;
@@ -188,6 +195,16 @@ constexpr bool validCellVoltages2S(uint16_t cell0Mv, uint16_t cell1Mv, uint16_t 
     const uint32_t diff = sum >= uint32_t(packMv) ? (sum - uint32_t(packMv))
                                                   : (uint32_t(packMv) - sum);
     return diff <= kEcBatCellSumMaxDiffMv;
+}
+
+// Return true iff a published EC battery telemetry snapshot is valid and within
+// its monotonic freshness TTL (default 30 s). Matches NtcSnapshot::isChannelFresh
+// and GaokunPerf.cpp: handles t=0 boot uptime and benign reader/writer clock skew
+// without unsigned underflow, while expiring stalled producer snapshots cleanly.
+constexpr bool isBatteryTelemetryFresh(bool valid, uint64_t updatedMs, uint64_t nowMs,
+                                       uint64_t maxAgeMs = kBatteryTelemetryMaxAgeMs) {
+    if (!valid) return false;
+    return !(nowMs > updatedMs && (nowMs - updatedMs) > maxAgeMs);
 }
 
 // Upstream huawei-gaokun-ec.c decodes EC_TEMP_REG (0x61) as unsigned le16 (0.1 C).

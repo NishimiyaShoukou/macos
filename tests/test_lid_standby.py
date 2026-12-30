@@ -878,6 +878,11 @@ static bool gConcurrentMode = false;
 static bool gIdentityNtcMode = false;
 static bool gNtcInvalidStatusMode = false;
 static bool gCellVoltageMode = false;
+static bool gBatteryTtlStallMode = false;
+static bool gBatteryTtlSawFresh30s = false;
+static bool gBatteryTtlSawExpired = false;
+static bool gBatteryTtlSawStillStale = false;
+static bool gBatteryTtlSawRecovered = false;
 static uint16_t gMockPackMv = 8463U;
 static uint16_t gMockCell0Mv = 4233U;
 static uint16_t gMockCell1Mv = 4230U;
@@ -968,6 +973,46 @@ void IODelay(unsigned us) { gNowNs.fetch_add(uint64_t(us) * 1000ULL, std::memory
 void IOSleep(unsigned ms) {
     gNowNs.fetch_add(uint64_t(ms) * 1000000ULL, std::memory_order_relaxed);
     if (ms <= 3U) return; // ignore 3ms EC pacing sleep
+    if (gBatteryTtlStallMode) {
+        int t = 999, ma = 123;
+        bool tv = true, ac = true, chg = true;
+        unsigned mv = 7777U, pct = 55U;
+        if (gLidConsumed == 1U) {
+            // Tick 0 just published valid battery telemetry, then IOSleep(250) advanced
+            // gNowNs by exactly 250 ms with zero intervening delays.
+            assert(gaokun_ec_battery_telemetry(&t, &tv, &mv, &ma, &pct, &ac, &chg));
+            assert(tv && t == 269 && mv == 11400U && ma == -1200 && pct == 80U && !ac && !chg);
+
+            // Simulate stalled ecBatteryThread (valid == true, no clearEstimate()):
+            // exact 30,000 ms boundary remains fresh.
+            gNowNs.fetch_add((30000ULL - 250ULL) * 1000000ULL, std::memory_order_relaxed);
+            assert(gaokun_ec_battery_telemetry(&t, &tv, &mv, &ma, &pct, &ac, &chg));
+            assert(tv && t == 269 && mv == 11400U && ma == -1200 && pct == 80U && !ac && !chg);
+            gBatteryTtlSawFresh30s = true;
+
+            // +1 ms -> age == 30,001 ms > 30 s TTL: MUST expire to false without clobbering outputs!
+            gNowNs.fetch_add(1ULL * 1000000ULL, std::memory_order_relaxed);
+            t = 999; tv = true; mv = 7777U; ma = 123; pct = 55U; ac = true; chg = true;
+            assert(!gaokun_ec_battery_telemetry(&t, &tv, &mv, &ma, &pct, &ac, &chg));
+            assert(t == 999 && tv && mv == 7777U && ma == 123 && pct == 55U && ac && chg);
+
+            // +30,000 ms more (age == 60,001 ms): still expired.
+            gNowNs.fetch_add(30000ULL * 1000000ULL, std::memory_order_relaxed);
+            assert(!gaokun_ec_battery_telemetry(&t, &tv, &mv, &ma, &pct, &ac, &chg));
+            gBatteryTtlSawExpired = true;
+        } else if (gLidConsumed == 10U) {
+            // Lid-only ticks 1..19 do NOT refresh battery telemetry -> stays expired.
+            assert(!gaokun_ec_battery_telemetry(&t, &tv, &mv, &ma, &pct, &ac, &chg));
+            gBatteryTtlSawStillStale = true;
+        } else if (gLidConsumed == 21U) {
+            // Tick 20 runs readEcStatus() + publishSnapshot() -> refreshes updatedMs -> recovers!
+            assert(gaokun_ec_battery_telemetry(&t, &tv, &mv, &ma, &pct, &ac, &chg));
+            assert(tv && t == 269 && mv == 11400U && ma == -1200 && pct == 80U && !ac && !chg);
+            gBatteryTtlSawRecovered = true;
+        }
+        if (gLidConsumed >= gLidFeed.size()) throw StopLoop{};
+        return;
+    }
     if (gCellVoltageMode) {
         auto *bat = dynamic_cast<IOPMPowerSource *>(IOService::gLastRegistered);
         assert(bat != nullptr);
@@ -1343,8 +1388,20 @@ int main(int argc, char **argv) {
     gIdentityNtcMode = (argc > 1 && !strcmp(argv[1], "--ntc-and-identity"));
     gNtcInvalidStatusMode = (argc > 1 && !strcmp(argv[1], "--ntc-invalid-status"));
     gCellVoltageMode = (argc > 1 && !strcmp(argv[1], "--cell-voltage"));
+    gBatteryTtlStallMode = (argc > 1 && !strcmp(argv[1], "--battery-ttl-stall"));
     gSmartChargeMode = (argc > 1 && !strncmp(argv[1], "--smart-charge", 14));
     if (gSmartChargeMode && argv[1][14] == '-') gSmartChargeSubMode = argv[1] + 15;
+
+    if (gBatteryTtlStallMode) {
+        for (int i = 0; i < 21; ++i) gLidFeed.push_back({false, 0x02, BatMode::ProfileA});
+        gaokun_ec_battery_probe();
+        assert(gThreadFn != nullptr);
+        try { gThreadFn(gThreadArg, 0); } catch (const StopLoop &) {}
+        assert(gBatteryTtlSawFresh30s && gBatteryTtlSawExpired &&
+               gBatteryTtlSawStillStale && gBatteryTtlSawRecovered);
+        puts("PASS generated GaokunEcBattery producer-stall 30s TTL expiry & tick-20 recovery");
+        return 0;
+    }
 
     if (gCellVoltageMode) {
         for (int i = 0; i < 80; ++i) gLidFeed.push_back({false, 0x02, BatMode::ProfileA});
@@ -1735,6 +1792,7 @@ int main(int argc, char **argv) {
             subprocess.run([exe, "--ntc-and-identity"], check=True)
             subprocess.run([exe, "--ntc-invalid-status"], check=True)
             subprocess.run([exe, "--cell-voltage"], check=True)
+            subprocess.run([exe, "--battery-ttl-stall"], check=True)
             subprocess.run([exe, "--smart-charge"], check=True)
             for mode in (
                 "--smart-charge-repro-a",

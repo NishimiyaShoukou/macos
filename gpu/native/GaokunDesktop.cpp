@@ -18,9 +18,11 @@
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSSymbol.h>
 #include "GaokunGpuPerfStats.h"
+#include "GaokunGpuIfpc.h"
 #include <sys/errno.h>
 #if GK3_MAIN
 #include <mach/mach_time.h>
+#include <sys/sysctl.h>
 #include "GaokunCache.h"
 #include "GaokunPreflight.h"
 #include "GaokunNativeMetal.h"
@@ -28,7 +30,10 @@
 #include "GaokunUbwcProbe.h"
 #include "GaokunUbwcTrial.h"
 #include "../../board/gaokun3/native/GaokunReadBus.h"
+#include "../../board/gaokun3/native/GaokunRscVoter.h"
+#include "../../board/gaokun3/native/GaokunOrphanGdsc.h"
 #include <IOKit/IODeviceMemory.h>
+#include <IOKit/IOLocks.h>
 #include <pexpert/pexpert.h>
 #include "../../board/gaokun3/display/GaokunDpuPacked.h"
 #include "../../board/gaokun3/display/GaokunPanelMode.h"
@@ -74,6 +79,7 @@ bool gaokun_desktop_live(void);
 extern uint32_t gk_present[6];
 #if GK3_MAIN
 extern volatile uint32_t native_adreno_client_stats[5][6];
+extern volatile uint32_t gaokun_import_unlock_stats[6];
 extern volatile uint64_t native_adreno_submit_phase[7],native_adreno_cache_stats[5];
 extern uint32_t gk_query[4];
 extern volatile uint32_t native_adreno_io_coherent,native_adreno_coherent_skips[4];
@@ -84,13 +90,19 @@ extern uint32_t gk_fast_query[5], gk_fast_enabled;
 unsigned gaokun_gpu_cost_sample(char (*)[96]);
 unsigned gaokun_idle_frames_sample(char (*)[96],bool,bool);
 void gaokun_acquire_sample(unsigned *,unsigned *);
+bool gaokun_perf_power_telemetry(uint32_t *,uint32_t *,uint32_t *,uint32_t *,uint32_t *);
+void gaokun_dcvs_thermal_state(unsigned *,unsigned *);
+unsigned gaokun_runtime_hz(void);
 #endif
 void gaokun_gpu_sample(char (*)[96]);
 void gaokun_client_sample(char *,size_t);
 bool native_adreno_fences(uint32_t *,uint32_t *);
+bool gaokun_ifpc_active(void);
+void gaokun_ifpc_stats(gaokun::ifpc::BurstLeaseStats *);
 }
 
 namespace gaokun {
+void armIfpc(Platform &, NativeAdrenoRing &);
 namespace {
 constexpr uint64_t limit=sqeVa+0xb000;
 // SC8280XP, as recorded by MSM_GET_PARAM in board/a690-msm.json.
@@ -111,15 +123,111 @@ Desktop *desktop;
 Desktop *published;
 IOService *publishedAcc;
 perfstats::Tracker perfTracker{};
-void publishPerfStats(unsigned busyPct, bool busyValid, uint32_t recoveries, uint64_t nowUs, bool force) {
+#if GK3_MAIN
+IOLock *gGdscLock = nullptr;
+gdsc::SweepReport gGdscReport{};
+
+void sweepOrphanGdscs(bool allowCollapse) {
+    IOLock *lock = __atomic_load_n(&gGdscLock, __ATOMIC_ACQUIRE);
+    if (!lock) {
+        IOLock *fresh = IOLockAlloc();
+        if (!fresh) return;
+        IOLock *expected = nullptr;
+        if (!__atomic_compare_exchange_n(&gGdscLock, &expected, fresh, false,
+                                         __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            IOLockFree(fresh);
+            lock = expected;
+        } else {
+            lock = fresh;
+        }
+    }
+    IOLockLock(lock);
+    if (allowCollapse && gGdscReport.collapsedRun) {
+        IOLockUnlock(lock);
+        return;
+    }
+    if (!allowCollapse && gGdscReport.probed) {
+        IOLockUnlock(lock);
+        return;
+    }
+    for (unsigned i = 0; i < gdsc::kCandidateCount; ++i) {
+        const auto &c = gdsc::kCandidates[i];
+        IODeviceMemory *mem = IODeviceMemory::withRange(c.pagePa, gdsc::kGccPageSize);
+        const IOOptionBits opts = kIOMapAnywhere | kIOMapInhibitCache |
+                                  (allowCollapse ? 0u : kIOMapReadOnly);
+        IOMemoryMap *map = mem ? mem->map(opts) : nullptr;
+        if (mem) mem->release();
+        const bool ok = map && map->getVirtualAddress() &&
+                        map->getPhysicalAddress() == c.pagePa &&
+                        map->getLength() == gdsc::kGccPageSize &&
+                        (map->getMapOptions() & kIOMapCacheMask) == kIOMapInhibitCache &&
+                        (allowCollapse || (map->getMapOptions() & kIOMapReadOnly));
+        if (!ok) {
+            if (map) map->release();
+            gGdscReport.items[i] = {};
+            gGdscReport.items[i].status = gdsc::Status::IoError;
+            continue;
+        }
+        auto *regs = reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress());
+        auto rd = [&](uint32_t off) -> uint32_t {
+            if ((off & 3u) || off >= gdsc::kGccPageSize) return UINT32_MAX;
+            const uint32_t v = regs[off / 4u];
+            __asm__ volatile("dsb ld" ::: "memory");
+            return v;
+        };
+        auto wr = [&](uint32_t off, uint32_t val) {
+            if (!allowCollapse || (off & 3u) || off >= gdsc::kGccPageSize) return;
+            regs[off / 4u] = val;
+            __asm__ volatile("dsb sy" ::: "memory");
+        };
+        auto delay = [](unsigned us) { IODelay(us); };
+        gGdscReport.items[i] = gdsc::processCandidate(c, allowCollapse, rd, wr, delay);
+        map->release();
+    }
+    gGdscReport.probed = true;
+    if (allowCollapse) gGdscReport.collapsedRun = true;
+    IOLockUnlock(lock);
+}
+
+rsc::UncoreDemand sampleUncoreDemand(uint64_t nowUs) {
+    rsc::UncoreDemand d{};
+    d.nowUs = nowUs;
+    d.panelHz = ::gaokun_runtime_hz();
+    d.perfValid = gaokun_perf_power_telemetry(&d.eKHz, &d.pKHz, &d.l3KHz,
+                                              &d.eBusyPermille, &d.pBusyPermille);
+    unsigned gpuLv = 0u, gpuTemp = 0u;
+    gaokun_dcvs_thermal_state(&gpuLv, &gpuTemp);
+    d.gpuLevel = gpuLv;
+    ifpc::BurstLeaseStats ifpcStats{};
+    gaokun_ifpc_stats(&ifpcStats);
+    d.gpuIfpcActive = (ifpcStats.active != 0u);
+    d.gpuOobHeld = (ifpcStats.oobHeld != 0u);
+    return d;
+}
+
+void tickUncoreDemand(uint64_t nowUs) {
+    auto *s = __atomic_load_n(&published, __ATOMIC_ACQUIRE);
+    if (!s || !s->platform || !s->device || s->device->poisoned) return;
+    const uint32_t mask = getUncoreStepMask();
+    if (!(mask & (rsc::kStepMc0Sh0 | rsc::kStepCxSn | rsc::kStepMx))) return;
+    (void)updateUncoreDemand(s->platform->rsc, *s->device, sampleUncoreDemand(nowUs));
+}
+#endif
+void publishPerfStats(const perfstats::Interval &interval, bool busyValid, uint32_t recoveries, uint64_t nowUs, bool force) {
+#if GK3_MAIN
+    if (nowUs) tickUncoreDemand(nowUs);
+#endif
     auto *acc = __atomic_load_n(&publishedAcc, __ATOMIC_ACQUIRE);
     if (!acc) return;
     const uint32_t usedMiB = __atomic_load_n(&native_adreno_pool_stats[3], __ATOMIC_RELAXED);
     const uint64_t pool = NativeAdrenoMemory::poolBytes();
     perfstats::Snapshot snap{};
-    if (!perfTracker.observe(busyPct, busyValid, nowUs, usedMiB, pool, recoveries, snap, force))
+    if (!perfTracker.observe(interval, busyValid, nowUs, usedMiB, pool, recoveries, snap, force))
         return;
-    auto *dict = OSDictionary::withCapacity(4);
+    ifpc::BurstLeaseStats ifpcStats{};
+    gaokun_ifpc_stats(&ifpcStats);
+    const bool showIfpc = (ifpcStats.active || ifpcStats.sets || ifpcStats.errs);
+    auto *dict = OSDictionary::withCapacity(showIfpc ? 13 : 4);
     if (!dict) return;
     auto putNum = [&](const char *key, uint64_t val, unsigned bits) {
         if (auto *num = OSNumber::withNumber(val, bits)) {
@@ -132,6 +240,17 @@ void publishPerfStats(unsigned busyPct, bool busyValid, uint32_t recoveries, uin
     putNum("In use system memory", snap.inUseBytes, 64);
     putNum("Alloc system memory", snap.allocBytes, 64);
     putNum("recoveryCount", snap.recoveryCount, 32);
+    if (showIfpc) {
+        putNum("GaokunIfpcActive", ifpcStats.active, 32);
+        putNum("GaokunIfpcOobHeld", ifpcStats.oobHeld, 32);
+        putNum("GaokunIfpcHoldMs", ifpcStats.idleHoldoffMs, 32);
+        putNum("GaokunIfpcSets", ifpcStats.sets, 32);
+        putNum("GaokunIfpcClears", ifpcStats.clears, 32);
+        putNum("GaokunIfpcGxOff", ifpcStats.gxWasOff, 32);
+        putNum("GaokunIfpcErrs", ifpcStats.errs, 32);
+        putNum("GaokunIfpcWaitUsMax", ifpcStats.setWaitUsMax, 32);
+        putNum("GaokunIfpcWaitUsTotal", ifpcStats.setWaitUsTotal, 32);
+    }
     acc->setProperty("PerformanceStatistics", dict);
     dict->release();
 }
@@ -347,9 +466,10 @@ int attachDesktopBank(Device &d,const ArmSmmu4KRange *fixed,size_t count) {
     if(!rc)rc=s.vm.installCp(fixed,count);
     if(!rc)gaokun::perproc::saveCpFixed(fixed,count,d.lease.asids[0],d.lease.asids[1]);
     const size_t leaves=s.smmu.stateHandle()->tables.leaf_pages;
+    const size_t expectedLeaves=A690GmuEnableIfpc ? 22u : 21u;
     gaokun_gpu_log("CB0 dynamic rc=%x tables=%lu leaves=%lu",unsigned(rc),
         (unsigned long)s.pages.pageCount(),(unsigned long)leaves);
-    return rc || leaves!=21 || s.smmu.observe() ? -208:0;
+    return rc || leaves!=expectedLeaves || s.smmu.observe() ? -208:0;
 }
 int startDesktop(Platform &,Cp &,NativeAdrenoRingClock,int (*)(void *,uint32_t,uint32_t *));
 int startDesktop(Platform &p,Cp &cp,NativeAdrenoRingClock clock,int (*read)(void *,uint32_t,uint32_t *)) {
@@ -498,8 +618,25 @@ int startDesktop(Platform &p,Cp &cp,NativeAdrenoRingClock clock,int (*read)(void
     auto &s=*desktop;
     s.ring=&cp.ring;
     s.platform=&p;
-    const NativeAdrenoTimeIo time{&p,read};
-    if(s.submit.attach(&s.vm,s.ring) || s.timer.attach(&time,NativeAdrenoTimeCp))return -210;
+    // Under IFPC (gk-ifpc=1), read GMU_ALWAYS_ON_COUNTER (CX/AO domain) for
+    // NativeAdrenoMethodGetTimestamp so timestamp queries never wake GX.
+    auto readGmuAoTimer = [](void *ctx, uint32_t off, uint32_t *out) -> int {
+        auto &plat = *static_cast<Platform *>(ctx);
+        if (!out || (off != NativeAdrenoTimer::gmuLowOffset() && off != NativeAdrenoTimer::gmuHighOffset()) ||
+            !plat.held || !plat.clocksAllowed || faulted(plat.events) ||
+            !plat.device || plat.device->poisoned || plat.device->owner.healthy(&plat))
+            return -1;
+        auto &gmuIo = plat.io[2];
+        if (!gmuIo.read32 || !gmuIo.barrier || gmuIo.read32(gmuIo.cookie, off, out) ||
+            gmuIo.barrier(gmuIo.cookie))
+            return -1;
+        return 0;
+    };
+    const NativeAdrenoTimeIo time = A690GmuEnableIfpc
+        ? NativeAdrenoTimeIo{&p, readGmuAoTimer}
+        : NativeAdrenoTimeIo{&p, read};
+    const uint32_t timerSource = A690GmuEnableIfpc ? NativeAdrenoTimeGmu : NativeAdrenoTimeCp;
+    if(s.submit.attach(&s.vm,s.ring) || s.timer.attach(&time,timerSource))return -210;
     // IOBufferMemoryDescriptor and vm_map_enter_upl_range both allocate in
     // KMEM_RANGE_ID_DATA_SHARED. Its size changes on every physical boot.
     // Bound only the up-front reservation, not the user VA or the CB0 lease.
@@ -575,9 +712,6 @@ int startDesktop(Platform &p,Cp &cp,NativeAdrenoRingClock clock,int (*read)(void
         __atomic_store_n(&gkcache::requested,cache,__ATOMIC_RELEASE);
     }
 #endif
-    auto rc=native_adreno_publish(&s.vm,&s.submit,s.ring,&clock,&s.timer,&info,34,36);
-    auto *parent=native_adreno_published_service();
-    if(rc || !parent || !parent->getRegistryEntryID())return -215;
     gaokun::perproc::initPerProc(s,*p.device,clock);
     // gk-pt=1 (diagnostic, M0): make the first framed submission switch the CP explicitly to the kernel's own
     // table (TTBR0 root with the bank ASID), exercising a6xx_set_pagetable Gen6 packets before another table exists.
@@ -587,6 +721,13 @@ int startDesktop(Platform &p,Cp &cp,NativeAdrenoRingClock clock,int (*read)(void
         s.ring->useTable(ttbr);
         gaokun_gpu_log("GKPT arm ttbr=%llx asid=%u",(unsigned long long)ttbr,unsigned(s.smmu.configuration()->asid));
     }
+    // Arm IFPC strictly before registering NativeAdrenoGpu / AGXAccelerator or
+    // publishing `desktop` so CP_SET_MARKER framing, shadow RPTR mode, and
+    // gIfpcLock/gIfpcActive are immutable before any client or DCVS worker starts.
+    armIfpc(p,cp.ring);
+    auto rc=native_adreno_publish(&s.vm,&s.submit,s.ring,&clock,&s.timer,&info,34,36);
+    auto *parent=native_adreno_published_service();
+    if(rc || !parent || !parent->getRegistryEntryID())return -215;
     gaokun_gpu_log("NativeAdrenoGPU registered chip=%x gmem=%u",info.chip_id,info.gmem_bytes);
     auto *acc=native_adreno_accelerator_allocate();
     if(!acc || !acc->init() || !acc->attach(parent))return -216;
@@ -596,8 +737,19 @@ int startDesktop(Platform &p,Cp &cp,NativeAdrenoRingClock clock,int (*read)(void
        !acc->setProperty("model","Qualcomm Adreno 690") ||
        !acc->start(parent) || !acc->metaCast(base) || !acc->getRegistryEntryID())return -217;
     __atomic_store_n(&publishedAcc,acc,__ATOMIC_RELEASE);
-    publishPerfStats(0u,false,0u,0ULL,true);
+    publishPerfStats({},false,0u,0ULL,true);
     acc->registerService(kIOServiceAsynchronous);
+#if GK3_MAIN
+    {
+        uint32_t gkpw = 0u;
+        uint32_t bootMask = 0u;
+        if (PE_parse_boot_argn("gkpw", &gkpw, sizeof(gkpw)))
+            bootMask = rsc::stepMaskFromGkpw(gkpw);
+        const int vrc = initRscVoter(p.rsc, *p.device, bootMask, ::gaokun_runtime_hz());
+        gaokun_gpu_log("RscVoter init rc=%d mask=%x", vrc, bootMask);
+        sweepOrphanGdscs((bootMask & rsc::kStepGdsc) != 0u);
+    }
+#endif
     __atomic_store_n(&published,&s,__ATOMIC_RELEASE);
 #if GK3_MAIN
     gkpreflight::gate.publishReady();
@@ -636,6 +788,21 @@ extern "C" unsigned gaokun_idle_frames_sample(char (*rows)[96],bool desktopReady
     return 2;
 }
 #include "GaokunGpuTelemetry.inc"
+namespace {
+int gaokun_dcvs_input_lv_sysctl SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+    int value = int(gaokun_dcvs_get_input_floor()), changed = 0;
+    const int error = sysctl_io_number(req, value, sizeof(value), &value, &changed);
+    if (error || !changed) return error;
+    if (value < int(gaokun::dcvs::floorLevel) ||
+        value > int(gaokun::dcvs::kMaxInputFloorLv))
+        return EINVAL;
+    return gaokun_dcvs_set_input_floor(unsigned(value)) ? 0 : EINVAL;
+}
+SYSCTL_PROC(_kern, OID_AUTO, gaokun_dcvs_input_lv, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+            nullptr, 0, gaokun_dcvs_input_lv_sysctl, "I",
+            "A690 DCVS HID input floor OPP level (1=270 MHz default, 2..3=80 ms hold, 4=380 ms legacy)");
+} // namespace
 #endif
 extern "C" void gaokun_gpu_sample(char (*rows)[96]) {
     auto *s=__atomic_load_n(&gaokun::published,__ATOMIC_ACQUIRE);
@@ -644,8 +811,10 @@ extern "C" void gaokun_gpu_sample(char (*rows)[96]) {
 #if GK3_MAIN
     // A missed try-lock is an unavailable sample, not a GPU reset.
     if(s && !valid) {
-        snprintf(rows[0],96,"GPU WS=%u images=%x probeMiss=1 irq=%u",
-            gk_ws_map_pid,gk_ws_map_bits,s->platform->events.first);
+        const auto &e=s->platform->events;
+        snprintf(rows[0],96,"GPU WS=%u images=%x probeMiss=1 irq=%u raw=%x empty=%u",
+            gk_ws_map_pid,gk_ws_map_bits,e.first,__atomic_load_n(&e.fatalStatus,__ATOMIC_ACQUIRE),
+            __atomic_load_n(&e.emptyIrqs,__ATOMIC_RELAXED));
     } else
 #else
     (void)valid;
@@ -709,16 +878,86 @@ extern "C" void gaokun_gpu_sample(char (*rows)[96]) {
 }
 
 #if GK3_MAIN
-extern "C" int gaokun_video_supply(void);
-extern "C" int gaokun_video_supply(void) {
-    static unsigned ready;
+extern "C" int gaokun_video_supply_acquire(void);
+extern "C" int gaokun_video_supply_acquire(void) {
     auto *s=__atomic_load_n(&gaokun::published,__ATOMIC_ACQUIRE);
     if(!s || !s->platform || !s->device || s->device->poisoned ||
        !gaokun::dcvsBudget(s->platform->rsc,*s->device,1))return -90;
-    if(__atomic_load_n(&ready,__ATOMIC_ACQUIRE))return 0;
-    const int rc=gaokun::voteVideoRails(s->platform->rsc,s->device->lease.cmdDb);
-    if(!rc)__atomic_store_n(&ready,1u,__ATOMIC_RELEASE);
-    return rc;
+    return gaokun::acquireVideoRails(s->platform->rsc,*s->device);
+}
+extern "C" int gaokun_video_supply_release(void);
+extern "C" int gaokun_video_supply_release(void) {
+    auto *s=__atomic_load_n(&gaokun::published,__ATOMIC_ACQUIRE);
+    if(!s || !s->platform || !s->device || s->device->poisoned)return -90;
+    return gaokun::releaseVideoRails(s->platform->rsc,*s->device);
+}
+extern "C" int gaokun_video_supply(void);
+extern "C" int gaokun_video_supply(void) {
+    return gaokun_video_supply_acquire();
+}
+extern "C" int gaokun_scm_pas_acquire(void);
+extern "C" int gaokun_scm_pas_acquire(void) {
+    auto *s=__atomic_load_n(&gaokun::published,__ATOMIC_ACQUIRE);
+    if(!s || !s->platform || !s->device || s->device->poisoned)return -90;
+    return gaokun::acquireScmPasRails(s->platform->rsc,*s->device);
+}
+extern "C" int gaokun_scm_pas_release(void);
+extern "C" int gaokun_scm_pas_release(void) {
+    auto *s=__atomic_load_n(&gaokun::published,__ATOMIC_ACQUIRE);
+    if(!s || !s->platform || !s->device || s->device->poisoned)return -90;
+    return gaokun::releaseScmPasRails(s->platform->rsc,*s->device);
+}
+extern "C" int gaokun_rsc_notify_panel_hz(unsigned hz);
+extern "C" int gaokun_rsc_notify_panel_hz(unsigned hz) {
+    auto *s=__atomic_load_n(&gaokun::published,__ATOMIC_ACQUIRE);
+    if(!s || !s->platform || !s->device)return 0;
+    if(s->device->poisoned)
+        return (hz==120u && (gaokun::getUncoreStepMask() & gaokun::rsc::kStepMc0Sh0)) ? -90 : 0;
+    return gaokun::notifyPanelHz(s->platform->rsc,*s->device,hz);
+}
+extern "C" int gaokun_rsc_read(char *text,size_t capacity);
+extern "C" int gaokun_rsc_read(char *text,size_t capacity) {
+    return gaokun::formatRscStatus(text,capacity);
+}
+extern "C" unsigned gaokun_uncore_mask_get(void);
+extern "C" unsigned gaokun_uncore_mask_get(void) {
+    return gaokun::getUncoreStepMask();
+}
+extern "C" int gaokun_uncore_mask_set(unsigned mask);
+extern "C" int gaokun_uncore_mask_set(unsigned mask) {
+    auto *s=__atomic_load_n(&gaokun::published,__ATOMIC_ACQUIRE);
+    if(!s || !s->platform || !s->device || s->device->poisoned)return -ENODEV;
+    if(mask & ~gaokun::rsc::kStepAll)return -EINVAL;
+    if(mask & gaokun::rsc::kStepGdsc)gaokun::sweepOrphanGdscs(true);
+    // Refresh live software demand atomically with the step-mask update inside
+    // one DRV2 lock + sync pass (nowUs=0 bypasses down-hysteresis on explicit step).
+    const auto demand = gaokun::sampleUncoreDemand(0ULL);
+    return gaokun::setUncoreStepMask(s->platform->rsc,*s->device,mask,&demand);
+}
+extern "C" int gaokun_gdsc_read(char *text,size_t capacity);
+extern "C" int gaokun_gdsc_read(char *text,size_t capacity) {
+    if(!text || !capacity)return 0;
+    IOLock *lock=__atomic_load_n(&gaokun::gGdscLock,__ATOMIC_ACQUIRE);
+    if(!lock) {
+        const int n=snprintf(text,capacity,"probed=0");
+        return n>0 && size_t(n)<capacity ? n+1 : 0;
+    }
+    IOLockLock(lock);
+    const auto rep=gaokun::gGdscReport;
+    IOLockUnlock(lock);
+    int n=snprintf(text,capacity,"probed=%u collapsed=%u",
+                   rep.probed?1u:0u,rep.collapsedRun?1u:0u);
+    if(n<=0 || size_t(n)>=capacity)return 0;
+    for(unsigned i=0;i<gaokun::gdsc::kCandidateCount;++i) {
+        const auto &c=gaokun::gdsc::kCandidates[i];
+        const auto &r=rep.items[i];
+        const int add=snprintf(text+n,capacity-size_t(n)," %s=%s(%x/%x->%x)",
+                               c.name,gaokun::gdsc::statusName(r.status),
+                               r.initialCbcr,r.initialGdscr,r.finalGdscr);
+        if(add<=0 || size_t(n+add)>=capacity)return 0;
+        n+=add;
+    }
+    return n+1;
 }
 extern "C" int gaokun_cover_supply(void);
 extern "C" int gaokun_cover_supply(void) {
@@ -1177,8 +1416,10 @@ extern "C" unsigned gaokun_gpu_cost_sample(char (*rows)[96]) {
         live+=r[0]; if(r[1]>peak)peak=r[1];
         if(r[2]){failed+=r[2];code=r[3];size=r[4];}
     }
-    snprintf(rows[2],96,"BO live=%u peak=%u refused=%u failure=%x bytes=%u",
-        live,peak,failed,code,size);
+    snprintf(rows[2],96,"BO live=%u peak=%u refused=%u failure=%x bytes=%u impOff=%u/%u",
+        live,peak,failed,code,size,
+        __atomic_load_n(&gaokun_import_unlock_stats[0],__ATOMIC_RELAXED),
+        __atomic_load_n(&gaokun_import_unlock_stats[1],__ATOMIC_RELAXED));
     auto query=[](unsigned n){return __atomic_load_n(&gk_query[n],__ATOMIC_RELAXED);};
     snprintf(rows[3],96,"PROBE lockBusy=%u ready=%u inFlight=%u invalid=%u",
         query(0),query(1),query(2),query(3));

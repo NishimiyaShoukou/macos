@@ -22,7 +22,7 @@ class GaokunNvmeBlock : public IOBlockStorageDevice {
     Request *head = nullptr, *tail = nullptr;
     uint64_t capacity = 0;
     uint32_t sector = 0;
-    bool online = false, rwEnabled = false;
+    bool online = false, rwEnabled = false, smartExposed = false;
     char model[41] = {};
     char firmware[9] = {};
     uint8_t writeScratch[8192] = {};
@@ -36,7 +36,13 @@ class GaokunNvmeBlock : public IOBlockStorageDevice {
     }
 
 public:
-    bool configure(const GaokunNvme::Report &r, bool isInternalNvme) {
+    bool isSmartExposed() const { return smartExposed; }
+
+    static IOReturn openSmartUserClient(GaokunNvmeBlock *provider, task_t owningTask,
+                                        void *securityID, UInt32 type,
+                                        OSDictionary *properties, IOUserClient **handler);
+
+    bool configure(const GaokunNvme::Report &r, bool isInternalNvme, bool smartEnabled = false) {
         worker = current_thread();
         lock = IOLockAlloc();
         capacity = r.blocks;
@@ -85,11 +91,39 @@ public:
                 dev->release();
             }
         }
+        smartExposed = false;
+        if (isInternalNvme && smartEnabled) {
+            if (auto *plugIns = OSDictionary::withCapacity(1)) {
+                if (setStr(plugIns, GaokunNvmeSmart::kSmartPlugInTypeUuid,
+                           GaokunNvmeSmart::kSmartPlugInName)) {
+                    setProperty(GaokunNvmeSmart::kPropCfPlugInTypes, plugIns);
+                    setProperty(GaokunNvmeSmart::kPropNvmeSmartCapable, kOSBooleanTrue);
+                    smartExposed = true;
+                }
+                plugIns->release();
+            }
+        }
 #if GK3_SHARED_APFS
         if (r.espWritable) setProperty("GaokunEspWritable",kOSBooleanTrue);
 #endif
         online = lock && capacity && sector && (4096 % sector == 0);
         return online;
+    }
+
+    IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type,
+                           OSDictionary *properties, IOUserClient **handler) override {
+        if (smartExposed && type == GaokunNvmeSmart::kSmartUserClientType) {
+            return openSmartUserClient(this, owningTask, securityID, type, properties, handler);
+        }
+        return IOBlockStorageDevice::newUserClient(owningTask, securityID, type, properties, handler);
+    }
+
+    IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type,
+                           IOUserClient **handler) override {
+        if (smartExposed && type == GaokunNvmeSmart::kSmartUserClientType) {
+            return openSmartUserClient(this, owningTask, securityID, type, nullptr, handler);
+        }
+        return IOBlockStorageDevice::newUserClient(owningTask, securityID, type, handler);
     }
 
     void free() override {
@@ -172,17 +206,59 @@ public:
 
     const GaokunNvme::Report &reportSnapshot() const;
 
-    template <typename QueueT>
+    void wakeWorker() {
+        if (!lock) return;
+        IOLockLock(lock);
+        if (online) IOLockWakeup(lock, &head, true);
+        IOLockUnlock(lock);
+    }
+
+    struct NoopSmartPoller {
+        static bool inFlight() { return false; }
+        static bool dueNow() { return false; }
+        static void sleep(IOLock *l, void *ev) { IOLockSleep(l, ev, THREAD_UNINT); }
+        template <typename Q>
+        static void submit(Q &) {}
+        template <typename Q>
+        static void reap(Q &) {}
+    };
+
+    template <typename QueueT, typename SmartPoller = NoopSmartPoller>
     const char *serve(QueueT &q, uint32_t &requests,
-                      uint64_t &readBytes, uint64_t &writeBytes) {
+                      uint64_t &readBytes, uint64_t &writeBytes,
+                      SmartPoller *smart = nullptr) {
         const char *failure = nullptr;
         for (;;) {
+            if (smart && !failure && smart->inFlight()) smart->reap(q);
             IOLockLock(lock);
-            while (!head && online) IOLockSleep(lock, &head, THREAD_UNINT);
+            while (!head && online) {
+                if (smart && !failure) {
+                    if (smart->inFlight()) {
+                        // Sleep at 1 ms cadence while Admin SMART CQE is in-flight;
+                        // enqueueNvmeRequest() wakes us instantaneously via IOLockWakeup.
+                        smart->sleep(lock, &head);
+                        break;
+                    }
+                    if (smart->dueNow()) {
+                        // Submit strictly when SQ1 queue is idle (O(1), zero sleeps).
+                        IOLockUnlock(lock);
+                        smart->submit(q);
+                        IOLockLock(lock);
+                        continue;
+                    }
+                    smart->sleep(lock, &head);
+                } else {
+                    IOLockSleep(lock, &head, THREAD_UNINT);
+                }
+            }
             Request *req = head;
             if (!req) {
+                if (!online) {
+                    IOLockUnlock(lock);
+                    return failure;
+                }
                 IOLockUnlock(lock);
-                return failure;
+                continue;
             }
             head = req->next;
             if (!head) tail = nullptr;
