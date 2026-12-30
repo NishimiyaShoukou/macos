@@ -200,7 +200,7 @@ void DpDpuPipe::disableTarget() {
 
 DpDpuError DpDpuPipe::prepare(const DpDisplayMode &mode, bool solid,
                               uint32_t color, uint32_t iova, uint32_t stride,
-                              DpDpuResult &r) {
+                              DpDpuResult &r, bool rgb565) {
     r = DpDpuResult{};
     r.solid = solid;
     r.colorArgb = color;
@@ -229,8 +229,9 @@ DpDpuError DpDpuPipe::prepare(const DpDisplayMode &mode, bool solid,
         return r.error;
     }
     if (!solid) {
+        const uint32_t bpp = rgb565 ? 2u : 4u;
         if (iova == 0u || (iova & 3u) != 0u ||
-            stride < (uint32_t)mode.width * 4u || (stride & 3u) != 0u ||
+            stride < (uint32_t)mode.width * bpp || (stride & 3u) != 0u ||
             stride > 0xffffu || uint64_t(iova)+uint64_t(stride)*mode.height > (1ull<<32)) {
             r.error = DpDpuError::BufferInvalid;
             return r.error;
@@ -317,10 +318,14 @@ DpDpuError DpDpuPipe::prepare(const DpDisplayMode &mode, bool solid,
     wr(kDpDpuVig2Base + kSsppSrc3Addr, 0u);
     wr(kDpDpuVig2Base + kSsppYStride0, solid ? 0u : stride);
     wr(kDpDpuVig2Base + kSsppYStride1, 0u);
+    // SC8280XP DPU 8.0 RGB565 constants verified on-device in GaokunDpuPacked.h.
+    constexpr uint32_t kSsppSrcFormatRgb565 = (1u<<17)|(2u<<12)|(1u<<9)|(1u<<4)|(1u<<2)|2u;
+    constexpr uint32_t kSsppUnpackRgb565    = (2u<<16)|1u;
     wr(kDpDpuVig2Base + kSsppSrcFormat,
-       solid ? kSsppSrcFormatSolidFill : kSsppSrcFormatArgb8888);
+       solid ? kSsppSrcFormatSolidFill : (rgb565 ? kSsppSrcFormatRgb565 : kSsppSrcFormatArgb8888));
     wr(kDpDpuVig2Base + kSsppUnpackPattern,
-       solid ? kSsppUnpackSolid : kSsppUnpackLinearArgb);
+       solid ? kSsppUnpackSolid : (rgb565 ? kSsppUnpackRgb565 : kSsppUnpackLinearArgb));
+    rgb565_ = !solid && rgb565;
     wr(kDpDpuVig2Base + kSsppOpMode, kSsppOpmodeDma);
     // SW_PIX_EXT (required whenever SSPP_SRC_OP_MODE bit31 PE_OVERRIDE is set;
     // leaving REQ_PIXELS==0 causes INTF0 to underflow immediately after line 1).
@@ -511,9 +516,10 @@ DpDpuError DpDpuPipe::prepareSolid(const DpDisplayMode &mode, uint32_t argbColor
 }
 
 DpDpuError DpDpuPipe::prepareLinear(const DpDisplayMode &mode, uint32_t iova,
-                                    uint32_t strideBytes, DpDpuResult *out) {
+                                    uint32_t strideBytes, DpDpuResult *out,
+                                    bool rgb565) {
     DpDpuResult r;
-    const DpDpuError e = prepare(mode, false, 0u, iova, strideBytes, r);
+    const DpDpuError e = prepare(mode, false, 0u, iova, strideBytes, r, rgb565);
     if (out) *out = r;
     last_ = r;
     return e;
@@ -553,7 +559,8 @@ DpDpuError DpDpuPipe::flipLinear(uint32_t iova, uint32_t strideBytes,
         if (out) *out = r;
         return r.error;
     }
-    if (iova == 0u || (iova & 3u) != 0u || strideBytes < (uint32_t)width_ * 4u ||
+    const uint32_t bpp = rgb565_ ? 2u : 4u;
+    if (iova == 0u || (iova & 3u) != 0u || strideBytes < (uint32_t)width_ * bpp ||
         (strideBytes & 3u) != 0u || strideBytes > 0xffffu ||
         uint64_t(iova)+uint64_t(strideBytes)*height_ > (1ull<<32)) {
         r.error = DpDpuError::BufferInvalid;

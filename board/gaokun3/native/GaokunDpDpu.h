@@ -212,7 +212,8 @@ public:
     DpDpuError prepareSolid(const DpDisplayMode &mode, uint32_t argbColor,
                             DpDpuResult *out = nullptr);
     DpDpuError prepareLinear(const DpDisplayMode &mode, uint32_t iova,
-                             uint32_t strideBytes, DpDpuResult *out = nullptr);
+                             uint32_t strideBytes, DpDpuResult *out = nullptr,
+                             bool rgb565 = false);
     DpDpuError kickoff(DpDpuResult *out = nullptr);
 
     // Page-flip address/stride of an active linear pipe. Hardware latches the
@@ -230,7 +231,8 @@ public:
 
 private:
     DpDpuError prepare(const DpDisplayMode &mode, bool solid, uint32_t color,
-                       uint32_t iova, uint32_t stride, DpDpuResult &r);
+                       uint32_t iova, uint32_t stride, DpDpuResult &r,
+                       bool rgb565 = false);
     bool rd(uint32_t addr, uint32_t &v) const;
     bool wr(uint32_t addr, uint32_t v);
     bool checkIdle(DpDpuResult &r) const;
@@ -241,6 +243,7 @@ private:
     MmioBus bus_{};
     bool active_ = false;
     bool solid_ = false;
+    bool rgb565_ = false;
     uint32_t iova_ = 0, stride_ = 0, color_ = 0;
     uint16_t width_ = 0, height_ = 0;
     uint32_t writeCount_ = 0;

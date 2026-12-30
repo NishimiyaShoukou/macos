@@ -464,6 +464,13 @@ static bool publish(void *,bool add) {
     if (!staged.properties || !staged.session || !staged.session->token()) return false;
     IOService *parent=IOService::getResourceService();
     if (!parent) return false;
+    // If publishing early during boot (before WindowServer), wait for IOSurfaceRoot
+    // so IOMobileFramebufferLegacy::installDefaultSurface() succeeds cleanly.
+    if (OSDictionary *m = IOService::nameMatching("IOSurfaceRoot")) {
+        IOService *sr = IOService::waitForMatchingService(m, 10000000000ULL);
+        OSSafeReleaseNULL(sr);
+        m->release();
+    }
     IORegistryEntry *duplicate=IORegistryEntry::fromPath("/arm-io/dispext0",gIODTPlane);
     if (duplicate) {duplicate->release();return false;}
     IORegistryEntry *arm=IORegistryEntry::fromPath("/arm-io",gIODTPlane);

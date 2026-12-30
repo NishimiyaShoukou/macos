@@ -13,6 +13,7 @@ struct DpScanSlot {
     size_t capacity;
     uint32_t iova;
     uint32_t stride;
+    bool rgb565 = false;
 };
 
 class DpScanout {
@@ -56,9 +57,20 @@ public:
         if (uintptr_t(src)<uintptr_t(back.cpu)+bytes &&
             uintptr_t(back.cpu)<uintptr_t(src)+length) return false;
         if (!provider_.submitSwap(r)) return false;
-        for (uint32_t y=0;y<r.height;++y)
-            __builtin_memcpy(back.cpu+size_t(y)*back.stride,
-                             src+size_t(y)*r.strideBytes,size_t(r.width)*4u);
+        if (back.rgb565) {
+            for (uint32_t y=0;y<r.height;++y) {
+                const uint32_t *in=reinterpret_cast<const uint32_t *>(src+size_t(y)*r.strideBytes);
+                uint16_t *out=reinterpret_cast<uint16_t *>(back.cpu+size_t(y)*back.stride);
+                for (uint32_t x=0;x<r.width;++x) {
+                    const uint32_t p=in[x];
+                    out[x]=uint16_t(((p>>8)&0xf800u)|((p>>5)&0x07e0u)|((p>>3)&0x1fu));
+                }
+            }
+        } else {
+            for (uint32_t y=0;y<r.height;++y)
+                __builtin_memcpy(back.cpu+size_t(y)*back.stride,
+                                 src+size_t(y)*r.strideBytes,size_t(r.width)*4u);
+        }
         if (!sync_(ctx_,back,bytes) ||
             pipe_.flipLinear(back.iova,back.stride)!=DpDpuError::Ok) {
             bound_=false; blocked_=true;
@@ -84,17 +96,31 @@ public:
             uintptr_t(back.cpu)<uintptr_t(src)+length) return false;
         DpSwapRequest norm=r;
         norm.format=kDpPixelFormatBgra8888;
-        norm.strideBytes=back.stride;
+        norm.strideBytes=r.width*4u;
         if (!provider_.submitSwap(norm)) return false;
-        for (uint32_t y=0;y<r.height;++y) {
-            const uint64_t *in=reinterpret_cast<const uint64_t *>(src+size_t(y)*r.strideBytes);
-            uint32_t *out=reinterpret_cast<uint32_t *>(back.cpu+size_t(y)*back.stride);
-            for (uint32_t x=0;x<r.width;++x) {
-                const uint64_t p=in[x];
-                const uint32_t rv=(p&0x8000u)?0u:halfLut[p&0x7fffu];
-                const uint32_t gv=((p>>16)&0x8000u)?0u:halfLut[(p>>16)&0x7fffu];
-                const uint32_t bv=((p>>32)&0x8000u)?0u:halfLut[(p>>32)&0x7fffu];
-                out[x]=0xff000000u|(rv<<16)|(gv<<8)|bv;
+        if (back.rgb565) {
+            for (uint32_t y=0;y<r.height;++y) {
+                const uint64_t *in=reinterpret_cast<const uint64_t *>(src+size_t(y)*r.strideBytes);
+                uint16_t *out=reinterpret_cast<uint16_t *>(back.cpu+size_t(y)*back.stride);
+                for (uint32_t x=0;x<r.width;++x) {
+                    const uint64_t p=in[x];
+                    const uint32_t rv=(p&0x8000u)?0u:halfLut[p&0x7fffu];
+                    const uint32_t gv=((p>>16)&0x8000u)?0u:halfLut[(p>>16)&0x7fffu];
+                    const uint32_t bv=((p>>32)&0x8000u)?0u:halfLut[(p>>32)&0x7fffu];
+                    out[x]=uint16_t(((rv&0xf8u)<<8)|((gv&0xfcu)<<3)|(bv>>3));
+                }
+            }
+        } else {
+            for (uint32_t y=0;y<r.height;++y) {
+                const uint64_t *in=reinterpret_cast<const uint64_t *>(src+size_t(y)*r.strideBytes);
+                uint32_t *out=reinterpret_cast<uint32_t *>(back.cpu+size_t(y)*back.stride);
+                for (uint32_t x=0;x<r.width;++x) {
+                    const uint64_t p=in[x];
+                    const uint32_t rv=(p&0x8000u)?0u:halfLut[p&0x7fffu];
+                    const uint32_t gv=((p>>16)&0x8000u)?0u:halfLut[(p>>16)&0x7fffu];
+                    const uint32_t bv=((p>>32)&0x8000u)?0u:halfLut[(p>>32)&0x7fffu];
+                    out[x]=0xff000000u|(rv<<16)|(gv<<8)|bv;
+                }
             }
         }
         if (!sync_(ctx_,back,bytes) ||
@@ -129,8 +155,9 @@ public:
 private:
     static bool valid(const DpScanSlot &s,const DpDisplayMode &m) {
         const uint64_t n=uint64_t(s.stride)*m.height;
+        const uint32_t bpp=s.rgb565?2u:4u;
         return s.cpu && s.iova && !(s.iova&3u) && !(s.stride&3u) &&
-            s.stride>=uint32_t(m.width)*4u && s.stride<=65535u &&
+            s.stride>=uint32_t(m.width)*bpp && s.stride<=65535u &&
             n && n<=s.capacity && n<=UINTPTR_MAX-uintptr_t(s.cpu) &&
             uint64_t(s.iova)+n <= (1ull<<32);
     }

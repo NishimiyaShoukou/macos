@@ -552,14 +552,14 @@ static void dpProbeThread(void *, wait_result_t) {
                     return started;
                 } else if (modeBg == 4u) {
                     // M3B: Native macOS WindowServer Dual-Display (/arm-io/dispext0)!
-                    // 1280x720@60Hz (16:9 full-screen HD, 32-bit BGRA8888 = 3.52 MiB)
+                    // 1920x1080@60Hz (Full HD 16:9, RGB565 = 4,147,200 bytes = 3.96 MiB)
                     // inside the proven identity-mapped UEFI Display Carveout tail
-                    // (0xc8180000..0xc8510000 < 0xc8600000).
-                    const GaokunDp::DpDisplayMode mode = GaokunDp::dpMode720p60();
+                    // (0xc8180000..0xc8580000 < 0xc8600000).
+                    const GaokunDp::DpDisplayMode mode = GaokunDp::dpMode1080p60();
 
-                    constexpr uint32_t kSlotCap   = 0x390000u; // 3.56 MiB (1280*720*4 = 0x384000)
+                    constexpr uint32_t kSlotCap   = 0x400000u; // 4.00 MiB (1920*1080*2 = 0x3f4800)
                     constexpr uint32_t kFrontIova = 0xc8180000u;
-                    constexpr uint32_t kStride    = 1280u * 4u; // 5120 bytes
+                    constexpr uint32_t kStride    = 1920u * 2u; // 3840 bytes (RGB565)
 
                     static KernelDpBus *sLiveBus = nullptr;
                     sLiveBus = &kbus;
@@ -586,15 +586,15 @@ static void dpProbeThread(void *, wait_result_t) {
                         frontMap->getLength() >= kSlotCap;
 
                     if (mapsOk) {
-                        auto *fcpu = reinterpret_cast<uint8_t *>(frontMap->getVirtualAddress());
-                        GaokunDp::dpFillTestPattern(fcpu, 1280u, 720u, kStride, GaokunDp::DpTestPattern::ColorBars8);
+                        auto *fcpu = reinterpret_cast<uint16_t *>(frontMap->getVirtualAddress());
+                        for (uint32_t i = 0; i < 1920u * 1080u; ++i) fcpu[i] = 0x10a3u;
                         __asm__ volatile("dsb sy" ::: "memory");
                     }
 
                     GaokunDp::DpDpuResult dprep{}, dkick{};
                     dpPhase(83,"m3b-dpu-prep");
                     const auto perr = mapsOk
-                        ? dpu.prepareLinear(mode, kFrontIova, kStride, &dprep)
+                        ? dpu.prepareLinear(mode, kFrontIova, kStride, &dprep, true)
                         : GaokunDp::DpDpuError::BufferInvalid;
                     GaokunDp::DpStream stream(bus, GaokunDp::kDpPortC0, hw.ctrl());
                     GaokunDp::DpStreamResult sres{};
@@ -656,7 +656,7 @@ static void dpProbeThread(void *, wait_result_t) {
                         inp.edid = &synthEdid;
                         inp.index = 0u;
                         const GaokunDp::DpScanSlot slot{
-                            reinterpret_cast<uint8_t *>(frontMap->getVirtualAddress()), kSlotCap, kFrontIova, kStride
+                            reinterpret_cast<uint8_t *>(frontMap->getVirtualAddress()), kSlotCap, kFrontIova, kStride, true
                         };
                         inp.front = slot;
                         inp.back  = slot;
@@ -920,7 +920,7 @@ static int sysctlDpSwitch SYSCTL_HANDLER_ARGS {
     const char *name=lane==kLaneUsb?"usb":lane==kLaneVideo?"dp":
         lane==kLaneUsbPreparing?"transition":lane==kLaneIdle?"idle":"fault";
     const auto r=__atomic_load_n(&gDpLatest,__ATOMIC_ACQUIRE);
-    snprintf(msg,sizeof(msg),"R20 step=%u mode=%u phase=%u mux=%u hpd=%u aux_ok=%u enabled=%u lane=%s parked=%u route=%u parks=%u resumes=%u errors=%u\n",
+    snprintf(msg,sizeof(msg),"R22 step=%u mode=%u phase=%u mux=%u hpd=%u aux_ok=%u enabled=%u lane=%s parked=%u route=%u parks=%u resumes=%u errors=%u\n",
              __atomic_load_n(&gDpSubstep,__ATOMIC_ACQUIRE),dpMode(r),__atomic_load_n(&gDpPhase,__ATOMIC_ACQUIRE),(r>>2)&3u,(r>>8)&1u,
              unsigned(r && __atomic_load_n(&gDpAuxPassed,__ATOMIC_ACQUIRE)==r),
              __atomic_load_n(&gDpSwitchEnabled,__ATOMIC_ACQUIRE),name,
@@ -1002,6 +1002,18 @@ extern "C" void gaokun_dp_ec_update(unsigned port, unsigned cc, unsigned mux,
     ec.hpd = uint8_t(hpd & 1u);
     ec.irq = uint8_t(irq & 1u);
     __atomic_store_n(&gDpIrq, unsigned(ec.irq), __ATOMIC_RELEASE);
-    dpRecordRoute(dpRoute(ec));
+    const uint32_t route = dpRecordRoute(dpRoute(ec));
+    // Auto-start M3B 1280x720@60Hz desktop when a DP-only monitor is attached
+    // under gk-dp-probe=3, so /arm-io/dispext0 is published before WindowServer
+    // launches (zero manual sysctl or WindowServer restart needed).
+    if (bg == 3u && ec.mux == 2u && ec.hpd == 1u && ec.cc < 2u) {
+        static uint32_t sAutoArmed = 0;
+        uint32_t zero = 0;
+        if (__atomic_compare_exchange_n(&sAutoArmed, &zero, 1u, false,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+            __atomic_store_n(&gDpCommand, (route & ~kDpRouteMask) | 4u, __ATOMIC_RELEASE);
+            __atomic_store_n(&gDpSwitchEnabled, 1u, __ATOMIC_RELEASE);
+        }
+    }
     dpSchedule();
 }
