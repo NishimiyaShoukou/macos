@@ -550,15 +550,15 @@
 +  // Like ucsi_huawei_gaokun, consume one pending connector per read.
 +  // A fresh read must precede the next ACK. A quiet snapshot can seed
 +  // the cached orientation but must not undo a delivered disconnect.
-+  // Leave masked bits pending. A C1-only bit must not block C0
-+  // seeding or a later C0 event. Read fresh before every ACK.
++  // Drain one pending connector per read even outside mask (un-ACKed C1 stalls
++  // queued C0 snapshots); keep g_usbOrientation[] strictly limited to mask.
 +  const unsigned owned = pending & mask;
-+  const unsigned event = owned & (0U - owned);
++  const unsigned event = pending & (0U - pending);
 +  for (unsigned port = 0; port < 2; ++port) {
 +    const unsigned bit = 1U << port;
 +    if ((mask & bit) && (!owned || event == bit))
 +      gDpMonitor.sample(port, resp[4 + 2 * port], resp[5 + 2 * port], event == bit);
-+    if (!(mask & bit) || (event ? event != bit : (seen & bit) != 0)) continue;
++    if (!(mask & bit) || (owned ? event != bit : (seen & bit) != 0)) continue;
 +    const uint8_t dcc = resp[4 + 2 * port];
 +    const unsigned cc = dcc & 3U, mux = (dcc >> 2) & 3U;
 +    // Do not request a USB-only retrain for a DP alternate mode.
