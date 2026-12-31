@@ -286,10 +286,9 @@ DpDpuError DpDpuPipe::prepare(const DpDisplayMode &mode, bool solid,
         return r.error;
     }
     const bool band = qhdProbe && !solid;
-    // Only the R34 packed QHD test uses a full-width standalone LM2.
-    const bool packedQhd = packedTrial && rgb565 && !solid && mode.width==2560u && mode.height==1440u &&
-        mode.pixelClockKHz==241700u && mode.hTotal==2720u && mode.vTotal==1481u &&
-        stride==5120u && packedHeight>0u && packedHeight<=mode.height &&
+    // Native 2560x1440 single-LM2 path (RGB565 stride=5120 or BGRA8888 stride=10240).
+    const bool packedQhd = packedTrial && !solid && mode.width==2560u && mode.height==1440u &&
+        stride==(rgb565 ? 5120u : 10240u) && packedHeight>0u && packedHeight<=mode.height &&
         packedY<=mode.height-packedHeight;
     if (packedTrial && !packedQhd) return r.error=DpDpuError::BadMode;
     const bool twoLm = !qhdProbe && !preview && !packedQhd && mode.width > kDpDpuOneLmMaxWidth;

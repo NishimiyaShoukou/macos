@@ -211,11 +211,20 @@ int main(int argc,char**){
    assert(attempts==1 && dpMode(gDpLatest)==10 && gDpBootRoute==gDpLatest);
    gaokun_dp_ec_update(0,0,2,3,1,1);
    assert(attempts==1);
-   gaokun_dp_ec_update(0,0,0,0,0,0);
-   dpProbeThread(nullptr,0);
+   // Manual cancel on same route does not re-arm.
+   assert(dpRequest(0)==0);
+   __atomic_store_n(&gDpThreadStarted,0u,__ATOMIC_RELEASE);
    gaokun_dp_ec_update(0,0,2,3,1,0);
-   assert(!dpMode(gDpLatest) && !gDpThreadStarted && attempts==1 && !maps);
-   puts("boot arm, IRQ, cancel and no re-arm PASS");
+   assert(!dpMode(gDpLatest) && attempts==1);
+   // Physical unplug + 3 stable replug samples on a new route auto-arms mode 10 again.
+   gaokun_dp_ec_update(0,0,0,0,0,0);
+   gaokun_dp_ec_update(0,0,2,3,1,0);
+   assert(!dpMode(gDpLatest) && attempts==1);
+   gaokun_dp_ec_update(0,0,2,3,1,0);
+   assert(!dpMode(gDpLatest) && attempts==1);
+   gaokun_dp_ec_update(0,0,2,3,1,0);
+   assert(dpMode(gDpLatest)==10 && attempts==2 && gDpBootRoute==gDpLatest);
+   puts("boot arm, IRQ, cancel and hotplug re-arm PASS");
    return 0;
  }
  if(scenario==6){

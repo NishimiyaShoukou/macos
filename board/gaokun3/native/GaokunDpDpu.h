@@ -214,8 +214,9 @@ public:
     // convenience wrappers (prepare + kickoff back-to-back).
     DpDpuError prepareSolid(const DpDisplayMode &mode, uint32_t argbColor,
                             DpDpuResult *out = nullptr);
-    DpDpuError preparePackedTrial(const DpDisplayMode &mode, uint32_t addr, uint32_t stride, DpDpuResult &out) {
-        return prepare(mode,false,0u,addr,stride,out,true,false,false,false,true,mode.height,0u);
+    DpDpuError preparePackedTrial(const DpDisplayMode &mode, uint32_t addr, uint32_t stride,
+                                  DpDpuResult &out, bool rgb565 = true) {
+        return prepare(mode,false,0u,addr,stride,out,rgb565,false,false,false,true,mode.height,0u);
     }
     // R38 packed-trial plane: full 2560x1440 timing/LM2, but VIG2 fetches
     // only planeHeight rows at source y=0 and places them at output y=planeY.

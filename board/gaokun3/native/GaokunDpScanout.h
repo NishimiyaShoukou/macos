@@ -149,16 +149,24 @@ public:
                 for (; x < r.width; ++x) out[x] = uint16_t(cvt(in[x]));
             }
         } else {
+            auto cvt32 = [halfLut](uint64_t p) -> uint32_t {
+                const uint32_t rv=(p&0x8000u)?0u:halfLut[p&0x7fffu];
+                const uint32_t gv=((p>>16)&0x8000u)?0u:halfLut[(p>>16)&0x7fffu];
+                const uint32_t bv=((p>>32)&0x8000u)?0u:halfLut[(p>>32)&0x7fffu];
+                return 0xff000000u|(rv<<16)|(gv<<8)|bv;
+            };
             for (uint32_t y=0;y<r.height;++y) {
                 const uint64_t *in=reinterpret_cast<const uint64_t *>(src+size_t(y)*r.strideBytes);
                 uint32_t *out=reinterpret_cast<uint32_t *>(back.cpu+size_t(y)*back.stride);
-                for (uint32_t x=0;x<r.width;++x) {
-                    const uint64_t p=in[x];
-                    const uint32_t rv=(p&0x8000u)?0u:halfLut[p&0x7fffu];
-                    const uint32_t gv=((p>>16)&0x8000u)?0u:halfLut[(p>>16)&0x7fffu];
-                    const uint32_t bv=((p>>32)&0x8000u)?0u:halfLut[(p>>32)&0x7fffu];
-                    out[x]=0xff000000u|(rv<<16)|(gv<<8)|bv;
+                uint32_t x=0;
+                if ((uintptr_t(out) & 7u) == 0u) {
+                    auto *out64 = reinterpret_cast<uint64_t *>(out);
+                    for (; x + 2u <= r.width; x += 2u) {
+                        out64[x >> 1] = uint64_t(cvt32(in[x])) |
+                                        (uint64_t(cvt32(in[x + 1u])) << 32);
+                    }
                 }
+                for (; x<r.width; ++x) out[x]=cvt32(in[x]);
             }
         }
         if (!sync_(ctx_,back,bytes) ||

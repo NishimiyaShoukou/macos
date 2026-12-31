@@ -153,8 +153,8 @@ static uint32_t gDpLiveMode=0, gDpBootRoute=0;
 static uint32_t gFirstDpMs=0;
 // One manual reservation for the lifetime of this boot. Never recycle a
 // buffer on a failed stop. Allocation does not program the display or SMMU.
-static constexpr unsigned kNativeBytes=5120u*1440u;
-static_assert(kNativeBytes==0x708000u && !(kNativeBytes&0x3fffu));
+static constexpr unsigned kNativeBytes=10240u*1440u;
+static_assert(kNativeBytes==0x00e10000u && !(kNativeBytes&0x3fffu));
 static uint32_t gNativeState=0, gNativeAddress=0;
 static IOBufferMemoryDescriptor *gNativeMem=nullptr;
 static uint8_t *gNativeCpu=nullptr;
@@ -1158,7 +1158,7 @@ static void dpProbeThread(void *, wait_result_t) {
                         return false;
                     }
                     if (nativeQhd) {
-                        appendFmt(reportBuf,reportCap,pos,"qhd_native=2560x1440 stride=5120 bytes=7372800 scaling=off\n");
+                        appendFmt(reportBuf,reportCap,pos,"qhd_native=2560x1440 fmt=bgra8888 stride=10240 bytes=14745600 scaling=off\n");
                         dpPhase(80,"native-qhd-map");
                         dpPublish(reportBuf);
                     } else if (preview) {
@@ -1192,20 +1192,25 @@ static void dpProbeThread(void *, wait_result_t) {
                     auto *frontMem = nativeQhd ? nullptr : IODeviceMemory::withRange(kFrontIova, kSlotCap);
                     IOMemoryMap *frontMap = frontMem ? frontMem->map(kIOMapAnywhere | kIOMapWriteCombineCache) : nullptr;
                     if (frontMem) frontMem->release();
-                    const uint32_t scanStride=nativeQhd?5120u:kStride;
+                    const uint32_t scanStride=nativeQhd?10240u:kStride;
                     const uint32_t scanCap=nativeQhd?kNativeBytes:kSlotCap;
                     auto *cpu=nativeQhd?gNativeCpu:(frontMap?reinterpret_cast<uint8_t *>(frontMap->getVirtualAddress()):nullptr);
                     const uint32_t scanAddr=nativeQhd?gNativeAddress:kFrontIova;
                     const bool mapsOk=cpu && (nativeQhd ? nativeReady() : frontMap && frontMap->getLength()>=scanCap);
                     if (mapsOk) {
-                        auto *fcpu=reinterpret_cast<uint16_t *>(cpu);
-                        for (uint32_t i=0;i<(nativeQhd?2560u*1440u:1920u*1080u);++i) fcpu[i]=0x10a3u;
+                        if (nativeQhd) {
+                            auto *fcpu=reinterpret_cast<uint32_t *>(cpu);
+                            for (uint32_t i=0;i<2560u*1440u;++i) fcpu[i]=0xff101418u;
+                        } else {
+                            auto *fcpu=reinterpret_cast<uint16_t *>(cpu);
+                            for (uint32_t i=0;i<1920u*1080u;++i) fcpu[i]=0x10a3u;
+                        }
                         __asm__ volatile("dsb sy" ::: "memory");
                     }
                     GaokunDp::DpDpuResult dprep{}, dkick{};
                     dpPhase(83,"m3b-dpu-prep");
                     const auto perr = mapsOk
-                        ? nativeQhd ? dpu.preparePackedTrial(mode,scanAddr,scanStride,dprep) : (preview ? (scaled ? dpu.prepareScaledPreview(mode,dprep) : dpu.preparePreview(mode,dprep)) : dpu.prepareLinear(mode, kFrontIova, kStride, &dprep, true))
+                        ? nativeQhd ? dpu.preparePackedTrial(mode,scanAddr,scanStride,dprep,false) : (preview ? (scaled ? dpu.prepareScaledPreview(mode,dprep) : dpu.preparePreview(mode,dprep)) : dpu.prepareLinear(mode, kFrontIova, kStride, &dprep, true))
                         : GaokunDp::DpDpuError::BufferInvalid;
                     GaokunDp::DpStream stream(bus, GaokunDp::kDpPortC0, hw.ctrl());
                     GaokunDp::DpStreamResult sres{};
@@ -1277,7 +1282,7 @@ static void dpProbeThread(void *, wait_result_t) {
                         inp.edid = &synthEdid;
                         inp.index = 0u;
                         const GaokunDp::DpScanSlot slot{
-                            cpu, scanCap, scanAddr, scanStride, true
+                            cpu, scanCap, scanAddr, scanStride, !nativeQhd
                         };
                         inp.front = slot;
                         inp.back  = slot;
@@ -1655,7 +1660,7 @@ static int sysctlDpSwitch SYSCTL_HANDLER_ARGS {
     const char *name=lane==kLaneUsb?"usb":lane==kLaneVideo?"dp":
         lane==kLaneUsbPreparing?"transition":lane==kLaneIdle?"idle":"fault";
     const auto r=__atomic_load_n(&gDpLatest,__ATOMIC_ACQUIRE);
-    snprintf(msg,sizeof(msg),"R38 step=%u mode=%u phase=%u mux=%u hpd=%u aux_ok=%u enabled=%u lane=%s parked=%u route=%u parks=%u resumes=%u errors=%u live_mode=%u first_dp_ms=%u wc=%u\n",
+    snprintf(msg,sizeof(msg),"R40 step=%u mode=%u phase=%u mux=%u hpd=%u aux_ok=%u enabled=%u lane=%s parked=%u route=%u parks=%u resumes=%u errors=%u live_mode=%u first_dp_ms=%u wc=%u\n",
              __atomic_load_n(&gDpSubstep,__ATOMIC_ACQUIRE),dpMode(r),__atomic_load_n(&gDpPhase,__ATOMIC_ACQUIRE),(r>>2)&3u,(r>>8)&1u,
              unsigned(r && __atomic_load_n(&gDpAuxPassed,__ATOMIC_ACQUIRE)==r),
              __atomic_load_n(&gDpSwitchEnabled,__ATOMIC_ACQUIRE),name,
@@ -1739,30 +1744,33 @@ extern "C" void gaokun_dp_ec_update(unsigned port, unsigned cc, unsigned mux,
     ec.irq = uint8_t(irq & 1u);
     __atomic_store_n(&gDpIrq, unsigned(ec.irq), __ATOMIC_RELEASE);
     const uint32_t route = dpRecordRoute(dpRoute(ec));
-    // R35: EC thread is the sole writer. Include attachment generation
-    // so a disconnect or transient PD state restarts qualification.
+    // R40: EC thread is the sole writer. Auto-arm native 2K (mode=10) at boot
+    // and on physical replug (new route generation after 3 stable samples).
+    // Manual cancel (run=0) or IRQ on the same route never re-arms.
     static uint32_t candidate=0, samples=0;
-    if (bg==3u && !__atomic_load_n(&gDpBootRoute,__ATOMIC_ACQUIRE)) {
+    if (bg==3u && ec.mux==2u && ec.hpd==1u && ec.cc<2u && (ec.pin==3u || ec.pin==9u)) {
         if (route!=candidate) { candidate=route; samples=0; }
         if (samples<3u) ++samples;
         uint64_t ns=0;
         absolutetime_to_nanoseconds(mach_absolute_time(),&ns);
-        uint32_t zero=0;
-        if (ec.hpd && ec.mux==2u) {
-            uint32_t unset=0;
-            __atomic_compare_exchange_n(&gFirstDpMs,&unset,unsigned(ns/1000000ull),false,
-                                        __ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE);
-        }
-        if (samples==3u && dpEarlyCable(bg,route,ns) && !dpUsbBusy() &&
-            !__atomic_load_n(&gDpSwitchEnabled,__ATOMIC_ACQUIRE) &&
-            __atomic_compare_exchange_n(&gDpBootRoute,&zero,route,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)) {
-            uint32_t empty=0;
-            if (__atomic_compare_exchange_n(&gDpCommand,&empty,(route&~kDpRouteMask)|10u,false,
+        uint32_t unset=0;
+        __atomic_compare_exchange_n(&gFirstDpMs,&unset,unsigned(ns/1000000ull),false,
+                                    __ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE);
+        const uint32_t lastArmed=__atomic_load_n(&gDpBootRoute,__ATOMIC_ACQUIRE);
+        if (samples==3u && route!=lastArmed && !dpUsbBusy() &&
+            __atomic_load_n(&gDpLane,__ATOMIC_ACQUIRE)==kLaneIdle &&
+            !__atomic_load_n(&gDpThreadStarted,__ATOMIC_ACQUIRE)) {
+            uint32_t expected=lastArmed;
+            if (__atomic_compare_exchange_n(&gDpBootRoute,&expected,route,false,
                                             __ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)) {
+                __atomic_store_n(&gDpCommand,(route&~kDpRouteMask)|10u,__ATOMIC_RELEASE);
                 __atomic_store_n(&gDpSwitchEnabled,1u,__ATOMIC_RELEASE);
-                IOLog("GK3DP-R39: boot arm native 2K ms=%u route=%u\n",unsigned(ns/1000000ull),route);
+                IOLog("GK3DP-R40: auto-arm native 2K ms=%u route=%u\n",
+                      unsigned(ns/1000000ull),route);
             }
         }
+    } else if (bg==3u) {
+        candidate=0; samples=0;
     }
     // Only explicit opt-in gk-dp-probe=4 auto-arms M3B (mode=4) once at boot
     // when C0 is already in DP-only mode (mux=2, hpd=1) and USB3 is not busy.
