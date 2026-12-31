@@ -219,7 +219,7 @@ static void publishLowAlloc() {
              gLowAddress,kLowBytes,__atomic_load_n(&gLowState,__ATOMIC_ACQUIRE));
     dpPublish(text);
 }
-static bool dpEarlyCable(unsigned bg, unsigned route, uint64_t ns) {
+[[maybe_unused]] static bool dpEarlyCable(unsigned bg, unsigned route, uint64_t ns) {
     return bg==3u && ns<90000000000ull && ((route&0x3feu)==0x338u || (route&0x3ffu)==0x399u);
 }
 static unsigned dpMode(unsigned r) {
