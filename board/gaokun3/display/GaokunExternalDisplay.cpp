@@ -10,6 +10,7 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/IOWorkLoop.h>
 #include <kern/clock.h>
+#include <pexpert/pexpert.h>
 #include <kern/thread.h>
 #include <libkern/c++/OSBoolean.h>
 #include <libkern/OSKextLib.h>
@@ -20,6 +21,8 @@
 
 extern "C" {
 void flush_dcache64(addr64_t addr, unsigned count, int phys);
+bool gaokun_desktop_live(void) __attribute__((weak_import));
+bool native_adreno_fences(uint32_t *, uint32_t *) __attribute__((weak_import));
 IOMemoryDescriptor *native_legacy_surface_descriptor(OSObject *);
 uint64_t native_legacy_surface_width(OSObject *);
 uint64_t native_legacy_surface_height(OSObject *);
@@ -53,9 +56,13 @@ static uint8_t *extHalfTable() {
     if (table) return table;
     auto *made = static_cast<uint8_t *>(IOMalloc(32768));
     if (!made) return nullptr;
+    // Match NativeLegacyDisplay: fb-half=2 surfaces are already gamma-encoded.
+    unsigned mode = 1;
+    PE_parse_boot_argn("fb-half", &mode, sizeof(mode));
+    const uint16_t *thresholds = mode == 2 ? native_half::kEncoded : native_half::kLinear;
     unsigned code = 0;
     for (unsigned bits = 0; bits < 32768; ++bits) {
-        while (code < 255 && bits >= native_half::kLinear[code]) ++code;
+        while (code < 255 && bits >= thresholds[code]) ++code;
         made[bits] = (bits >= 0x7c00) ? (bits == 0x7c00 ? 255 : 0) : uint8_t(code);
     }
     if (!__sync_bool_compare_and_swap(&table, static_cast<uint8_t *>(nullptr), made))
@@ -95,6 +102,23 @@ class GaokunExternalDisplay final : public IOMobileFramebufferLegacy {
     CachedMap mapCache[4]{};
     uint32_t mapUseClock = 0;
     bool online=false,submitting=false;
+    const OriginalLegacySwapRequest *producerRequest = nullptr;
+    uint32_t producerTarget = 0, queryMisses = 0;
+    bool producerDone(const OriginalLegacySwapRequest *request) {
+        if (!gaokun_desktop_live || !native_adreno_fences || !gaokun_desktop_live()) return true;
+        uint32_t issued = 0, done = 0;
+        if (!native_adreno_fences(&issued, &done)) {
+            if (++queryMisses == 60u)
+                IOLog("GK3DP-EXT: GPU fence unavailable for 60 polls, deferring copy\n");
+            return false;
+        }
+        queryMisses = 0;
+        if (request != producerRequest) {
+            producerTarget = issued;
+            producerRequest = request;
+        }
+        return int32_t(done - producerTarget) >= 0;
+    }
     char uuid[37]{};
 
     void clearMapCache() {
@@ -144,6 +168,7 @@ class GaokunExternalDisplay final : public IOMobileFramebufferLegacy {
         return false;
     }
     void forgetValidated(const OriginalLegacySwapRequest *r) {
+        if (producerRequest == r) producerRequest = nullptr;
         for (auto &e : validated) if (e == r) e = nullptr;
     }
     static OSObject *layer0Surface(const OriginalLegacySwapRequest *request) {
@@ -233,7 +258,7 @@ class GaokunExternalDisplay final : public IOMobileFramebufferLegacy {
         return surface;
     }
     void drain() {
-        online=false;epoch=0;inFlight=nullptr;
+        online=false;epoch=0;inFlight=nullptr;producerRequest=nullptr;queryMisses=0;
         for (auto &e : validated) e = nullptr;
         clearMapCache();
         // Never report a cancelled frame as shown.
@@ -331,6 +356,8 @@ public:
             if (++skip <= 5) IOLog("GK3DP-EXT: kick-skip s=%d ready=%u\n", s?1:0, (s && session)?unsigned(session->ready(s)):0u);
             return;
         }
+        if (!producerDone(r)) return;
+        producerRequest=nullptr;
         submitting=true;
         const uint32_t fmt=native_legacy_surface_format(s);
         const uint32_t planes=native_legacy_surface_planes(s);
