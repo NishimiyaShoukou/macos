@@ -147,7 +147,10 @@ static uint32_t gDpParked = 0;
 static uint32_t gDpSwitchEnabled = 0;
 // No active probe on boot. Bind a manual request to one physical route epoch.
 static uint32_t gDpCommand=0, gDpAuxPassed=0, gDpPhase=0;
-static uint32_t gDpLiveMode=0;
+static uint32_t gDpLiveMode=0, gDpBootRoute=0;
+static bool dpEarlyCable(unsigned bg, unsigned route, uint64_t ns) {
+    return bg==3u && ns<25000000000ull && (route&0x3feu)==0x338u;
+}
 static unsigned dpMode(unsigned r) {
     const auto token=__atomic_load_n(&gDpCommand,__ATOMIC_ACQUIRE);
     return r && (token>>10)==(r>>10) ? token&15u : 0u;
@@ -399,7 +402,8 @@ static DpMdssSmmuInfo dpProbeMdssSmmuRo() {
 static void dpProbeThread(void *, wait_result_t) {
     thread_set_thread_name(current_thread(), "gaokun-dp-probe");
     // Keep the boot settle window, debounce later cable edges more briefly.
-    IOSleep(__atomic_load_n(&gDpCompleted,__ATOMIC_ACQUIRE) ? 250 : 1500);
+    const bool early=gDpPendingRoute==__atomic_load_n(&gDpBootRoute,__ATOMIC_ACQUIRE);
+    IOSleep(early || __atomic_load_n(&gDpCompleted,__ATOMIC_ACQUIRE) ? 250 : 1500);
 
     const unsigned modeBg=dpMode(gDpPendingRoute);
     GaokunDp::DpProbeRequest req{};
@@ -532,6 +536,16 @@ static void dpProbeThread(void *, wait_result_t) {
                 }
             };
             auto runVideo = [&]() -> bool {
+                if (early && modeBg==8u) {
+                    const auto &id=res.edid.info;
+                    if (!id.valid || id.manufacturer[0]!='H' || id.manufacturer[1]!='K' ||
+                        id.manufacturer[2]!='C' || id.productCode!=0x2776u ||
+                        !dpStillConnected(req.ec)) {
+                        appendFmt(reportBuf,reportCap,pos,"m2_abort=boot_sink_changed\n");
+                        return false;
+                    }
+                    IOLog("GK3DP-R33: boot sink verified\n");
+                }
                 if (!dpStillConnected(req.ec)) return false;
                 const bool reverse = (res.ec.cc == 1u);
                 // Match Linux qmp_combo_com_init PCS power-down bit (8-bit masked).
@@ -932,14 +946,17 @@ static void dpProbeThread(void *, wait_result_t) {
                               GaokunDp::dpDpuErrorName(perr), GaokunDp::dpStreamErrorName(serr),
                               GaokunDp::dpDpuErrorName(kerr));
                     __atomic_store_n(&gDpLiveMode,0u,__ATOMIC_RELEASE);
-                    // Keep the timing source live until the idle handshake.
+                    // Let the final CTL flush complete while video is running.
                     const bool sentVideo=serr==GaokunDp::DpStreamError::Ok;
-                    if (sentVideo) stream.pushIdle();
                     if (connected) {
                         stopOk = GaokunDp::nativeDesktopStopFetch();
                     } else {
                         stopOk = dpu.stop() == GaokunDp::DpDpuError::Ok;
                     }
+                    appendFmt(reportBuf,reportCap,pos,"fetch_stop=%u dpu=%s rb=%x guard=%u\n",
+                              unsigned(stopOk),GaokunDp::dpDpuErrorName(dpu.last().error),
+                              dpu.last().failedReadback,unsigned(dpu.last().guardOk));
+                    if (sentVideo) stream.pushIdle();
                     if (perr == GaokunDp::DpDpuError::Ok) {
                         stream.stop();
                         appendFmt(reportBuf,reportCap,pos,"idle_confirmed=%u\n",unsigned(stream.idleConfirmed()));
@@ -1160,7 +1177,7 @@ static int sysctlDpSwitch SYSCTL_HANDLER_ARGS {
     const char *name=lane==kLaneUsb?"usb":lane==kLaneVideo?"dp":
         lane==kLaneUsbPreparing?"transition":lane==kLaneIdle?"idle":"fault";
     const auto r=__atomic_load_n(&gDpLatest,__ATOMIC_ACQUIRE);
-    snprintf(msg,sizeof(msg),"R32 step=%u mode=%u phase=%u mux=%u hpd=%u aux_ok=%u enabled=%u lane=%s parked=%u route=%u parks=%u resumes=%u errors=%u live_mode=%u\n",
+    snprintf(msg,sizeof(msg),"R33 step=%u mode=%u phase=%u mux=%u hpd=%u aux_ok=%u enabled=%u lane=%s parked=%u route=%u parks=%u resumes=%u errors=%u live_mode=%u\n",
              __atomic_load_n(&gDpSubstep,__ATOMIC_ACQUIRE),dpMode(r),__atomic_load_n(&gDpPhase,__ATOMIC_ACQUIRE),(r>>2)&3u,(r>>8)&1u,
              unsigned(r && __atomic_load_n(&gDpAuxPassed,__ATOMIC_ACQUIRE)==r),
              __atomic_load_n(&gDpSwitchEnabled,__ATOMIC_ACQUIRE),name,
@@ -1244,7 +1261,22 @@ extern "C" void gaokun_dp_ec_update(unsigned port, unsigned cc, unsigned mux,
     ec.irq = uint8_t(irq & 1u);
     __atomic_store_n(&gDpIrq, unsigned(ec.irq), __ATOMIC_RELEASE);
     const uint32_t route = dpRecordRoute(dpRoute(ec));
-    // Keep gk-dp-probe=1..3 strictly manual (never auto-enable USB/DP switching).
+    // R33 trial: one attempt on the boot cable. No re-arm on later HPD.
+    if (bg==3u && !__atomic_load_n(&gDpBootRoute,__ATOMIC_ACQUIRE)) {
+        uint64_t ns=0;
+        absolutetime_to_nanoseconds(mach_absolute_time(),&ns);
+        uint32_t zero=0;
+        if (dpEarlyCable(bg,route,ns) &&
+            !__atomic_load_n(&gDpSwitchEnabled,__ATOMIC_ACQUIRE) &&
+            __atomic_compare_exchange_n(&gDpBootRoute,&zero,route,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)) {
+            uint32_t empty=0;
+            if (__atomic_compare_exchange_n(&gDpCommand,&empty,(route&~kDpRouteMask)|8u,false,
+                                            __ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)) {
+                __atomic_store_n(&gDpSwitchEnabled,1u,__ATOMIC_RELEASE);
+                IOLog("GK3DP-R33: boot arm ms=%u route=%u\n",unsigned(ns/1000000ull),route);
+            }
+        }
+    }
     // Only explicit opt-in gk-dp-probe=4 auto-arms M3B (mode=4) once at boot
     // when C0 is already in DP-only mode (mux=2, hpd=1) and USB3 is not busy.
     if (bg == 4u && ec.mux == 2u && ec.hpd == 1u && ec.cc < 2u && !dpUsbBusy()) {

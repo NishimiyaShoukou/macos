@@ -160,6 +160,7 @@ bool DpDpuPipe::checkIdle(DpDpuResult &r) const {
 
 void DpDpuPipe::disableTarget() {
     stopPending_ = true;
+    stopReadback_=kDpDpuIntf0Base+kIntfStatus;
     // Stop INTF0 first, then tear down CTL2/VIG2/LM2 state. CTL0/CTL1/INTF1/2,
     // VIG0/1 and LM0/1 are never referenced in this function.
     wr(kDpDpuIntf0Base + kIntfTimingEngineEn, 0u);
@@ -194,6 +195,7 @@ void DpDpuPipe::disableTarget() {
     const uint32_t flushMask = twoLm ? kCtlFlushTwoLmIntf : kCtlFlushOneLmIntf;
     wr(kDpDpuCtl2Base + kCtlFlush, flushMask);
     wr(kDpDpuCtl2Base + kCtlStart, 1u);
+    stopReadback_=kDpDpuCtl2Base+kCtlFlush;
     if (!waitFlushCleared(flushMask, 50000u)) return;
     wr(kDpDpuVig2Base + kSsppSrcSize, 0u);
     wr(kDpDpuVig2Base + kSsppSrc0Addr, 0u);
@@ -217,10 +219,12 @@ void DpDpuPipe::disableTarget() {
     wr(kDpDpuCtl2Base + kCtlTop, 0u);
     if (scale_) {
         uint32_t op=0;
+        stopReadback_=kScaler+4u;
         if (!rd(kScaler+4u,op) || op!=savedScale_[kScaleCount-1]) return;
         scale_=false;
     }
     twoLm_ = false;
+    stopReadback_=0;
     stopPending_ = false;
 }
 
@@ -745,6 +749,7 @@ DpDpuError DpDpuPipe::stop(DpDpuResult *out) {
     const uint32_t startWrites = writeCount_;
     disableTarget();
     if (stopPending_) {
+        r.failedReadback=stopReadback_;
         active_ = false;
         r.active = false;
         r.error = DpDpuError::ReadbackFailed;

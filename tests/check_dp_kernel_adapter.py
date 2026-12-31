@@ -97,6 +97,7 @@ static void sleepHook(unsigned);
 #define SYSCTL_OUT(r,b,n) (memcpy(r,b,n),0)
 #define SYSCTL_PROC(...)
 #define OSSafeReleaseNULL(p) do { if (p) { (p)->release(); (p)=nullptr; } } while (0)
+static void absolutetime_to_nanoseconds(uint64_t t,uint64_t *ns){*ns=t;}
 static uint64_t mach_absolute_time(void){static uint64_t t=1000000;t+=1000;return t;}
 static uint64_t mach_continuous_time(void){return mach_absolute_time();}
 enum {kIOMapAnywhere=1,kIOMapInhibitCache=2,kIOMapWriteCombineCache=4};
@@ -185,6 +186,20 @@ int main(int argc,char**){
  char buf[4096]={};
  auto report=[&](){sysctlDpProbe(nullptr,nullptr,0,buf);return buf;};
  assert(strstr(report(),"idle"));
+ if(scenario==9){
+   gaokun_dp_ec_update(0,0,2,3,0,0);
+   assert(!attempts && !gDpBootRoute);
+   gaokun_dp_ec_update(0,0,2,3,1,0);
+   assert(attempts==1 && dpMode(gDpLatest)==8 && gDpBootRoute==gDpLatest);
+   gaokun_dp_ec_update(0,0,2,3,1,1);
+   assert(attempts==1);
+   gaokun_dp_ec_update(0,0,0,0,0,0);
+   dpProbeThread(nullptr,0);
+   gaokun_dp_ec_update(0,0,2,3,1,0);
+   assert(!dpMode(gDpLatest) && !gDpThreadStarted && attempts==1 && !maps);
+   puts("boot arm, IRQ, cancel and no re-arm PASS");
+   return 0;
+ }
  if(scenario==6){
    assert(dpRequest(1)==ENXIO);
    event();event();assert(!attempts && !maps && !gDpSwitchEnabled);
@@ -369,6 +384,12 @@ int main(int argc,char**){
    event();assert(!gDpThreadStarted);
  }
  KernelDpBus b{};b.virtBase[0]=0x1000;assert(!b.resolve(0xfffffffcu));
+ assert(dpEarlyCable(3,0x738u,1000000000ull));
+ assert(dpEarlyCable(3,0x739u,24999999999ull));
+ assert(!dpEarlyCable(3,0x738u,25000000000ull));
+ assert(!dpEarlyCable(3,0x638u,1u));
+ assert(!dpEarlyCable(3,0x748u,1u));
+ assert(!dpEarlyCable(2,0x738u,1u));
  puts("kernel shim PASS");
 }
 """
@@ -378,7 +399,7 @@ with tempfile.TemporaryDirectory() as t:
     subprocess.run([shutil.which('g++') or r'D:\mingw64\bin\g++.exe','-std=c++17','-O2','-Wall','-Wextra','-Wno-unused-function','-fstack-usage','-I',str(native),'adapter.cpp','-o','adapter.exe'],cwd=t,check=True)
     subprocess.run([str(path/'adapter.exe')],cwd=t,check=True)
     subprocess.run([str(path/"adapter.exe"),"zero-clocks"],cwd=t,check=True)
-    for scenario in range(1,9):
+    for scenario in range(1,10):
         subprocess.run([str(path/"adapter.exe")]+["mock"]*(scenario+1),cwd=t,check=True,timeout=10)
     for f in path.glob('*.su'):
         for line in f.read_text().splitlines():

@@ -273,6 +273,7 @@ private:
     DpDpuDsiGuard guardBefore_{};
     DpDpuResult preparedResult_{};
     DpDpuResult last_{};
+    uint32_t stopReadback_=0;
 };
 
 } // namespace GaokunDp
