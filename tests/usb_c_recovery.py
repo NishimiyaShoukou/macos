@@ -29,7 +29,7 @@ usb_table=phy.split('constexpr QmpWrite kPcsUsb[]={')[1].split('};')[0]
 usb_offsets=[int(x,16) for x in re.findall(r'\{(0x[0-9a-f]+),',usb_table)]
 assert usb_offsets==[0x018,0x03c,0x000] and 'pcsUsb=0x1700' in phy
 body='\n'.join(s[1:] for s in patch.splitlines() if s.startswith('+'))
-refresh=body[body.index('static void refreshUsbOrientation'):].split('\n}',1)[0]+'\n}'
+refresh=(body[body.index('struct GkDpMonitor'):body.index('static void refreshUsbOrientation')]+body[body.index('static void refreshUsbOrientation'):].split('\n}',1)[0]+'\n}').replace('if (gaokun_dp_ec_update) ', '')
 call=next(s for s in body.splitlines() if 'refreshUsbOrientation(mask)' in s)
 test=r"""
 #define GK3_BOOTARG_HOST 1
@@ -47,12 +47,16 @@ extern "C" bool PE_parse_boot_argn(const char *key,void *out,int len) {
 #include <cassert>
 #include <cstdio>
 volatile uint32_t g_usbOrientation[2]={UINT32_MAX,UINT32_MAX};
+static unsigned g_dpCalls=0, g_dpPort=99, g_dpCc=99, g_dpMux=99, g_dpPin=99, g_dpHpd=99;
+extern "C" void gaokun_dp_ec_update(unsigned port, unsigned cc, unsigned mux, unsigned pin, unsigned hpd, unsigned) {
+    ++g_dpCalls; g_dpPort=port; g_dpCc=cc; g_dpMux=mux; g_dpPin=pin; g_dpHpd=hpd;
+}
 struct Mock {
-    unsigned pending=0, dcc=4, reads=0, ack=0, fail=0;
+    unsigned pending=0, dcc=4, ddi=0, reads=0, ack=0, fail=0;
     int ecRequest(uint8_t* q,unsigned, uint8_t* v,unsigned) {
         if(q[1]==0xd3) {
             reads++;
-            v[2]=2;v[3]=pending;v[4]=dcc;v[6]=5;
+            v[2]=2;v[3]=pending;v[4]=dcc;v[5]=ddi;v[6]=5;
             return fail;
         }
         assert(q[1]==0xd2 && q[3] && (pending&q[3]));
@@ -94,6 +98,11 @@ int main() {
     }
     g_ec.pending=1;g_ec.fail=1;g_ec.ack=0;tick(1);
     assert(!g_ec.ack && g_usbOrientation[0]==UINT32_MAX);
+    // Unowned C1 pending bit (pending=2) must not block initial C0 DP-only (mux=2, hpd=1) detection.
+    g_ec.fail=0; g_ec.pending=2; g_ec.dcc=8; g_ec.ddi=0x13; g_ec.ack=0; g_dpCalls=0;
+    tick(1);
+    assert(g_dpCalls==1 && g_dpPort==0 && g_dpCc==0 && g_dpMux==2 && g_dpPin==3 && g_dpHpd==1);
+    assert(g_ec.pending==2 && g_ec.ack==0);
     for(unsigned ps=0;ps<=65535;++ps) {
         const unsigned speed=(ps>>10)&15;
         const bool active=(speed==4||speed==5) && (ps&3)==3 && !(ps&(8|16)) && (ps&512) && !(ps&480);
