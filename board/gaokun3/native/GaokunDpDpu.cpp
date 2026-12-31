@@ -163,10 +163,8 @@ void DpDpuPipe::disableTarget() {
     stopStage_=1; stopValue_=0;
     stopPending_ = true;
     stopReadback_=kDpDpuIntf0Base+kIntfStatus;
-    // Stage the empty external composition before disabling the timing
-    // engine. The last CTL2 flush needs a frame boundary on SC8280XP.
-    wr(kDpDpuCtl2Base + kCtlIntfActive, 0u);
-    wr(kDpDpuCtl2Base + kCtlIntfMaster, 0u);
+    // Stage empty VIG2/LM2 composition while INTF0 is STILL active in CTL2 so
+    // the next hardware VSync cleanly latches and self-clears CTL2_FLUSH.
     wr(kDpDpuCtl2Base + kCtlFetchPipeActive, 0u);
     const bool twoLm = twoLm_;
     wr(kDpDpuCtl2Base + kCtlLayerLm2, 0u);
@@ -175,17 +173,18 @@ void DpDpuPipe::disableTarget() {
         wr(kDpDpuCtl2Base + kCtlLayerLm3, 0u);
         wr(kDpDpuCtl2Base + kCtlLayerExtLm3, 0u);
     }
-    wr(kDpDpuCtl2Base + kCtlMerge3dActive, 0u);
-    if (twoLm) wr(kDpDpuCtl2Base + kCtlMerge3dFlush, kDpMerge1Mask);
-    wr(kDpDpuCtl2Base + kCtlIntfFlush, 1u);
-    const uint32_t flushMask = twoLm ? kCtlFlushTwoLmIntf : kCtlFlushOneLmIntf;
-    wr(kDpDpuCtl2Base + kCtlFlush, flushMask);
+    const uint32_t detachFlush = twoLm ? kCtlFlushFlipTwoLm : kCtlFlushFlip;
+    wr(kDpDpuCtl2Base + kCtlFlush, detachFlush);
     wr(kDpDpuCtl2Base + kCtlStart, 1u);
-    if (active_) (void)waitFlushCleared(flushMask,35000u);
+    if (active_) (void)waitFlushCleared(detachFlush, 35000u);
+    // Now disable INTF0 timing engine and wait for hardware frame end.
     wr(kDpDpuIntf0Base + kIntfTimingEngineEn, 0u);
-    // Allow a complete 60Hz scan period before dismantling the active
-    // interface. The enable status alone can change before the last latch.
-    if (active_) bus_.delayUs(bus_.ctx,18000u);
+    if (active_) bus_.delayUs(bus_.ctx, 18000u);
+    // Detach INTF0/Merge3D from CTL2 only after timing engine is stopped.
+    wr(kDpDpuCtl2Base + kCtlIntfActive, 0u);
+    wr(kDpDpuCtl2Base + kCtlIntfMaster, 0u);
+    wr(kDpDpuCtl2Base + kCtlMerge3dActive, 0u);
+    const uint32_t flushMask = twoLm ? kCtlFlushTwoLmIntf : kCtlFlushOneLmIntf;
     // Wait for the INTF status is_en bit to drop (up to 50 ms) before
     // dismantling the CTL path. Retain mappings if DMA may still be live.
     for (uint32_t waited = 0;;) {
