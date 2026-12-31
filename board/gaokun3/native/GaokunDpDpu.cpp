@@ -267,7 +267,7 @@ void DpDpuPipe::disableTarget() {
 
 DpDpuError DpDpuPipe::prepare(const DpDisplayMode &mode, bool solid,
                               uint32_t color, uint32_t iova, uint32_t stride,
-                              DpDpuResult &r, bool rgb565, bool qhdProbe, bool preview, bool scale) {
+                              DpDpuResult &r, bool rgb565, bool qhdProbe, bool preview, bool scale, bool packedTrial) {
     r = DpDpuResult{};
     r.solid = solid;
     r.colorArgb = color;
@@ -285,7 +285,12 @@ DpDpuError DpDpuPipe::prepare(const DpDisplayMode &mode, bool solid,
         return r.error;
     }
     const bool band = qhdProbe && !solid;
-    const bool twoLm = !qhdProbe && !preview && mode.width > kDpDpuOneLmMaxWidth;
+    // Only the R34 packed QHD test uses a full-width standalone LM2.
+    const bool packedQhd = packedTrial && rgb565 && !solid && mode.width==2560u && mode.height==1440u &&
+        mode.pixelClockKHz==241700u && mode.hTotal==2720u && mode.vTotal==1481u &&
+        stride==5120u;
+    if (packedTrial && !packedQhd) return r.error=DpDpuError::BadMode;
+    const bool twoLm = !qhdProbe && !preview && !packedQhd && mode.width > kDpDpuOneLmMaxWidth;
     if (twoLm) {
         if ((mode.width & 1u) != 0u) {
             r.error = DpDpuError::BadMode; // 2-LM split requires even width

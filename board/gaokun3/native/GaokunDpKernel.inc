@@ -1049,7 +1049,7 @@ static void dpProbeThread(void *, wait_result_t) {
                     GaokunDp::DpDpuPipe dpu(bus);
                     GaokunDp::DpDpuResult dprep{}, dkick{};
                     dpPhase(83,"r34-dpu-prep");
-                    const auto perr=dpu.prepareLinear(tpgMode,uint32_t(qhdPa),kR34Stride,&dprep,true);
+                    const auto perr=dpu.preparePackedTrial(tpgMode,uint32_t(qhdPa),kR34Stride,dprep);
                     GaokunDp::DpStream stream(bus,GaokunDp::kDpPortC0,hw.ctrl());
                     GaokunDp::DpStreamResult sres{};
                     auto serr=GaokunDp::DpStreamError::BadMode;
@@ -1314,7 +1314,7 @@ static int sysctlDpProbe SYSCTL_HANDLER_ARGS {
 // (requires boot arg gk-dp-probe>=3). No persisted arming.
 static int dpRequest(unsigned mode) {
     const auto r=__atomic_load_n(&gDpLatest,__ATOMIC_ACQUIRE);
-    if (!mode) { __atomic_store_n(&gDpCommand,0u,__ATOMIC_RELEASE); return 0; }
+    if (!mode) { __atomic_store_n(&gDpCommand,0x10u,__ATOMIC_RELEASE); return 0; }
     unsigned bg=0;
     if (mode>9 || !PE_parse_boot_argn(GaokunDp::kDpProbeBootArg,&bg,sizeof(bg)) ||
         bg<1 || bg>4 || (mode<=3 && bg<mode) || (mode>=4 && bg<3)) return EINVAL;
@@ -1350,7 +1350,7 @@ static int sysctlDpSwitch SYSCTL_HANDLER_ARGS {
     const char *name=lane==kLaneUsb?"usb":lane==kLaneVideo?"dp":
         lane==kLaneUsbPreparing?"transition":lane==kLaneIdle?"idle":"fault";
     const auto r=__atomic_load_n(&gDpLatest,__ATOMIC_ACQUIRE);
-    snprintf(msg,sizeof(msg),"R34 step=%u mode=%u phase=%u mux=%u hpd=%u aux_ok=%u enabled=%u lane=%s parked=%u route=%u parks=%u resumes=%u errors=%u live_mode=%u first_dp_ms=%u\n",
+    snprintf(msg,sizeof(msg),"R35 step=%u mode=%u phase=%u mux=%u hpd=%u aux_ok=%u enabled=%u lane=%s parked=%u route=%u parks=%u resumes=%u errors=%u live_mode=%u first_dp_ms=%u\n",
              __atomic_load_n(&gDpSubstep,__ATOMIC_ACQUIRE),dpMode(r),__atomic_load_n(&gDpPhase,__ATOMIC_ACQUIRE),(r>>2)&3u,(r>>8)&1u,
              unsigned(r && __atomic_load_n(&gDpAuxPassed,__ATOMIC_ACQUIRE)==r),
              __atomic_load_n(&gDpSwitchEnabled,__ATOMIC_ACQUIRE),name,
@@ -1434,11 +1434,12 @@ extern "C" void gaokun_dp_ec_update(unsigned port, unsigned cc, unsigned mux,
     ec.irq = uint8_t(irq & 1u);
     __atomic_store_n(&gDpIrq, unsigned(ec.irq), __ATOMIC_RELEASE);
     const uint32_t route = dpRecordRoute(dpRoute(ec));
-    // R34 phase 1: boot auto-arm stays off. All DP work is manual so an
-    // 8 MiB system-memory DMA trial cannot race WindowServer at boot.
-    constexpr bool kR34BootAutoArm = false;
-    // R33 trial: one attempt on the boot cable. No re-arm on later HPD.
-    if (kR34BootAutoArm && bg==3u && !__atomic_load_n(&gDpBootRoute,__ATOMIC_ACQUIRE)) {
+    // R35: EC thread is the sole writer. Include attachment generation
+    // so a disconnect or transient PD state restarts qualification.
+    static uint32_t candidate=0, samples=0;
+    if (bg==3u && !__atomic_load_n(&gDpBootRoute,__ATOMIC_ACQUIRE)) {
+        if (route!=candidate) { candidate=route; samples=0; }
+        if (samples<3u) ++samples;
         uint64_t ns=0;
         absolutetime_to_nanoseconds(mach_absolute_time(),&ns);
         uint32_t zero=0;
@@ -1447,25 +1448,27 @@ extern "C" void gaokun_dp_ec_update(unsigned port, unsigned cc, unsigned mux,
             __atomic_compare_exchange_n(&gFirstDpMs,&unset,unsigned(ns/1000000ull),false,
                                         __ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE);
         }
-        if (dpEarlyCable(bg,route,ns) &&
+        if (samples==3u && dpEarlyCable(bg,route,ns) && !dpUsbBusy() &&
             !__atomic_load_n(&gDpSwitchEnabled,__ATOMIC_ACQUIRE) &&
             __atomic_compare_exchange_n(&gDpBootRoute,&zero,route,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)) {
             uint32_t empty=0;
             if (__atomic_compare_exchange_n(&gDpCommand,&empty,(route&~kDpRouteMask)|8u,false,
                                             __ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)) {
                 __atomic_store_n(&gDpSwitchEnabled,1u,__ATOMIC_RELEASE);
-                IOLog("GK3DP-R33: boot arm ms=%u route=%u\n",unsigned(ns/1000000ull),route);
+                IOLog("GK3DP-R35: boot arm ms=%u route=%u\n",unsigned(ns/1000000ull),route);
             }
         }
     }
     // Only explicit opt-in gk-dp-probe=4 auto-arms M3B (mode=4) once at boot
     // when C0 is already in DP-only mode (mux=2, hpd=1) and USB3 is not busy.
-    if (kR34BootAutoArm && bg == 4u && ec.mux == 2u && ec.hpd == 1u && ec.cc < 2u && !dpUsbBusy()) {
+    if (bg == 4u && ec.mux == 2u && ec.hpd == 1u && ec.cc < 2u && !dpUsbBusy()) {
         static uint32_t sAutoArmed = 0;
         uint32_t zero = 0;
         if (__atomic_compare_exchange_n(&sAutoArmed, &zero, 1u, false,
                                         __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
-            __atomic_store_n(&gDpCommand, (route & ~kDpRouteMask) | 4u, __ATOMIC_RELEASE);
+            unsigned empty=0;
+            if (!__atomic_compare_exchange_n(&gDpCommand,&empty,(route & ~kDpRouteMask) | 4u,
+                                             false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)) return;
             __atomic_store_n(&gDpSwitchEnabled, 1u, __ATOMIC_RELEASE);
         }
     }

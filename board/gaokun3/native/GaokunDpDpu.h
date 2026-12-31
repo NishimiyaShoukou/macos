@@ -42,7 +42,7 @@ constexpr uint32_t kDpDpuIntf0Base = 0x0ae35000u; // +0x34000
 
 // SC8280XP DPU 8.0 hardware max_mixer_width=2560; 1-LM handles 1920x1080
 // natively with a single VIG2 + LM2 + PP2 -> INTF0 pipe (no MERGE_3D split).
-constexpr uint32_t kDpDpuOneLmMaxWidth = 2560u; // R34: full 2560 linear uses one LM2 (R25/R28 proven)
+constexpr uint32_t kDpDpuOneLmMaxWidth = 1920u; // generic policy; validated QHD modes use one LM explicitly
 // Linux max_mixer_width=2560 -> two mixers cover up to 5120; keep the
 // single-link DPU first cut at 3840 (4K) with an even split.
 constexpr uint32_t kDpDpuTwoLmMaxWidth = 3840u;
@@ -214,6 +214,9 @@ public:
     // convenience wrappers (prepare + kickoff back-to-back).
     DpDpuError prepareSolid(const DpDisplayMode &mode, uint32_t argbColor,
                             DpDpuResult *out = nullptr);
+    DpDpuError preparePackedTrial(const DpDisplayMode &mode, uint32_t addr, uint32_t stride, DpDpuResult &out) {
+        return prepare(mode,false,0u,addr,stride,out,true,false,false,false,true);
+    }
     DpDpuError prepareLinear(const DpDisplayMode &mode, uint32_t iova,
                              uint32_t strideBytes, DpDpuResult *out = nullptr,
                              bool rgb565 = false);
@@ -250,7 +253,7 @@ public:
 private:
     DpDpuError prepare(const DpDisplayMode &mode, bool solid, uint32_t color,
                        uint32_t iova, uint32_t stride, DpDpuResult &r,
-                       bool rgb565 = false, bool qhdProbe = false, bool preview = false, bool scale = false);
+                       bool rgb565 = false, bool qhdProbe = false, bool preview = false, bool scale = false, bool packedTrial = false);
     bool rd(uint32_t addr, uint32_t &v) const;
     bool wr(uint32_t addr, uint32_t v);
     bool checkIdle(DpDpuResult &r) const;

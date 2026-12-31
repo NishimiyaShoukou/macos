@@ -4,6 +4,17 @@ import re, tempfile, subprocess, shutil
 root = Path(__file__).resolve().parents[1]
 native = root / "board/gaokun3/native"
 src = (native / "GaokunDpKernel.inc").read_text(encoding="utf8")
+src = src.replace('extern "C" void flush_dcache64(addr64_t addr, unsigned count, int phys);', """
+using addr64_t=uint64_t; using IOByteCount=uint64_t; using IOOptionBits=unsigned;
+constexpr int kernel_task=0,kIODirectionInOut=1,kIOMemoryPhysicallyContiguous=2,kIOReturnSuccess=0;
+static void flush_dcache64(addr64_t,unsigned,int){}
+struct IOBufferMemoryDescriptor {
+    static IOBufferMemoryDescriptor *inTaskWithPhysicalMask(int,unsigned,unsigned,uint64_t){return nullptr;}
+    void complete(){} void release(){} int prepare(){return -1;}
+    uint64_t getPhysicalSegment(int,IOByteCount*){return 0;}
+    void *getBytesNoCopy(){return nullptr;}
+};
+""")
 src = re.sub(r'^#include <.*?>|^\s*__asm__ volatile.*?;', '', src, flags=re.M)
 src = src.replace("auto *p = self->resolve(addr);",
     "if(addr>=0xae01000u && addr<0xae90000u) ++dpuAccess; auto *p = self->resolve(addr);".replace("; auto", ";\n        auto"))
@@ -188,6 +199,12 @@ int main(int argc,char**){
  assert(strstr(report(),"idle"));
  if(scenario==9){
    gaokun_dp_ec_update(0,0,2,3,0,0);
+   assert(!attempts && !gDpBootRoute);
+   gaokun_dp_ec_update(0,0,2,3,1,0);
+   gaokun_dp_ec_update(0,0,2,3,1,1);
+   assert(!attempts && !gDpBootRoute);
+   gaokun_dp_ec_update(0,0,1,0,0,0);
+   for(int i=0;i<2;++i) gaokun_dp_ec_update(0,0,2,3,1,0);
    assert(!attempts && !gDpBootRoute);
    gaokun_dp_ec_update(0,0,2,3,1,0);
    assert(attempts==1 && dpMode(gDpLatest)==8 && gDpBootRoute==gDpLatest);
