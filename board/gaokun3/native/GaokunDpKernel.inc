@@ -151,8 +151,39 @@ static uint32_t gDpSwitchEnabled = 0;
 static uint32_t gDpCommand=0, gDpAuxPassed=0, gDpPhase=0;
 static uint32_t gDpLiveMode=0, gDpBootRoute=0;
 static uint32_t gFirstDpMs=0;
+// One manual reservation for the lifetime of this boot. Never recycle a
+// buffer on a failed stop. Allocation does not program the display or SMMU.
+static constexpr unsigned kNativeBytes=5120u*1440u;
+static_assert(kNativeBytes==0x708000u && !(kNativeBytes&0x3fffu));
+static uint32_t gNativeState=0, gNativeAddress=0;
+static IOBufferMemoryDescriptor *gNativeMem=nullptr;
+static uint8_t *gNativeCpu=nullptr;
+static bool nativeReady() {
+    return __atomic_load_n(&gNativeState,__ATOMIC_ACQUIRE)==2u;
+}
+static int nativeAllocate() {
+    if (nativeReady()) return 0;
+    uint32_t state=0;
+    if (!__atomic_compare_exchange_n(&gNativeState,&state,1u,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)) return EBUSY;
+    const IOOptionBits opts=IOOptionBits(kIODirectionInOut)|IOOptionBits(kIOMemoryMapperNone)|
+        IOOptionBits(kIOMemoryHostPhysicallyContiguous)|IOOptionBits(kIOMapWriteCombineCache);
+    auto *buf=IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,opts,kNativeBytes,0xffffc000ULL);
+    IOByteCount bytes=0;
+    uint64_t pa=buf?buf->getPhysicalSegment(0,&bytes,kIOMemoryMapperNone):0;
+    auto *cpu=buf?static_cast<uint8_t *>(buf->getBytesNoCopy()):nullptr;
+    if (!cpu || (uintptr_t(cpu)&0x3fffu) || bytes<kNativeBytes || !pa || (pa&0x3fffu) ||
+        pa>0x100000000ULL-kNativeBytes || (pa<0xc8600000ULL && pa+kNativeBytes>0xc6200000ULL)) {
+        const bool failed=!buf;
+        OSSafeReleaseNULL(buf);
+        __atomic_store_n(&gNativeState,0u,__ATOMIC_RELEASE);
+        return failed ? ENOMEM : EINVAL;
+    }
+    gNativeMem=buf;gNativeCpu=cpu;gNativeAddress=uint32_t(pa);
+    __atomic_store_n(&gNativeState,2u,__ATOMIC_RELEASE);
+    return 0;
+}
 static bool dpEarlyCable(unsigned bg, unsigned route, uint64_t ns) {
-    return bg==3u && ns<90000000000ull && (route&0x3feu)==0x338u;
+    return bg==3u && ns<90000000000ull && ((route&0x3feu)==0x338u || (route&0x3ffu)==0x399u);
 }
 static unsigned dpMode(unsigned r) {
     const auto token=__atomic_load_n(&gDpCommand,__ATOMIC_ACQUIRE);
@@ -327,6 +358,12 @@ struct DpMdssSmmuInfo {
     bool ok = false;
     bool bypass = false;
     uint32_t hit = 0, bp = 0, tr = 0, ft = 0;
+    uint32_t s2fsr=~0u;
+    bool trialRoute() const {
+        // Only a route/fault check. This does not prove an identity mapping.
+        return ok && hit==15u && tr==15u && !bp && !ft && cb==4u && cbar==0x37e03u &&
+               !s1m && !tt0 && s2==126u && s2m && !((fsr|s2fsr)&0xc00001feu);
+    }
     uint32_t cb = 0xffu, cbar = 0, s1m = 0, tt0 = 0, s2 = 0xffu, s2m = 0, fsr = 0;
 };
 
@@ -390,6 +427,7 @@ static DpMdssSmmuInfo dpProbeMdssSmmuRo() {
                 if (s2Mem) s2Mem->release();
                 if (s2Map && s2Map->getVirtualAddress() && s2Map->getLength() >= 0x100u) {
                     info.s2m = rd(s2Map->getVirtualAddress(), 0x00u) & 1u;
+                    info.s2fsr = rd(s2Map->getVirtualAddress(), 0x58u);
                 }
                 OSSafeReleaseNULL(s2Map);
             }
@@ -410,7 +448,7 @@ static void dpProbeThread(void *, wait_result_t) {
 
     const unsigned modeBg=dpMode(gDpPendingRoute);
     GaokunDp::DpProbeRequest req{};
-        req.bootArgValue = (modeBg >= 1u && modeBg <= 9u) ? 1u : 0u;
+        req.bootArgValue = (modeBg >= 1u && modeBg <= 10u) ? 1u : 0u;
     req.ec = gDpPendingEc;
     req.usb3Owned = dpUsbBusy();
     if (!dpStillConnected(req.ec) || !req.bootArgValue) {
@@ -539,7 +577,12 @@ static void dpProbeThread(void *, wait_result_t) {
                 }
             };
             auto runVideo = [&]() -> bool {
-                if (early && modeBg==8u) {
+                if (modeBg==10u) {
+                    const auto path=dpProbeMdssSmmuRo();
+                    appendFmt(reportBuf,reportCap,pos,"native_route=%u fsr=%x/%x\n",unsigned(path.trialRoute()),path.fsr,path.s2fsr);
+                    if (!path.trialRoute() || !nativeReady()) return false;
+                }
+                if ((early && modeBg==8u) || modeBg==10u) {
                     const auto &id=res.edid.info;
                     if (!id.valid || id.manufacturer[0]!='H' || id.manufacturer[1]!='K' ||
                         id.manufacturer[2]!='C' || id.productCode!=0x2776u ||
@@ -703,7 +746,7 @@ static void dpProbeThread(void *, wait_result_t) {
                     if (pixOk) stream.stop();
                     if (!dpUsbBusy()) hw.resetLink();
                     return started;
-                } else if (modeBg == 4u || modeBg == 7u || modeBg == 8u) {
+                } else if (modeBg == 4u || modeBg == 7u || modeBg == 8u || modeBg == 10u) {
                     // M3B: Native macOS WindowServer Dual-Display (/arm-io/dispext0)!
                     // UEFI Display Carveout layout [0xc6200000, 0xc8600000) (36 MiB):
                     //   [0xc6200000, 0xc81b4000): internal UBWC 4.0 double-buffer (slots 0 & 1, both orientations)
@@ -723,7 +766,8 @@ static void dpProbeThread(void *, wait_result_t) {
                     static_assert(kStride * 1080u <= kSlotCap,
                                   "1080p RGB565 frame must fit inside external scanout window");
                     const bool scaled = modeBg==8u;
-                    const bool preview = modeBg==7u || scaled;
+                    const bool nativeQhd=modeBg==10u;
+                    const bool preview = modeBg==7u || scaled || nativeQhd;
                     const auto mode = preview ? tpgMode : GaokunDp::dpMode1080p60();
                     if (preview && (mode.width!=2560u || mode.height!=1440u ||
                                     lres.trainedRateKbps!=GaokunDp::kDpRateHbrKbps ||
@@ -732,7 +776,11 @@ static void dpProbeThread(void *, wait_result_t) {
                         if (!dpUsbBusy()) hw.resetLink();
                         return false;
                     }
-                    if (preview) {
+                    if (nativeQhd) {
+                        appendFmt(reportBuf,reportCap,pos,"qhd_native=2560x1440 stride=5120 bytes=7372800 scaling=off\n");
+                        dpPhase(80,"native-qhd-map");
+                        dpPublish(reportBuf);
+                    } else if (preview) {
                         appendFmt(reportBuf, reportCap,pos,"qhd_preview=2560x1440 plane=1920x1080 requested_xy=%u,%u bytes=4147200\n",scaled?0u:320u,scaled?0u:180u);
                         if (scaled) appendFmt(reportBuf,reportCap,pos,"qhd_scale=VIG2 1920x1080->2560x1440 bilinear\n");
                         dpPhase(80,"preview-map");
@@ -760,24 +808,23 @@ static void dpProbeThread(void *, wait_result_t) {
                     }
                     GaokunDp::DpDpuPipe &dpu = *sDesktopPipe;
 
-                    auto *frontMem = IODeviceMemory::withRange(kFrontIova, kSlotCap);
+                    auto *frontMem = nativeQhd ? nullptr : IODeviceMemory::withRange(kFrontIova, kSlotCap);
                     IOMemoryMap *frontMap = frontMem ? frontMem->map(kIOMapAnywhere | kIOMapWriteCombineCache) : nullptr;
                     if (frontMem) frontMem->release();
-
-                    const bool mapsOk = frontMap &&
-                        frontMap->getVirtualAddress() &&
-                        frontMap->getLength() >= kSlotCap;
-
+                    const uint32_t scanStride=nativeQhd?5120u:kStride;
+                    const uint32_t scanCap=nativeQhd?kNativeBytes:kSlotCap;
+                    auto *cpu=nativeQhd?gNativeCpu:(frontMap?reinterpret_cast<uint8_t *>(frontMap->getVirtualAddress()):nullptr);
+                    const uint32_t scanAddr=nativeQhd?gNativeAddress:kFrontIova;
+                    const bool mapsOk=cpu && (nativeQhd ? nativeReady() : frontMap && frontMap->getLength()>=scanCap);
                     if (mapsOk) {
-                        auto *fcpu = reinterpret_cast<uint16_t *>(frontMap->getVirtualAddress());
-                        for (uint32_t i = 0; i < 1920u * 1080u; ++i) fcpu[i] = 0x10a3u;
+                        auto *fcpu=reinterpret_cast<uint16_t *>(cpu);
+                        for (uint32_t i=0;i<(nativeQhd?2560u*1440u:1920u*1080u);++i) fcpu[i]=0x10a3u;
                         __asm__ volatile("dsb sy" ::: "memory");
                     }
-
                     GaokunDp::DpDpuResult dprep{}, dkick{};
                     dpPhase(83,"m3b-dpu-prep");
                     const auto perr = mapsOk
-                        ? (preview ? (scaled ? dpu.prepareScaledPreview(mode,dprep) : dpu.preparePreview(mode,dprep)) : dpu.prepareLinear(mode, kFrontIova, kStride, &dprep, true))
+                        ? nativeQhd ? dpu.preparePackedTrial(mode,scanAddr,scanStride,dprep) : (preview ? (scaled ? dpu.prepareScaledPreview(mode,dprep) : dpu.preparePreview(mode,dprep)) : dpu.prepareLinear(mode, kFrontIova, kStride, &dprep, true))
                         : GaokunDp::DpDpuError::BufferInvalid;
                     GaokunDp::DpStream stream(bus, GaokunDp::kDpPortC0, hw.ctrl());
                     GaokunDp::DpStreamResult sres{};
@@ -849,7 +896,7 @@ static void dpProbeThread(void *, wait_result_t) {
                         inp.edid = &synthEdid;
                         inp.index = 0u;
                         const GaokunDp::DpScanSlot slot{
-                            reinterpret_cast<uint8_t *>(frontMap->getVirtualAddress()), kSlotCap, kFrontIova, kStride, true
+                            cpu, scanCap, scanAddr, scanStride, true
                         };
                         inp.front = slot;
                         inp.back  = slot;
@@ -864,7 +911,14 @@ static void dpProbeThread(void *, wait_result_t) {
                             uint32_t f1=bus.read32(bus.ctx,GaokunDp::kDpDpuIntf0Base+0xacu);
                             appendFmt(reportBuf,reportCap,pos,"preview_fc=%u/%u guard=%u\n",f0,f1,unsigned(dkick.guardOk));
                             dpPublish(reportBuf);
-                            if (f0==f1 || f0==GaokunDp::kMmioReadInvalid || f1==GaokunDp::kMmioReadInvalid || !dpStillConnected(req.ec)) {
+                            bool fault=false;
+                            if (nativeQhd) {
+                                const auto path=dpProbeMdssSmmuRo();
+                                fault=!path.trialRoute();
+                                appendFmt(reportBuf,reportCap,pos,"native_fc=%u/%u fsr=%x/%x fault=%u\n",f0,f1,path.fsr,path.s2fsr,unsigned(fault));
+                                dpPublish(reportBuf);
+                            }
+                            if (fault || f0==f1 || f0==GaokunDp::kMmioReadInvalid || f1==GaokunDp::kMmioReadInvalid || !dpStillConnected(req.ec)) {
                                 stream.pushIdle();
                                 stopOk=dpu.stop()==GaokunDp::DpDpuError::Ok;
                                 stream.stop();
@@ -975,176 +1029,6 @@ static void dpProbeThread(void *, wait_result_t) {
                     sLiveBus = nullptr;
                     if (stopOk) OSSafeReleaseNULL(frontMap);
                     return connected;
-                } else if (modeBg == 9u) {
-                    // R34 phase 1: 8 MiB system-memory 2560x1440 RGB565 linear
-                    // DMA. No DpDesktop / IOMobileFramebufferLegacy / WindowServer.
-                    constexpr uint32_t kR34W=2560u, kR34H=1440u;
-                    constexpr uint32_t kR34Stride=kR34W*2u;
-                    constexpr uint32_t kR34Bytes=kR34Stride*kR34H; // 0x708000
-                    constexpr uint32_t kR34Cap=0x00800000u;
-                    if (tpgMode.width!=kR34W || tpgMode.height!=kR34H ||
-                        tpgMode.pixelClockKHz!=241700u || tpgMode.hTotal!=2720u ||
-                        tpgMode.vTotal!=1481u ||
-                        lres.trainedRateKbps!=GaokunDp::kDpRateHbrKbps ||
-                        lres.trainedLanes!=4u ||
-                        !GaokunDp::dpModeFitsLink(tpgMode,lres.trainedRateKbps,4,16)) {
-                        appendFmt(reportBuf,reportCap,pos,"r34_abort=link_or_mode\n");
-                        stopOk=false;
-                        if (!dpUsbBusy()) hw.resetLink();
-                        return false;
-                    }
-                    auto *qhdDesc = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
-                        kernel_task,
-                        IOOptionBits(kIODirectionInOut)|IOOptionBits(kIOMemoryPhysicallyContiguous),
-                        kR34Cap, 0x00000000fffff000ULL);
-                    const bool prepOk = qhdDesc && (qhdDesc->prepare()==kIOReturnSuccess);
-                    IOByteCount segLen=0;
-                    const uint64_t qhdPa = prepOk ? uint64_t(qhdDesc->getPhysicalSegment(0,&segLen)) : 0ULL;
-                    void *qhdVa = prepOk ? qhdDesc->getBytesNoCopy() : nullptr;
-                    const bool overlap = qhdPa && (qhdPa < 0xc8600000ULL) &&
-                                         (qhdPa + kR34Cap > 0xc6200000ULL);
-                    const bool allocOk = prepOk && qhdVa && qhdPa!=0ULL && segLen>=kR34Cap &&
-                                         (qhdPa+kR34Cap)<=0x100000000ULL && !overlap;
-                    appendFmt(reportBuf,reportCap,pos,
-                              "r34_alloc=ok:%u pa:0x%llx seg:0x%llx overlap:%u cap:%u\n",
-                              unsigned(allocOk),(unsigned long long)qhdPa,
-                              (unsigned long long)segLen,unsigned(overlap),kR34Cap);
-                    if (!allocOk) {
-                        if (prepOk) qhdDesc->complete();
-                        OSSafeReleaseNULL(qhdDesc);
-                        stopOk=false;
-                        if (!dpUsbBusy()) hw.resetLink();
-                        dpPublish(reportBuf);
-                        return false;
-                    }
-                    static const uint16_t kR34Bars[8]={
-                        0xffffu,0xffe0u,0x07ffu,0x07e0u,0xf81fu,0xf800u,0x001fu,0x0000u};
-                    auto *qcpu=reinterpret_cast<uint16_t *>(qhdVa);
-                    for (uint32_t y=0;y<kR34H;++y) {
-                        uint16_t *row=qcpu+static_cast<size_t>(y)*kR34W;
-                        for (uint32_t x=0;x<kR34W;++x) row[x]=kR34Bars[x/(kR34W/8u)];
-                    }
-                    flush_dcache64(static_cast<addr64_t>(uintptr_t(qcpu)),
-                                   static_cast<unsigned>(kR34Bytes),0);
-                    __asm__ volatile("dsb sy" ::: "memory");
-
-                    auto *fsr4Mem=IODeviceMemory::withRange(0x15084000u,0x100u);
-                    IOMemoryMap *fsr4Map=fsr4Mem?fsr4Mem->map(kIOMapAnywhere|kIOMapInhibitCache):nullptr;
-                    if (fsr4Mem) fsr4Mem->release();
-                    auto *fsr126Mem=IODeviceMemory::withRange(0x150fe000u,0x100u);
-                    IOMemoryMap *fsr126Map=fsr126Mem?fsr126Mem->map(kIOMapAnywhere|kIOMapInhibitCache):nullptr;
-                    if (fsr126Mem) fsr126Mem->release();
-                    auto fsrRead=[&](IOMemoryMap *m)->uint32_t {
-                        if (!m || !m->getVirtualAddress() || m->getLength()<0x5cu)
-                            return GaokunDp::kMmioReadInvalid;
-                        const uintptr_t base=static_cast<uintptr_t>(m->getVirtualAddress());
-                        uint32_t v=*reinterpret_cast<volatile uint32_t *>(base+0x58u);
-                        __asm__ volatile("dsb ld" ::: "memory");
-                        return v;
-                    };
-                    appendFmt(reportBuf,reportCap,pos,"r34_fsr=map:%u/%u base:0x%x/0x%x\n",
-                              unsigned(fsr4Map!=nullptr),unsigned(fsr126Map!=nullptr),
-                              fsrRead(fsr4Map),fsrRead(fsr126Map));
-
-                    GaokunDp::DpDpuPipe dpu(bus);
-                    GaokunDp::DpDpuResult dprep{}, dkick{};
-                    dpPhase(83,"r34-dpu-prep");
-                    const auto perr=dpu.preparePackedTrial(tpgMode,uint32_t(qhdPa),kR34Stride,dprep);
-                    GaokunDp::DpStream stream(bus,GaokunDp::kDpPortC0,hw.ctrl());
-                    GaokunDp::DpStreamResult sres{};
-                    auto serr=GaokunDp::DpStreamError::BadMode;
-                    auto kerr=GaokunDp::DpDpuError::NotActive;
-                    if (perr==GaokunDp::DpDpuError::Ok) {
-                        dpPhase(84,"r34-stream");
-                        serr=stream.program(tpgMode,lres.trainedRateKbps,lres.trainedLanes,&sres);
-                        if (serr==GaokunDp::DpStreamError::Ok) {
-                            dpPhase(85,"r34-kick");
-                            kerr=dpu.kickoff(&dkick);
-                        }
-                    }
-                    const bool scanOk = kerr==GaokunDp::DpDpuError::Ok;
-                    appendFmt(reportBuf,reportCap,pos,
-                              "r34_scan=prep:%s stream:%s kick:%s guard:%u rb:0x%x\n",
-                              GaokunDp::dpDpuErrorName(perr),GaokunDp::dpStreamErrorName(serr),
-                              GaokunDp::dpDpuErrorName(kerr),unsigned(dkick.guardOk),
-                              dkick.failedReadback);
-                    IOLog("GK3DP-R34: pa=0x%llx prep=%s stream=%s kick=%s\n",
-                          (unsigned long long)qhdPa,GaokunDp::dpDpuErrorName(perr),
-                          GaokunDp::dpStreamErrorName(serr),GaokunDp::dpDpuErrorName(kerr));
-                    const bool sentVideo = serr==GaokunDp::DpStreamError::Ok;
-                    uint32_t sampleT[4]={0,0,0,0}, sampleFc[4]={0,0,0,0};
-                    uint32_t sample4[4]={0,0,0,0}, sample126[4]={0,0,0,0};
-                    uint32_t sampleCount=0;
-                    if (scanOk) {
-                        __atomic_store_n(&gDpLiveMode,9u,__ATOMIC_RELEASE);
-                        dpPhase(9,"r34-live");
-                        dpPublish(reportBuf);
-                        static const uint32_t kSampleMs[4]={1000u,5000u,15000u,30000u};
-                        uint32_t t=0,hpdLowTicks=0;
-                        for (;;) {
-                            IOSleep(250);
-                            t+=250;
-                            if (!dpMode(gDpPendingRoute) ||
-                                __atomic_load_n(&gDpEdgeSeq,__ATOMIC_ACQUIRE)!=startEdgeSeq) break;
-                            const uint32_t cur=__atomic_load_n(&gDpLatest,__ATOMIC_ACQUIRE);
-                            if (((cur>>2)&3u)!=2u || (cur&3u)!=req.ec.cc ||
-                                ((cur>>4)&15u)!=req.ec.pin) break;
-                            if (((cur>>8)&1u)==0u) { if (++hpdLowTicks>=6u) break; }
-                            else hpdLowTicks=0u;
-                            if (sampleCount<4u && t>=kSampleMs[sampleCount]) {
-                                const uint32_t fc=bus.read32(bus.ctx,GaokunDp::kDpDpuIntf0Base+0x0acu);
-                                const uint32_t f4=fsrRead(fsr4Map), f126=fsrRead(fsr126Map);
-                                sampleT[sampleCount]=t; sampleFc[sampleCount]=fc;
-                                sample4[sampleCount]=f4; sample126[sampleCount]=f126;
-                                ++sampleCount;
-                                const uint32_t keep=pos;
-                                appendFmt(reportBuf,reportCap,pos,
-                                          "r34_tick=t:%u fc:%u f4:0x%x f126:0x%x\n",
-                                          t,fc,f4,f126);
-                                dpPublish(reportBuf);
-                                pos=keep; reportBuf[pos]=0;
-                            }
-                            // Keep scanning after the 30s sample so the host
-                            // can issue run=0 to exercise the clean stop path.
-                            // Bounded safety stop if the host disappears.
-                            if (sampleCount>=4u && t>=90000u) break;
-                        }
-                        appendFmt(reportBuf,reportCap,pos,
-                                  "r34_ticks=n:%u t:%u/%u/%u/%u fc:%u/%u/%u/%u f4:%x/%x/%x/%x f126:%x/%x/%x/%x\n",
-                                  sampleCount,sampleT[0],sampleT[1],sampleT[2],sampleT[3],
-                                  sampleFc[0],sampleFc[1],sampleFc[2],sampleFc[3],
-                                  sample4[0],sample4[1],sample4[2],sample4[3],
-                                  sample126[0],sample126[1],sample126[2],sample126[3]);
-                        IOLog("GK3DP-R34: ticks=%u fc=%u/%u/%u/%u f4=%x/%x/%x/%x f126=%x/%x/%x/%x\n",
-                              sampleCount,sampleFc[0],sampleFc[1],sampleFc[2],sampleFc[3],
-                              sample4[0],sample4[1],sample4[2],sample4[3],
-                              sample126[0],sample126[1],sample126[2],sample126[3]);
-                        if (sentVideo) stream.pushIdle();
-                    }
-                    stopOk = dpu.stop()==GaokunDp::DpDpuError::Ok;
-                    appendFmt(reportBuf,reportCap,pos,
-                              "fetch_stop=%u dpu=%s rb=%x guard=%u recovered=%u stage=%u value=%x\n",
-                              unsigned(stopOk),GaokunDp::dpDpuErrorName(dpu.last().error),
-                              dpu.last().failedReadback,unsigned(dpu.last().guardOk),
-                              unsigned(dpu.recoveredFlush()),dpu.stopStage(),dpu.stopValue());
-                    if (perr==GaokunDp::DpDpuError::Ok) {
-                        stream.stop();
-                        appendFmt(reportBuf,reportCap,pos,"idle_confirmed=%u\n",
-                                  unsigned(stream.idleConfirmed()));
-                    }
-                    if (!dpUsbBusy()) {
-                        if (sentVideo && stopOk) {
-                            const bool reset=hw.finishVideo();
-                            appendFmt(reportBuf,reportCap,pos,"link_soft_reset=%u\n",unsigned(reset));
-                        } else hw.resetLink();
-                    }
-                    __atomic_store_n(&gDpLiveMode,0u,__ATOMIC_RELEASE);
-                    OSSafeReleaseNULL(fsr4Map); OSSafeReleaseNULL(fsr126Map);
-                    if (stopOk || !dpu.active()) {
-                        if (prepOk) qhdDesc->complete();
-                        OSSafeReleaseNULL(qhdDesc);
-                    } else appendFmt(reportBuf,reportCap,pos,"r34_buf=kept\n");
-                    return scanOk;
                 } else {
                     const bool qhd = modeBg == 5u || modeBg == 6u;
                     const bool band = modeBg == 6u;
@@ -1316,7 +1200,13 @@ static int dpRequest(unsigned mode) {
     const auto r=__atomic_load_n(&gDpLatest,__ATOMIC_ACQUIRE);
     if (!mode) { __atomic_store_n(&gDpCommand,0x10u,__ATOMIC_RELEASE); return 0; }
     unsigned bg=0;
-    if (mode>9 || !PE_parse_boot_argn(GaokunDp::kDpProbeBootArg,&bg,sizeof(bg)) ||
+    if (mode==11u) {
+        if (!PE_parse_boot_argn(GaokunDp::kDpProbeBootArg,&bg,sizeof(bg)) || bg!=3u) return EINVAL;
+        if (!dpProbeMdssSmmuRo().trialRoute()) return EINVAL;
+        return nativeAllocate();
+    }
+    if (mode==10u && !nativeReady()) return EINVAL;
+    if (mode==9u || mode>10u || !PE_parse_boot_argn(GaokunDp::kDpProbeBootArg,&bg,sizeof(bg)) ||
         bg<1 || bg>4 || (mode<=3 && bg<mode) || (mode>=4 && bg<3)) return EINVAL;
     if ((r&3u)>1 || ((r>>2)&3u)!=2 || !(r&0x100u)) return ENXIO;
     const auto lane=__atomic_load_n(&gDpLane,__ATOMIC_ACQUIRE);
@@ -1342,7 +1232,7 @@ static int sysctlDpRun SYSCTL_HANDLER_ARGS {
     return err?err:dpRequest(v);
 }
 SYSCTL_PROC(_kern, OID_AUTO, gaokun_dp_run, CTLTYPE_INT | CTLFLAG_RW,
-            nullptr,0,sysctlDpRun,"I","DP manual 0 cancel 1 AUX 2 TPG 3 DPU 4 Desktop 5 QHD-solid 6 QHD-band 7 QHD-preview 8 QHD-scaled 9 R34-sysmem8m");
+            nullptr,0,sysctlDpRun,"I","DP manual 0 cancel 1 AUX 2 TPG 3 DPU 4 Desktop 5 QHD-solid 6 QHD-band 7 QHD-preview 8 QHD-scaled 10 QHD-native 11 reserve-WC");
 static int sysctlDpSwitch SYSCTL_HANDLER_ARGS {
     (void)oidp; (void)arg1; (void)arg2;
     char msg[256] = {};
@@ -1350,7 +1240,7 @@ static int sysctlDpSwitch SYSCTL_HANDLER_ARGS {
     const char *name=lane==kLaneUsb?"usb":lane==kLaneVideo?"dp":
         lane==kLaneUsbPreparing?"transition":lane==kLaneIdle?"idle":"fault";
     const auto r=__atomic_load_n(&gDpLatest,__ATOMIC_ACQUIRE);
-    snprintf(msg,sizeof(msg),"R35 step=%u mode=%u phase=%u mux=%u hpd=%u aux_ok=%u enabled=%u lane=%s parked=%u route=%u parks=%u resumes=%u errors=%u live_mode=%u first_dp_ms=%u\n",
+    snprintf(msg,sizeof(msg),"R36 step=%u mode=%u phase=%u mux=%u hpd=%u aux_ok=%u enabled=%u lane=%s parked=%u route=%u parks=%u resumes=%u errors=%u live_mode=%u first_dp_ms=%u wc=%u\n",
              __atomic_load_n(&gDpSubstep,__ATOMIC_ACQUIRE),dpMode(r),__atomic_load_n(&gDpPhase,__ATOMIC_ACQUIRE),(r>>2)&3u,(r>>8)&1u,
              unsigned(r && __atomic_load_n(&gDpAuxPassed,__ATOMIC_ACQUIRE)==r),
              __atomic_load_n(&gDpSwitchEnabled,__ATOMIC_ACQUIRE),name,
@@ -1359,7 +1249,7 @@ static int sysctlDpSwitch SYSCTL_HANDLER_ARGS {
              __atomic_load_n(&gDpParks,__ATOMIC_RELAXED),
              __atomic_load_n(&gDpResumes,__ATOMIC_RELAXED),
              __atomic_load_n(&gDpSwitchErrors,__ATOMIC_RELAXED),
-             __atomic_load_n(&gDpLiveMode,__ATOMIC_ACQUIRE),__atomic_load_n(&gFirstDpMs,__ATOMIC_ACQUIRE));
+             __atomic_load_n(&gDpLiveMode,__ATOMIC_ACQUIRE),__atomic_load_n(&gFirstDpMs,__ATOMIC_ACQUIRE),__atomic_load_n(&gNativeState,__ATOMIC_ACQUIRE));
     return SYSCTL_OUT(req,msg,strlen(msg)+1u);
 }
 SYSCTL_PROC(_kern, OID_AUTO, gaokun_dp_switch,
@@ -1455,7 +1345,7 @@ extern "C" void gaokun_dp_ec_update(unsigned port, unsigned cc, unsigned mux,
             if (__atomic_compare_exchange_n(&gDpCommand,&empty,(route&~kDpRouteMask)|8u,false,
                                             __ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)) {
                 __atomic_store_n(&gDpSwitchEnabled,1u,__ATOMIC_RELEASE);
-                IOLog("GK3DP-R35: boot arm ms=%u route=%u\n",unsigned(ns/1000000ull),route);
+                IOLog("GK3DP-R36: boot arm ms=%u route=%u\n",unsigned(ns/1000000ull),route);
             }
         }
     }

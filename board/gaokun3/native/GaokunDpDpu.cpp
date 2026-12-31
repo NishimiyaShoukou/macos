@@ -163,27 +163,8 @@ void DpDpuPipe::disableTarget() {
     stopStage_=1; stopValue_=0;
     stopPending_ = true;
     stopReadback_=kDpDpuIntf0Base+kIntfStatus;
-    // Stop INTF0 first, then tear down CTL2/VIG2/LM2 state. CTL0/CTL1/INTF1/2,
-    // VIG0/1 and LM0/1 are never referenced in this function.
-    wr(kDpDpuIntf0Base + kIntfTimingEngineEn, 0u);
-    // Allow a complete 60Hz scan period before dismantling the active
-    // interface. The enable status alone can change before the last latch.
-    if (active_) bus_.delayUs(bus_.ctx,18000u);
-    // Wait for the INTF status is_en bit to drop (up to 50 ms) before
-    // dismantling the CTL path. Retain mappings if DMA may still be live.
-    for (uint32_t waited = 0;;) {
-        uint32_t st = 0;
-        if (rd(kDpDpuIntf0Base + kIntfStatus, st) && (st & 1u) == 0u) break;
-        if (waited >= 50000u) return;
-        bus_.delayUs(bus_.ctx, 100u);
-        waited += 100u;
-    }
-    if (scale_) {
-        // Fetch is idle. Remove scaling before restoring its phases.
-        wr(kScaler+4u, savedScale_[kScaleCount-1]);
-        for (unsigned i=0; i+1<kScaleCount; ++i)
-            wr(kScaler+kScaleRegs[i].offset,savedScale_[i]);
-    }
+    // Stage the empty external composition before disabling the timing
+    // engine. The last CTL2 flush needs a frame boundary on SC8280XP.
     wr(kDpDpuCtl2Base + kCtlIntfActive, 0u);
     wr(kDpDpuCtl2Base + kCtlIntfMaster, 0u);
     wr(kDpDpuCtl2Base + kCtlFetchPipeActive, 0u);
@@ -200,6 +181,20 @@ void DpDpuPipe::disableTarget() {
     const uint32_t flushMask = twoLm ? kCtlFlushTwoLmIntf : kCtlFlushOneLmIntf;
     wr(kDpDpuCtl2Base + kCtlFlush, flushMask);
     wr(kDpDpuCtl2Base + kCtlStart, 1u);
+    if (active_) (void)waitFlushCleared(flushMask,35000u);
+    wr(kDpDpuIntf0Base + kIntfTimingEngineEn, 0u);
+    // Allow a complete 60Hz scan period before dismantling the active
+    // interface. The enable status alone can change before the last latch.
+    if (active_) bus_.delayUs(bus_.ctx,18000u);
+    // Wait for the INTF status is_en bit to drop (up to 50 ms) before
+    // dismantling the CTL path. Retain mappings if DMA may still be live.
+    for (uint32_t waited = 0;;) {
+        uint32_t st = 0;
+        if (rd(kDpDpuIntf0Base + kIntfStatus, st) && (st & 1u) == 0u) break;
+        if (waited >= 50000u) return;
+        bus_.delayUs(bus_.ctx, 100u);
+        waited += 100u;
+    }
     stopReadback_=kDpDpuCtl2Base+kCtlFlush;
     if (!waitFlushCleared(flushMask, 50000u)) {
         // R33: last CTL2 flush can remain pending with timing stopped.
@@ -233,6 +228,12 @@ void DpDpuPipe::disableTarget() {
         }
         if (!sample(17,kDpDpuCtl2Base+kCtlFlush) || stopValue_ || !idle(20)) return;
         recovered_=true;
+    }
+    if (scale_) {
+        // Fetch is idle. Remove scaling before restoring its phases.
+        wr(kScaler+4u, savedScale_[kScaleCount-1]);
+        for (unsigned i=0; i+1<kScaleCount; ++i)
+            wr(kScaler+kScaleRegs[i].offset,savedScale_[i]);
     }
     wr(kDpDpuVig2Base + kSsppSrcSize, 0u);
     wr(kDpDpuVig2Base + kSsppSrc0Addr, 0u);
@@ -721,7 +722,7 @@ DpDpuError DpDpuPipe::flipLinear(uint32_t iova, uint32_t strideBytes,
         return r.error;
     }
     // Fixed single-slot preview. The caller already issued the write barrier.
-    if (preview_) {
+    if (preview_ || (iova==iova_ && strideBytes==stride_ && width_==2560u && !twoLm_)) {
         if (iova!=iova_ || strideBytes!=stride_) r.error=DpDpuError::BufferInvalid;
         if (out) *out=r;
         return r.error;

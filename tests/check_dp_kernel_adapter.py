@@ -6,12 +6,12 @@ native = root / "board/gaokun3/native"
 src = (native / "GaokunDpKernel.inc").read_text(encoding="utf8")
 src = src.replace('extern "C" void flush_dcache64(addr64_t addr, unsigned count, int phys);', """
 using addr64_t=uint64_t; using IOByteCount=uint64_t; using IOOptionBits=unsigned;
-constexpr int kernel_task=0,kIODirectionInOut=1,kIOMemoryPhysicallyContiguous=2,kIOReturnSuccess=0;
+constexpr int kIOMemoryMapperNone=8,kIOMemoryHostPhysicallyContiguous=16,kernel_task=0,kIODirectionInOut=1,kIOMemoryPhysicallyContiguous=2,kIOReturnSuccess=0;
 static void flush_dcache64(addr64_t,unsigned,int){}
 struct IOBufferMemoryDescriptor {
     static IOBufferMemoryDescriptor *inTaskWithPhysicalMask(int,unsigned,unsigned,uint64_t){return nullptr;}
     void complete(){} void release(){} int prepare(){return -1;}
-    uint64_t getPhysicalSegment(int,IOByteCount*){return 0;}
+    uint64_t getPhysicalSegment(int,IOByteCount*,int=0){return 0;}
     void *getBytesNoCopy(){return nullptr;}
 };
 """)
@@ -401,7 +401,11 @@ int main(int argc,char**){
    event();assert(!gDpThreadStarted);
  }
  KernelDpBus b{};b.virtBase[0]=0x1000;assert(!b.resolve(0xfffffffcu));
+ assert(dpEarlyCable(3,0x799u,1000000000ull));
+ assert(!dpEarlyCable(3,0x798u,1000000000ull));
  assert(dpEarlyCable(3,0x738u,1000000000ull));
+ assert(nativeAllocate()==ENOMEM && !nativeReady());
+ assert(dpRequest(10)==EINVAL);
  assert(dpEarlyCable(3,0x739u,89999999999ull));
  assert(!dpEarlyCable(3,0x738u,90000000000ull));
  assert(!dpEarlyCable(3,0x638u,1u));

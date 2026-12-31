@@ -99,7 +99,11 @@ public:
     bool stopFetch() {
         token_=0;
         closing_=true;
-        return scan_.detach();
+        const bool stopped=scan_.detach();
+        // A stuck fetch still owns its memory, but never a visible desktop.
+        // beginDisconnect has already revoked the epoch. Notify exactly once.
+        if (!stopped) provider_.finishDisconnect();
+        return stopped;
     }
     bool finishDisconnect() {
         if (!closing_ || blocked()) return false;
