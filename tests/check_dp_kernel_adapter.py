@@ -208,7 +208,7 @@ int main(int argc,char**){
    for(int i=0;i<2;++i) gaokun_dp_ec_update(0,0,2,3,1,0);
    assert(!attempts && !gDpBootRoute);
    gaokun_dp_ec_update(0,0,2,3,1,0);
-   assert(attempts==1 && dpMode(gDpLatest)==8 && gDpBootRoute==gDpLatest);
+   assert(attempts==1 && dpMode(gDpLatest)==10 && gDpBootRoute==gDpLatest);
    gaokun_dp_ec_update(0,0,2,3,1,1);
    assert(attempts==1);
    gaokun_dp_ec_update(0,0,0,0,0,0);
@@ -406,7 +406,7 @@ int main(int argc,char**){
  assert(!dpEarlyCable(3,0x798u,1000000000ull));
  assert(dpEarlyCable(3,0x738u,1000000000ull));
  assert(nativeAllocate()==ENOMEM && !nativeReady());
- assert(dpRequest(10)==EINVAL);
+ assert(dpRequest(12)==EINVAL);
  assert(dpEarlyCable(3,0x739u,89999999999ull));
  assert(!dpEarlyCable(3,0x738u,90000000000ull));
  assert(!dpEarlyCable(3,0x638u,1u));

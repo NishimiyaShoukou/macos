@@ -612,7 +612,8 @@ static int cb4ArmStage1() {
         if (mem && prep) mem->complete();
         OSSafeReleaseNULL(mem);
         OSSafeReleaseNULL(grMap); OSSafeReleaseNULL(bkMap);
-        appendFmt(buf,sizeof(buf),pos,"cb4_s1=alloc_fail pa:%llx\n",(unsigned long long)pa);
+        appendFmt(buf,sizeof(buf),pos,"cb4_s1=alloc_fail pa:%x%08x\n",
+                  uint32_t(pa>>32),uint32_t(pa));
         dpPublish(buf);
         return ENOMEM;
     }
@@ -646,9 +647,9 @@ static int cb4ArmStage1() {
     const uint32_t rbFsr=rr(bk,0x58u);
     const uint32_t rbGfsr=rr(gr,0x48u);
     appendFmt(buf,sizeof(buf),pos,
-              "cb4_s1=arm:%u tbl:0x%llx old:%x/%x/%x new:%x/%x/%x fsr:%x gfsr:%x\n",
+              "cb4_s1=arm:%u tbl:0x%x%08x old:%x/%x/%x new:%x/%x/%x fsr:%x gfsr:%x\n",
               unsigned((rbSctlr&1u) && !(rbFsr&0xc00001feu) && !rbGfsr),
-              (unsigned long long)pa,oldCbar,oldCba2r,oldSctlr,
+              uint32_t(pa>>32),uint32_t(pa),oldCbar,oldCba2r,oldSctlr,
               rbCbar,rbCba2r,rbSctlr,rbFsr,rbGfsr);
     if (!(rbSctlr&1u) || (rbFsr&0xc00001feu) || rbGfsr) {
         ww(bk,0,0u);
@@ -804,20 +805,22 @@ static void dpProbeThread(void *, wait_result_t) {
             };
             auto runVideo = [&]() -> bool {
                 if (modeBg==9u || modeBg==10u) {
-                    const auto path=dpProbeMdssSmmuRo();
-                    appendFmt(reportBuf,reportCap,pos,"native_route=%u fsr=%x/%x\n",unsigned(path.trialRoute()),path.fsr,path.s2fsr);
-                    if (modeBg==10u && !nativeReady()) return false;
-                    if (modeBg==10u && !(gCb4S1Mem ? path.stage1Route() : path.trialRoute())) return false;
+                    auto path=dpProbeMdssSmmuRo();
+                    if (modeBg==10u) {
+                        if (!gCb4S1Mem && path.trialRoute()) (void)cb4ArmStage1();
+                        if (!nativeReady()) (void)nativeAllocate();
+                        path=dpProbeMdssSmmuRo();
+                    }
+                    appendFmt(reportBuf,reportCap,pos,"native_route=%u s1=%u fsr=%x/%x\n",
+                              unsigned(path.trialRoute()),unsigned(path.stage1Route()),path.fsr,path.s2fsr);
+                    if (modeBg==10u && (!nativeReady() || !path.stage1Route())) return false;
                 }
-                if ((early && modeBg==8u) || modeBg==9u || modeBg==10u) {
+                if (early && modeBg==8u) {
                     const auto &id=res.edid.info;
-                    if (!id.valid || id.manufacturer[0]!='H' || id.manufacturer[1]!='K' ||
-                        id.manufacturer[2]!='C' || id.productCode!=0x2776u ||
-                        !dpStillConnected(req.ec)) {
+                    if (!id.valid || !dpStillConnected(req.ec)) {
                         appendFmt(reportBuf,reportCap,pos,"m2_abort=boot_sink_changed\n");
                         return false;
                     }
-                    IOLog("GK3DP-R33: boot sink verified\n");
                 }
                 if (!dpStillConnected(req.ec)) return false;
                 const bool reverse = (res.ec.cc == 1u);
@@ -1616,7 +1619,7 @@ static int dpRequest(unsigned mode) {
         if (!dpProbeMdssSmmuRo().trialRoute()) return EINVAL;
         return cb4ArmStage1();
     }
-    if ((mode==10u || mode==12u || mode==17u) && !nativeReady()) return EINVAL;
+    if ((mode==12u || mode==17u) && !nativeReady()) return EINVAL;
     if (mode==15u && !lowReady()) return EINVAL;
     if (mode>17u || !PE_parse_boot_argn(GaokunDp::kDpProbeBootArg,&bg,sizeof(bg)) ||
         bg<1 || bg>4 || (mode<=3 && bg<mode) || (mode>=4 && bg<3)) return EINVAL;
@@ -1754,10 +1757,10 @@ extern "C" void gaokun_dp_ec_update(unsigned port, unsigned cc, unsigned mux,
             !__atomic_load_n(&gDpSwitchEnabled,__ATOMIC_ACQUIRE) &&
             __atomic_compare_exchange_n(&gDpBootRoute,&zero,route,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)) {
             uint32_t empty=0;
-            if (__atomic_compare_exchange_n(&gDpCommand,&empty,(route&~kDpRouteMask)|8u,false,
+            if (__atomic_compare_exchange_n(&gDpCommand,&empty,(route&~kDpRouteMask)|10u,false,
                                             __ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)) {
                 __atomic_store_n(&gDpSwitchEnabled,1u,__ATOMIC_RELEASE);
-                IOLog("GK3DP-R36: boot arm ms=%u route=%u\n",unsigned(ns/1000000ull),route);
+                IOLog("GK3DP-R39: boot arm native 2K ms=%u route=%u\n",unsigned(ns/1000000ull),route);
             }
         }
     }

@@ -64,7 +64,7 @@ inline uint32_t dpModeId(uint16_t w, uint16_t h, uint32_t refreshMilliHz) {
 bool dpBuildModeList(const DpEdidReadResult &edid, bool allowFallback,
                      DpModeList &out);
 
-// Only accept the verified HKC preferred timing. No modeline synthesis.
+// Accept any valid progressive 2560x1440 preferred EDID timing (no modeline synthesis).
 inline bool dpQhdTrialMode(const DpEdidReadResult &edid,DpDisplayMode &out) {
     if (!edid.info.valid || !edid.info.hasPreferredMode ||
         edid.transport != DpAuxStatus::Ok || edid.parse != EdidError::Ok) return false;
@@ -72,10 +72,8 @@ inline bool dpQhdTrialMode(const DpEdidReadResult &edid,DpDisplayMode &out) {
     if (!dpBuildModeList(edid,false,list) || list.preferredIndex>=list.count) return false;
     const auto &m=list.modes[list.preferredIndex];
     if (!m.preferred || m.interlaced || m.width!=2560 || m.height!=1440 ||
-        m.hTotal!=2720 || m.vTotal!=1481 || m.pixelClockKHz!=241700 ||
-        m.hFrontPorch!=48 || m.hSyncWidth!=32 || m.hBackPorch!=80 ||
-        m.vFrontPorch!=3 || m.vSyncWidth!=5 || m.vBackPorch!=33 ||
-        !m.hSyncPositive || !m.vSyncPositive) return false;
+        m.hTotal<=2560 || m.vTotal<=1440 || m.pixelClockKHz<150000 || m.pixelClockKHz>350000 ||
+        !m.hSyncWidth || !m.vSyncWidth) return false;
     out=m;
     return true;
 }
