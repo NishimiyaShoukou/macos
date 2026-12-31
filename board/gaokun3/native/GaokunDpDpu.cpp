@@ -168,7 +168,7 @@ void DpDpuPipe::disableTarget() {
     wr(kDpDpuIntf0Base + kIntfTimingEngineEn, 0u);
     // Allow a complete 60Hz scan period before dismantling the active
     // interface. The enable status alone can change before the last latch.
-    if (active_ && preview_) bus_.delayUs(bus_.ctx,18000u);
+    if (active_) bus_.delayUs(bus_.ctx,18000u);
     // Wait for the INTF status is_en bit to drop (up to 50 ms) before
     // dismantling the CTL path. Retain mappings if DMA may still be live.
     for (uint32_t waited = 0;;) {
