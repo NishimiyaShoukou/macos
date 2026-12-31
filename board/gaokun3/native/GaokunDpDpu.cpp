@@ -267,7 +267,8 @@ void DpDpuPipe::disableTarget() {
 
 DpDpuError DpDpuPipe::prepare(const DpDisplayMode &mode, bool solid,
                               uint32_t color, uint32_t iova, uint32_t stride,
-                              DpDpuResult &r, bool rgb565, bool qhdProbe, bool preview, bool scale, bool packedTrial) {
+                              DpDpuResult &r, bool rgb565, bool qhdProbe, bool preview,
+                              bool scale, bool packedTrial, uint16_t packedHeight, uint16_t packedY) {
     r = DpDpuResult{};
     r.solid = solid;
     r.colorArgb = color;
@@ -288,7 +289,8 @@ DpDpuError DpDpuPipe::prepare(const DpDisplayMode &mode, bool solid,
     // Only the R34 packed QHD test uses a full-width standalone LM2.
     const bool packedQhd = packedTrial && rgb565 && !solid && mode.width==2560u && mode.height==1440u &&
         mode.pixelClockKHz==241700u && mode.hTotal==2720u && mode.vTotal==1481u &&
-        stride==5120u;
+        stride==5120u && packedHeight>0u && packedHeight<=mode.height &&
+        packedY<=mode.height-packedHeight;
     if (packedTrial && !packedQhd) return r.error=DpDpuError::BadMode;
     const bool twoLm = !qhdProbe && !preview && !packedQhd && mode.width > kDpDpuOneLmMaxWidth;
     if (twoLm) {
@@ -313,9 +315,10 @@ DpDpuError DpDpuPipe::prepare(const DpDisplayMode &mode, bool solid,
     static_assert(3840u*1080u <= 0x400000u, "QHD preview exceeds reserved space");
     if (!solid) {
         const uint32_t bpp = rgb565 ? 2u : 4u;
+        const uint32_t checkRows = packedTrial ? packedHeight : (preview ? 1080u : mode.height);
         if (iova == 0u || (iova & 3u) != 0u ||
             stride < (preview ? 1920u : uint32_t(mode.width)) * bpp || (stride & 3u) != 0u ||
-            stride > 0xffffu || uint64_t(iova)+uint64_t(stride)*(preview ? 1080u : mode.height) > (1ull<<32)) {
+            stride > 0xffffu || uint64_t(iova)+uint64_t(stride)*checkRows > (1ull<<32)) {
             r.error = DpDpuError::BufferInvalid;
             return r.error;
         }
@@ -373,6 +376,7 @@ DpDpuError DpDpuPipe::prepare(const DpDisplayMode &mode, bool solid,
     twoLm_ = twoLm;
     band_ = band;
     preview_ = preview;
+    packedTrial_ = packedTrial;
 
     // 1. INTF0 timing registers (widebus OFF, 1 pixel/clock, DATA_HCTL_EN).
     wr(kDpDpuIntf0Base + kIntfTimingEngineEn, 0u);
@@ -404,11 +408,17 @@ DpDpuError DpDpuPipe::prepare(const DpDisplayMode &mode, bool solid,
     wr(kDpDpuIntf0Base + 0x25cu, (savedMux_ & ~0x0fu) | 2u);
 
     // 2. VIG2 source rectangle + format.
-    const uint32_t planeSize = preview ? ((1080u << 16) | 1920u) : band ? ((360u << 16) | w) : sizeWord;
+    const uint32_t planeSize = packedTrial ? ((uint32_t(packedHeight) << 16) | w)
+        : preview ? ((1080u << 16) | 1920u) : band ? ((360u << 16) | w) : sizeWord;
+    const uint32_t outSize = scale ? sizeWord : planeSize;
+    const uint32_t outXy = packedTrial ? ((uint32_t(packedY) << 16))
+        : (preview && !scale ? ((180u<<16)|320u) : band ? (540u << 16) : 0u);
+    packedPlaneSize_ = planeSize;
+    packedOutXy_ = outXy;
     wr(kDpDpuVig2Base + kSsppSrcSize, planeSize);
     wr(kDpDpuVig2Base + kSsppSrcXy, 0u);
-    wr(kDpDpuVig2Base + kSsppOutSize, scale ? sizeWord : planeSize);
-    wr(kDpDpuVig2Base + kSsppOutXy, preview && !scale ? ((180u<<16)|320u) : band ? (540u << 16) : 0u);
+    wr(kDpDpuVig2Base + kSsppOutSize, outSize);
+    wr(kDpDpuVig2Base + kSsppOutXy, outXy);
     wr(kDpDpuVig2Base + kSsppSrc0Addr, solid ? 0u : iova);
     wr(kDpDpuVig2Base + kSsppSrc1Addr, 0u);
     wr(kDpDpuVig2Base + kSsppSrc2Addr, 0u);
@@ -606,8 +616,16 @@ DpDpuError DpDpuPipe::kickoff(DpDpuResult *out) {
         if (!ok) r.failedReadback = kDpDpuCtl2Base + kCtlFetchPipeActive;
     }
     if (ok) {
-        ok = rd(kDpDpuVig2Base + kSsppSrcSize, rb) && rb == (preview_ ? ((1080u << 16) | 1920u) : band_ ? ((360u << 16) | w) : sizeWord);
+        ok = rd(kDpDpuVig2Base + kSsppSrcSize, rb) && rb == (packedTrial_ ? packedPlaneSize_ : preview_ ? ((1080u << 16) | 1920u) : band_ ? ((360u << 16) | w) : sizeWord);
         if (!ok) r.failedReadback = kDpDpuVig2Base + kSsppSrcSize;
+    }
+    if (ok && packedTrial_) {
+        ok = rd(kDpDpuVig2Base + kSsppOutSize, rb) && rb == packedPlaneSize_;
+        if (!ok) r.failedReadback = kDpDpuVig2Base + kSsppOutSize;
+    }
+    if (ok && packedTrial_) {
+        ok = rd(kDpDpuVig2Base + kSsppOutXy, rb) && rb == packedOutXy_;
+        if (!ok) r.failedReadback = kDpDpuVig2Base + kSsppOutXy;
     }
     if (ok && preview_) {
         ok = rd(kDpDpuVig2Base + kSsppOutXy, rb) && rb == (scale_ ? 0u : ((180u<<16)|320u));

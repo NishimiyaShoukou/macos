@@ -215,7 +215,13 @@ public:
     DpDpuError prepareSolid(const DpDisplayMode &mode, uint32_t argbColor,
                             DpDpuResult *out = nullptr);
     DpDpuError preparePackedTrial(const DpDisplayMode &mode, uint32_t addr, uint32_t stride, DpDpuResult &out) {
-        return prepare(mode,false,0u,addr,stride,out,true,false,false,false,true);
+        return prepare(mode,false,0u,addr,stride,out,true,false,false,false,true,mode.height,0u);
+    }
+    // R38 packed-trial plane: full 2560x1440 timing/LM2, but VIG2 fetches
+    // only planeHeight rows at source y=0 and places them at output y=planeY.
+    DpDpuError preparePackedTrialPlane(const DpDisplayMode &mode, uint32_t addr, uint32_t stride,
+                                       uint16_t planeHeight, uint16_t planeY, DpDpuResult &out) {
+        return prepare(mode,false,0u,addr,stride,out,true,false,false,false,true,planeHeight,planeY);
     }
     DpDpuError prepareLinear(const DpDisplayMode &mode, uint32_t iova,
                              uint32_t strideBytes, DpDpuResult *out = nullptr,
@@ -253,7 +259,9 @@ public:
 private:
     DpDpuError prepare(const DpDisplayMode &mode, bool solid, uint32_t color,
                        uint32_t iova, uint32_t stride, DpDpuResult &r,
-                       bool rgb565 = false, bool qhdProbe = false, bool preview = false, bool scale = false, bool packedTrial = false);
+                       bool rgb565 = false, bool qhdProbe = false, bool preview = false,
+                       bool scale = false, bool packedTrial = false,
+                       uint16_t packedHeight = 0, uint16_t packedY = 0);
     bool rd(uint32_t addr, uint32_t &v) const;
     bool wr(uint32_t addr, uint32_t v);
     bool checkIdle(DpDpuResult &r) const;
@@ -274,6 +282,9 @@ private:
     bool band_ = false;
     bool preview_ = false;
     bool scale_ = false;
+    bool packedTrial_ = false;
+    uint32_t packedPlaneSize_ = 0;
+    uint32_t packedOutXy_ = 0;
     uint32_t savedScale_[13] = {};
     bool prepared_ = false;
     DpDpuDsiGuard guardBefore_{};

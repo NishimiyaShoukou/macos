@@ -10,6 +10,7 @@ constexpr int kIOMemoryMapperNone=8,kIOMemoryHostPhysicallyContiguous=16,kernel_
 static void flush_dcache64(addr64_t,unsigned,int){}
 struct IOBufferMemoryDescriptor {
     static IOBufferMemoryDescriptor *inTaskWithPhysicalMask(int,unsigned,unsigned,uint64_t){return nullptr;}
+    static IOBufferMemoryDescriptor *withOptions(unsigned,unsigned,unsigned){return nullptr;}
     void complete(){} void release(){} int prepare(){return -1;}
     uint64_t getPhysicalSegment(int,IOByteCount*,int=0){return 0;}
     void *getBytesNoCopy(){return nullptr;}
