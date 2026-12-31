@@ -385,8 +385,8 @@ int main(int argc,char**){
  }
  KernelDpBus b{};b.virtBase[0]=0x1000;assert(!b.resolve(0xfffffffcu));
  assert(dpEarlyCable(3,0x738u,1000000000ull));
- assert(dpEarlyCable(3,0x739u,24999999999ull));
- assert(!dpEarlyCable(3,0x738u,25000000000ull));
+ assert(dpEarlyCable(3,0x739u,89999999999ull));
+ assert(!dpEarlyCable(3,0x738u,90000000000ull));
  assert(!dpEarlyCable(3,0x638u,1u));
  assert(!dpEarlyCable(3,0x748u,1u));
  assert(!dpEarlyCable(2,0x738u,1u));

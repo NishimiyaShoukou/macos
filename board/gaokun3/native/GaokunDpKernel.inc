@@ -148,8 +148,9 @@ static uint32_t gDpSwitchEnabled = 0;
 // No active probe on boot. Bind a manual request to one physical route epoch.
 static uint32_t gDpCommand=0, gDpAuxPassed=0, gDpPhase=0;
 static uint32_t gDpLiveMode=0, gDpBootRoute=0;
+static uint32_t gFirstDpMs=0;
 static bool dpEarlyCable(unsigned bg, unsigned route, uint64_t ns) {
-    return bg==3u && ns<25000000000ull && (route&0x3feu)==0x338u;
+    return bg==3u && ns<90000000000ull && (route&0x3feu)==0x338u;
 }
 static unsigned dpMode(unsigned r) {
     const auto token=__atomic_load_n(&gDpCommand,__ATOMIC_ACQUIRE);
@@ -953,9 +954,9 @@ static void dpProbeThread(void *, wait_result_t) {
                     } else {
                         stopOk = dpu.stop() == GaokunDp::DpDpuError::Ok;
                     }
-                    appendFmt(reportBuf,reportCap,pos,"fetch_stop=%u dpu=%s rb=%x guard=%u\n",
+                    appendFmt(reportBuf,reportCap,pos,"fetch_stop=%u dpu=%s rb=%x guard=%u recovered=%u\n",
                               unsigned(stopOk),GaokunDp::dpDpuErrorName(dpu.last().error),
-                              dpu.last().failedReadback,unsigned(dpu.last().guardOk));
+                              dpu.last().failedReadback,unsigned(dpu.last().guardOk),unsigned(dpu.recoveredFlush()));
                     if (sentVideo) stream.pushIdle();
                     if (perr == GaokunDp::DpDpuError::Ok) {
                         stream.stop();
@@ -1177,7 +1178,7 @@ static int sysctlDpSwitch SYSCTL_HANDLER_ARGS {
     const char *name=lane==kLaneUsb?"usb":lane==kLaneVideo?"dp":
         lane==kLaneUsbPreparing?"transition":lane==kLaneIdle?"idle":"fault";
     const auto r=__atomic_load_n(&gDpLatest,__ATOMIC_ACQUIRE);
-    snprintf(msg,sizeof(msg),"R33 step=%u mode=%u phase=%u mux=%u hpd=%u aux_ok=%u enabled=%u lane=%s parked=%u route=%u parks=%u resumes=%u errors=%u live_mode=%u\n",
+    snprintf(msg,sizeof(msg),"R33b step=%u mode=%u phase=%u mux=%u hpd=%u aux_ok=%u enabled=%u lane=%s parked=%u route=%u parks=%u resumes=%u errors=%u live_mode=%u first_dp_ms=%u\n",
              __atomic_load_n(&gDpSubstep,__ATOMIC_ACQUIRE),dpMode(r),__atomic_load_n(&gDpPhase,__ATOMIC_ACQUIRE),(r>>2)&3u,(r>>8)&1u,
              unsigned(r && __atomic_load_n(&gDpAuxPassed,__ATOMIC_ACQUIRE)==r),
              __atomic_load_n(&gDpSwitchEnabled,__ATOMIC_ACQUIRE),name,
@@ -1186,7 +1187,7 @@ static int sysctlDpSwitch SYSCTL_HANDLER_ARGS {
              __atomic_load_n(&gDpParks,__ATOMIC_RELAXED),
              __atomic_load_n(&gDpResumes,__ATOMIC_RELAXED),
              __atomic_load_n(&gDpSwitchErrors,__ATOMIC_RELAXED),
-             __atomic_load_n(&gDpLiveMode,__ATOMIC_ACQUIRE));
+             __atomic_load_n(&gDpLiveMode,__ATOMIC_ACQUIRE),__atomic_load_n(&gFirstDpMs,__ATOMIC_ACQUIRE));
     return SYSCTL_OUT(req,msg,strlen(msg)+1u);
 }
 SYSCTL_PROC(_kern, OID_AUTO, gaokun_dp_switch,
@@ -1266,6 +1267,11 @@ extern "C" void gaokun_dp_ec_update(unsigned port, unsigned cc, unsigned mux,
         uint64_t ns=0;
         absolutetime_to_nanoseconds(mach_absolute_time(),&ns);
         uint32_t zero=0;
+        if (ec.hpd && ec.mux==2u) {
+            uint32_t unset=0;
+            __atomic_compare_exchange_n(&gFirstDpMs,&unset,unsigned(ns/1000000ull),false,
+                                        __ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE);
+        }
         if (dpEarlyCable(bg,route,ns) &&
             !__atomic_load_n(&gDpSwitchEnabled,__ATOMIC_ACQUIRE) &&
             __atomic_compare_exchange_n(&gDpBootRoute,&zero,route,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)) {

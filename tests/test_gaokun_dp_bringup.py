@@ -1134,12 +1134,17 @@ public:
     std::map<uint32_t, uint32_t> regs;
     std::vector<std::pair<uint32_t, uint32_t>> writes;
     uint32_t base = 0;
+    bool stuck=false,resetWorks=true;
     uint32_t intf0Frames = 0;
     uint32_t read32(uint32_t a) {
         // Model two self-clearing DPU statuses used by the driver waits:
         // CTL_FLUSH bits clear once consumed; INTF0 FRAME_COUNT advances.
         if (a == kDpDpuIntf0Base + 0x0acu) return ++intf0Frames;
+        if (a==kDpDpuCtl2Base+0x030u && regs[a] && resetWorks) {
+            stuck=false; regs[a]=0; regs[kDpDpuCtl2Base+kCtlFlush]=0;
+        }
         if (a == kDpDpuCtl2Base + kCtlFlush) {
+            if(stuck) return regs[a];
             auto it = regs.find(a);
             if (it == regs.end()) return 0u;
             const uint32_t v = it->second;
@@ -1379,8 +1384,9 @@ static void testDpu() {
     // Solid pipe refuses linear flip; stop restores project target only.
     CHECK_EQ((int)dpu.flipLinear(0xc7200000u, 4096u), (int)DpDpuError::NotLinear);
     DpDpuResult stopRes;
+    r.stuck=true;
     CHECK_EQ((int)dpu.stop(&stopRes), (int)DpDpuError::Ok);
-    CHECK(stopRes.guardOk && !dpu.active());
+    CHECK(stopRes.guardOk && !dpu.active() && dpu.recoveredFlush());
     CHECK_EQ(r.regs[kDpDpuIntf0Base + kIntfTimingEngineEn], 0u);
     CHECK_EQ(r.regs[kDpDpuCtl2Base + kCtlIntfActive], 0u);
     CHECK_EQ(r.regs[kDpDpuCtl2Base + kCtlFetchPipeActive], 0u);
@@ -1388,6 +1394,12 @@ static void testDpu() {
     CHECK_EQ(r.regs[kDpDpuIntf1Base + kIntfTimingEngineEn], 1u);
     CHECK_EQ(r.regs[kDpDpuCtl0Base + kCtlFetchPipeActive], 0x30000u);
     CHECK_EQ((int)dpu.stop(), (int)DpDpuError::Ok);
+    CHECK_EQ((int)dpu.startLinear(dpMode1024x768p60(),0xc7200000u,4096u,&res),(int)DpDpuError::Ok);
+    r.stuck=true;r.resetWorks=false;
+    CHECK_EQ((int)dpu.stop(&stopRes),(int)DpDpuError::ReadbackFailed);
+    CHECK_EQ(stopRes.failedReadback,kDpDpuCtl2Base+0x030u);
+    r.resetWorks=true;r.regs[kDpDpuCtl2Base+0x030u]=0;
+    CHECK_EQ((int)dpu.stop(),(int)DpDpuError::Ok);
 
     // Linear color-bar buffer, then flip to a second buffer.
     CHECK_EQ((int)dpu.startLinear(dpMode1024x768p60(), 0xc7200000u, 4096u, &res),

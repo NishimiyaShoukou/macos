@@ -240,6 +240,7 @@ public:
     // Disable INTF0 timing, release CTL2/VIG2 state; leaves internal DSI alone.
     DpDpuError stop(DpDpuResult *out = nullptr);
 
+    bool recoveredFlush() const { return recovered_; }
     bool active() const { return active_; }
     const DpDpuResult &last() const { return last_; }
     bool captureGuard(DpDpuDsiGuard &out) const { return dpCaptureDsiGuard(bus_, out); }
@@ -274,6 +275,7 @@ private:
     DpDpuResult preparedResult_{};
     DpDpuResult last_{};
     uint32_t stopReadback_=0;
+    bool recovered_=false;
 };
 
 } // namespace GaokunDp

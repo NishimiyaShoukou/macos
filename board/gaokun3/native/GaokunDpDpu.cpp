@@ -159,6 +159,7 @@ bool DpDpuPipe::checkIdle(DpDpuResult &r) const {
 }
 
 void DpDpuPipe::disableTarget() {
+    recovered_=false;
     stopPending_ = true;
     stopReadback_=kDpDpuIntf0Base+kIntfStatus;
     // Stop INTF0 first, then tear down CTL2/VIG2/LM2 state. CTL0/CTL1/INTF1/2,
@@ -196,7 +197,32 @@ void DpDpuPipe::disableTarget() {
     wr(kDpDpuCtl2Base + kCtlFlush, flushMask);
     wr(kDpDpuCtl2Base + kCtlStart, 1u);
     stopReadback_=kDpDpuCtl2Base+kCtlFlush;
-    if (!waitFlushCleared(flushMask, 50000u)) return;
+    if (!waitFlushCleared(flushMask, 50000u)) {
+        // R33: last CTL2 flush can remain pending with timing stopped.
+        // Linux dpu_hw_ctl_reset_control, local to this external CTL only.
+        constexpr uint32_t reset=kDpDpuCtl2Base+0x030u;
+        auto idle=[&]() {
+            uint32_t v=0;
+            return rd(kDpDpuIntf0Base+kIntfTimingEngineEn,v) && !v &&
+                   rd(kDpDpuIntf0Base+kIntfStatus,v) && !(v&1u) &&
+                   rd(kDpDpuCtl2Base+kCtlFetchPipeActive,v) && !v &&
+                   rd(kDpDpuCtl2Base+kCtlIntfActive,v) && !v;
+        };
+        uint32_t st=0;
+        if (!idle() || !rd(kDpDpuCtl2Base+kCtlFlush,st) || !(st&flushMask) ||
+            (st&~flushMask) || !rd(reset,st) || st) return;
+        stopReadback_=reset;
+        wr(reset,1u);
+        for (unsigned i=0;;++i) {
+            bus_.delayUs(bus_.ctx,50u);
+            if (!rd(reset,st)) return;
+            if (!(st&1u)) break;
+            if (i>=39) return;
+        }
+        stopReadback_=kDpDpuCtl2Base+kCtlFlush;
+        if (!waitFlushCleared(flushMask,2000u) || !idle()) return;
+        recovered_=true;
+    }
     wr(kDpDpuVig2Base + kSsppSrcSize, 0u);
     wr(kDpDpuVig2Base + kSsppSrc0Addr, 0u);
     wr(kDpDpuLm2Base, savedLm2_);
