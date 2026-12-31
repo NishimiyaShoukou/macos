@@ -1398,6 +1398,8 @@ static void testDpu() {
     r.stuck=true;r.resetWorks=false;
     CHECK_EQ((int)dpu.stop(&stopRes),(int)DpDpuError::ReadbackFailed);
     CHECK_EQ(stopRes.failedReadback,kDpDpuCtl2Base+0x030u);
+    CHECK_EQ(dpu.stopStage(),16u);
+    CHECK_EQ(dpu.stopValue(),1u);
     r.resetWorks=true;r.regs[kDpDpuCtl2Base+0x030u]=0;
     CHECK_EQ((int)dpu.stop(),(int)DpDpuError::Ok);
 

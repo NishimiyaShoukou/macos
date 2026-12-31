@@ -160,11 +160,15 @@ bool DpDpuPipe::checkIdle(DpDpuResult &r) const {
 
 void DpDpuPipe::disableTarget() {
     recovered_=false;
+    stopStage_=1; stopValue_=0;
     stopPending_ = true;
     stopReadback_=kDpDpuIntf0Base+kIntfStatus;
     // Stop INTF0 first, then tear down CTL2/VIG2/LM2 state. CTL0/CTL1/INTF1/2,
     // VIG0/1 and LM0/1 are never referenced in this function.
     wr(kDpDpuIntf0Base + kIntfTimingEngineEn, 0u);
+    // Allow a complete 60Hz scan period before dismantling the active
+    // interface. The enable status alone can change before the last latch.
+    if (active_ && preview_) bus_.delayUs(bus_.ctx,18000u);
     // Wait for the INTF status is_en bit to drop (up to 50 ms) before
     // dismantling the CTL path. Retain mappings if DMA may still be live.
     for (uint32_t waited = 0;;) {
@@ -201,26 +205,33 @@ void DpDpuPipe::disableTarget() {
         // R33: last CTL2 flush can remain pending with timing stopped.
         // Linux dpu_hw_ctl_reset_control, local to this external CTL only.
         constexpr uint32_t reset=kDpDpuCtl2Base+0x030u;
-        auto idle=[&]() {
-            uint32_t v=0;
-            return rd(kDpDpuIntf0Base+kIntfTimingEngineEn,v) && !v &&
-                   rd(kDpDpuIntf0Base+kIntfStatus,v) && !(v&1u) &&
-                   rd(kDpDpuCtl2Base+kCtlFetchPipeActive,v) && !v &&
-                   rd(kDpDpuCtl2Base+kCtlIntfActive,v) && !v;
+        auto sample=[&](unsigned stage,uint32_t addr) {
+            stopStage_=stage;
+            stopReadback_=addr;
+            stopValue_=kMmioReadInvalid;
+            return rd(addr,stopValue_);
         };
-        uint32_t st=0;
-        if (!idle() || !rd(kDpDpuCtl2Base+kCtlFlush,st) || !(st&flushMask) ||
-            (st&~flushMask) || !rd(reset,st) || st) return;
-        stopReadback_=reset;
-        wr(reset,1u);
-        for (unsigned i=0;;++i) {
-            bus_.delayUs(bus_.ctx,50u);
-            if (!rd(reset,st)) return;
-            if (!(st&1u)) break;
-            if (i>=39) return;
+        auto idle=[&](unsigned i) {
+            return sample(i,kDpDpuIntf0Base+kIntfTimingEngineEn) && !stopValue_ &&
+                   sample(i+1,kDpDpuIntf0Base+kIntfStatus) && !(stopValue_&1u) &&
+                   sample(i+2,kDpDpuCtl2Base+kCtlFetchPipeActive) && !stopValue_ &&
+                   sample(i+3,kDpDpuCtl2Base+kCtlIntfActive) && !stopValue_;
+        };
+        if (!idle(10) || !sample(14,kDpDpuCtl2Base+kCtlFlush)) return;
+        // The final read can race a late clear after waitFlushCleared().
+        if (stopValue_ & ~flushMask) return;
+        if (stopValue_ & flushMask) {
+            if (!sample(15,reset) || stopValue_) return;
+            wr(reset,1u);
+            for (unsigned i=0;;++i) {
+                bus_.delayUs(bus_.ctx,50u);
+                if (!sample(16,reset)) return;
+                if (!(stopValue_&1u)) break;
+                if (i>=39) return;
+            }
+            (void)waitFlushCleared(flushMask,2000u);
         }
-        stopReadback_=kDpDpuCtl2Base+kCtlFlush;
-        if (!waitFlushCleared(flushMask,2000u) || !idle()) return;
+        if (!sample(17,kDpDpuCtl2Base+kCtlFlush) || stopValue_ || !idle(20)) return;
         recovered_=true;
     }
     wr(kDpDpuVig2Base + kSsppSrcSize, 0u);
@@ -245,12 +256,12 @@ void DpDpuPipe::disableTarget() {
     wr(kDpDpuCtl2Base + kCtlTop, 0u);
     if (scale_) {
         uint32_t op=0;
-        stopReadback_=kScaler+4u;
+        stopStage_=24; stopReadback_=kScaler+4u;
         if (!rd(kScaler+4u,op) || op!=savedScale_[kScaleCount-1]) return;
         scale_=false;
     }
     twoLm_ = false;
-    stopReadback_=0;
+    stopReadback_=0; stopStage_=0; stopValue_=0;
     stopPending_ = false;
 }
 

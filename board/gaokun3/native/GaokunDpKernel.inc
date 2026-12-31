@@ -954,9 +954,9 @@ static void dpProbeThread(void *, wait_result_t) {
                     } else {
                         stopOk = dpu.stop() == GaokunDp::DpDpuError::Ok;
                     }
-                    appendFmt(reportBuf,reportCap,pos,"fetch_stop=%u dpu=%s rb=%x guard=%u recovered=%u\n",
+                    appendFmt(reportBuf,reportCap,pos,"fetch_stop=%u dpu=%s rb=%x guard=%u recovered=%u stage=%u value=%x\n",
                               unsigned(stopOk),GaokunDp::dpDpuErrorName(dpu.last().error),
-                              dpu.last().failedReadback,unsigned(dpu.last().guardOk),unsigned(dpu.recoveredFlush()));
+                              dpu.last().failedReadback,unsigned(dpu.last().guardOk),unsigned(dpu.recoveredFlush()),dpu.stopStage(),dpu.stopValue());
                     if (sentVideo) stream.pushIdle();
                     if (perr == GaokunDp::DpDpuError::Ok) {
                         stream.stop();
@@ -1178,7 +1178,7 @@ static int sysctlDpSwitch SYSCTL_HANDLER_ARGS {
     const char *name=lane==kLaneUsb?"usb":lane==kLaneVideo?"dp":
         lane==kLaneUsbPreparing?"transition":lane==kLaneIdle?"idle":"fault";
     const auto r=__atomic_load_n(&gDpLatest,__ATOMIC_ACQUIRE);
-    snprintf(msg,sizeof(msg),"R33b step=%u mode=%u phase=%u mux=%u hpd=%u aux_ok=%u enabled=%u lane=%s parked=%u route=%u parks=%u resumes=%u errors=%u live_mode=%u first_dp_ms=%u\n",
+    snprintf(msg,sizeof(msg),"R33c step=%u mode=%u phase=%u mux=%u hpd=%u aux_ok=%u enabled=%u lane=%s parked=%u route=%u parks=%u resumes=%u errors=%u live_mode=%u first_dp_ms=%u\n",
              __atomic_load_n(&gDpSubstep,__ATOMIC_ACQUIRE),dpMode(r),__atomic_load_n(&gDpPhase,__ATOMIC_ACQUIRE),(r>>2)&3u,(r>>8)&1u,
              unsigned(r && __atomic_load_n(&gDpAuxPassed,__ATOMIC_ACQUIRE)==r),
              __atomic_load_n(&gDpSwitchEnabled,__ATOMIC_ACQUIRE),name,
