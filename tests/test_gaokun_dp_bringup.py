@@ -1729,7 +1729,31 @@ static void testMainlinkHw() {
     CHECK(link.setSwing(3u, 0u));
     CHECK_EQ(hw.regs[q + 0x0414u], 0x3fu); // HBR/RBR swing v3,p0
     CHECK_EQ(hw.regs[q + 0x040cu], 0x24u); // HBR/RBR pre v3,p0
-    link.resetLink();
+    const uint32_t sw=kDpPortC0.dpAhbBase+kDpAhbSwReset;
+    hw.regs[sw]=0x40u;
+    hw.writes.clear();
+    CHECK(link.finishVideo());
+    const auto offCount=hw.writes.size();
+    CHECK(offCount>=7u);
+    if (offCount>=7u) {
+        CHECK_EQ(hw.writes[0].first,kDpPortC0.dpLinkBase+kDpLinkStateCtrl);
+        CHECK_EQ(hw.writes[1].first,kDpPortC0.dpLinkBase+kDpLinkMainlinkCtrl);
+        CHECK_EQ(hw.writes[1].second&1u,0u);
+        CHECK_EQ(hw.writes[2].first,sw);
+        CHECK_EQ(hw.writes[2].second,0x41u);
+        CHECK_EQ(hw.writes[3].first,sw);
+        CHECK_EQ(hw.writes[3].second,0x40u);
+        CHECK_EQ(hw.writes[4].first,0x0af00000u+kDpPortC0.dispccLinkIntfCbcr);
+    }
+    CHECK(link.finishVideo());
+    CHECK_EQ(hw.writes.size(),offCount);
+    hw.regs[sw]=kMmioReadInvalid;
+    CHECK(!link.ctrl().resetController());
+    CHECK_EQ(hw.writes.size(),offCount);
+    hw.regs[sw]=1u;
+    CHECK(!link.ctrl().resetController());
+    CHECK_EQ(hw.writes.size(),offCount);
+    hw.regs[sw]=0u;
     CHECK_EQ(hw.regs[q + 0x2218u], 2u);
     CHECK_EQ(hw.regs[q + 0x001cu] & 0x03u, 0u); // resetLink does not rewrite COM
     CHECK_EQ(hw.regs[kDpPortC0.dpLinkBase + kDpLinkMainlinkCtrl] & 1u, 0u);

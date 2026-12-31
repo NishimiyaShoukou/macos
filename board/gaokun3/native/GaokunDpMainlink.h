@@ -158,6 +158,7 @@ public:
         : bus_(bus), port_(port), cfg_(config) {}
 
     bool resetHost();
+    bool resetController();
     // Linux config_ctrl_link + config_ctrl_streams: link fields (LSCLK
     // 1/4, ASSR, lanes, enhanced, progressive, static/sync) then stream RGB
     // 8bpc fields. DpStream RMWs the stream fields again at on_stream.
@@ -232,6 +233,7 @@ public:
     bool setSwing(uint8_t voltage, uint8_t pre);
     bool setPattern(uint8_t stateBit);
     void resetLink();
+    bool finishVideo();
 
     DpQmp &qmp() { return qmp_; }
     DpCtrl &ctrl() { return ctrl_; }
@@ -239,6 +241,7 @@ public:
     uint32_t lastStep() const { return lastStep_; }
 
 private:
+    bool releaseLink(bool video);
     static bool cbConfigure(void *ctx, uint32_t rate, uint8_t lanes,
                             bool enhanced, bool ssc);
     static bool cbSwing(void *ctx, uint8_t v, uint8_t p);

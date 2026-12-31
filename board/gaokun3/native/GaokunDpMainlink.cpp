@@ -340,6 +340,19 @@ bool DpCtrl::pollSet(uint32_t addr, uint32_t mask, uint32_t stepUs,
     }
 }
 
+// Match msm_dp_ctrl_off_link: reset the DP controller (not PHY/PLL)
+// after mainlink disable while the link clocks are still running.
+bool DpCtrl::resetController() {
+    const uint32_t addr=port_.dpAhbBase+kDpAhbSwReset;
+    const uint32_t saved=bus_.read32(bus_.ctx,addr);
+    if (saved==kMmioReadInvalid || (saved&1u)) return false;
+    bus_.write32(bus_.ctx,addr,saved|1u);
+    bus_.delayUs(bus_.ctx,1000u);
+    bus_.write32(bus_.ctx,addr,saved);
+    const uint32_t check=bus_.read32(bus_.ctx,addr);
+    return check!=kMmioReadInvalid && !(check&1u);
+}
+
 bool DpCtrl::resetHost() {
     lastStep_ = 300;
     uint32_t ahb = port_.dpAhbBase;
@@ -581,14 +594,25 @@ bool DpLinkHardware::setPattern(uint8_t stateBit) {
 }
 
 void DpLinkHardware::resetLink() {
-    if (!configured_) return;
+    (void)releaseLink(false);
+}
+
+bool DpLinkHardware::finishVideo() {
+    return releaseLink(true);
+}
+
+bool DpLinkHardware::releaseLink(bool video) {
+    if (!configured_) return true;
     ctrl_.setPattern(0u);
-    ctrl_.disableMainlink();
+    const bool disabled=ctrl_.disableMainlink();
+    const bool ok=disabled && (!video || ctrl_.resetController());
     clocks_.disable();
     if (prepared_) qmp_.powerDown();
     configured_ = false;
     currentRate_ = 0;
     currentLanes_ = 0;
+    if (video) prepared_=false;
+    return ok;
 }
 
 bool DpLinkHardware::cbConfigure(void *ctx, uint32_t rate, uint8_t lanes,

@@ -147,6 +147,7 @@ static uint32_t gDpParked = 0;
 static uint32_t gDpSwitchEnabled = 0;
 // No active probe on boot. Bind a manual request to one physical route epoch.
 static uint32_t gDpCommand=0, gDpAuxPassed=0, gDpPhase=0;
+static uint32_t gDpLiveMode=0;
 static unsigned dpMode(unsigned r) {
     const auto token=__atomic_load_n(&gDpCommand,__ATOMIC_ACQUIRE);
     return r && (token>>10)==(r>>10) ? token&15u : 0u;
@@ -875,6 +876,7 @@ static void dpProbeThread(void *, wait_result_t) {
                         reportBuf[pos] = 0;
 
                         if (connected && tok) {
+                            __atomic_store_n(&gDpLiveMode,activeMode,__ATOMIC_RELEASE);
                             dpPhase(9,"m3b-live");
                             uint32_t lastFc = bus.read32(bus.ctx, GaokunDp::kDpDpuIntf0Base + 0x0acu);
                             GaokunDp::DesktopActivity stats{};
@@ -929,17 +931,26 @@ static void dpProbeThread(void *, wait_result_t) {
                               unsigned(connected), vsyncOk, vsyncTicks,
                               GaokunDp::dpDpuErrorName(perr), GaokunDp::dpStreamErrorName(serr),
                               GaokunDp::dpDpuErrorName(kerr));
+                    __atomic_store_n(&gDpLiveMode,0u,__ATOMIC_RELEASE);
+                    // Keep the timing source live until the idle handshake.
+                    const bool sentVideo=serr==GaokunDp::DpStreamError::Ok;
+                    if (sentVideo) stream.pushIdle();
                     if (connected) {
                         stopOk = GaokunDp::nativeDesktopStopFetch();
                     } else {
                         stopOk = dpu.stop() == GaokunDp::DpDpuError::Ok;
                     }
-                    if (serr == GaokunDp::DpStreamError::Ok) stream.pushIdle();
                     if (perr == GaokunDp::DpDpuError::Ok) {
                         stream.stop();
                         appendFmt(reportBuf,reportCap,pos,"idle_confirmed=%u\n",unsigned(stream.idleConfirmed()));
                     }
-                    if (!dpUsbBusy()) hw.resetLink();
+                    if (!dpUsbBusy()) {
+                        if (sentVideo && stopOk) {
+                            const bool reset=hw.finishVideo();
+                            appendFmt(reportBuf,reportCap,pos,"link_soft_reset=%u\n",unsigned(reset));
+                            if (!reset) IOLog("GK3DP-EXT: controller reset unconfirmed\n");
+                        } else hw.resetLink();
+                    }
                     if (connected && stopOk) stopOk=GaokunDp::nativeDesktopFinishDisconnect();
                     sLiveBus = nullptr;
                     if (stopOk) OSSafeReleaseNULL(frontMap);
@@ -1149,7 +1160,7 @@ static int sysctlDpSwitch SYSCTL_HANDLER_ARGS {
     const char *name=lane==kLaneUsb?"usb":lane==kLaneVideo?"dp":
         lane==kLaneUsbPreparing?"transition":lane==kLaneIdle?"idle":"fault";
     const auto r=__atomic_load_n(&gDpLatest,__ATOMIC_ACQUIRE);
-    snprintf(msg,sizeof(msg),"R31 step=%u mode=%u phase=%u mux=%u hpd=%u aux_ok=%u enabled=%u lane=%s parked=%u route=%u parks=%u resumes=%u errors=%u\n",
+    snprintf(msg,sizeof(msg),"R32 step=%u mode=%u phase=%u mux=%u hpd=%u aux_ok=%u enabled=%u lane=%s parked=%u route=%u parks=%u resumes=%u errors=%u live_mode=%u\n",
              __atomic_load_n(&gDpSubstep,__ATOMIC_ACQUIRE),dpMode(r),__atomic_load_n(&gDpPhase,__ATOMIC_ACQUIRE),(r>>2)&3u,(r>>8)&1u,
              unsigned(r && __atomic_load_n(&gDpAuxPassed,__ATOMIC_ACQUIRE)==r),
              __atomic_load_n(&gDpSwitchEnabled,__ATOMIC_ACQUIRE),name,
@@ -1157,7 +1168,8 @@ static int sysctlDpSwitch SYSCTL_HANDLER_ARGS {
              __atomic_load_n(&gDpLatest,__ATOMIC_ACQUIRE),
              __atomic_load_n(&gDpParks,__ATOMIC_RELAXED),
              __atomic_load_n(&gDpResumes,__ATOMIC_RELAXED),
-             __atomic_load_n(&gDpSwitchErrors,__ATOMIC_RELAXED));
+             __atomic_load_n(&gDpSwitchErrors,__ATOMIC_RELAXED),
+             __atomic_load_n(&gDpLiveMode,__ATOMIC_ACQUIRE));
     return SYSCTL_OUT(req,msg,strlen(msg)+1u);
 }
 SYSCTL_PROC(_kern, OID_AUTO, gaokun_dp_switch,

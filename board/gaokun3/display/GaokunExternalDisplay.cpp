@@ -267,7 +267,14 @@ public:
             auto *item=staged.properties->getObject(key);
             if (!item || !setProperty(key,item)) return false;
         }
-        native_legacy_hotplug_notify(this,0);
+        // publish() only starts a framebuffer with a bound scanout and live
+        // token. Expose the digital-out state before the first matching pass,
+        // just like NativeLegacyDisplay. signal() still owns swap admission.
+        if (!session->token()) return false;
+        const bool refreshed=native_legacy_set_refresh_properties(this);
+        native_legacy_hotplug_notify(this,1);
+        IOLog("GK3DP-EXT: initial-online refresh=%u token=%u\n",
+              unsigned(refreshed),session->token());
         retain();
         thread_t th=nullptr;
         if (kernel_thread_start(&GaokunExternalDisplay::attachChildDisplayThread,this,&th)==KERN_SUCCESS && th)
