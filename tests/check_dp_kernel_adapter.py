@@ -221,6 +221,69 @@ int main(int argc,char**){
  char buf[4096]={};
  auto report=[&](){sysctlDpProbe(nullptr,nullptr,0,buf);return buf;};
  assert(strstr(report(),"idle"));
+ if(scenario==20){
+   auto stable=[](){for(int i=0;i<3;++i) gaokun_dp_ec_update(0,0,2,3,1,0);};
+   assert(dpBeginUsb()); stable();
+   assert(!gDpBootRoute && !gDpSwitchEnabled && !attempts);
+   dpEndUsbPrepare(0); stable();
+   assert(!gDpBootRoute && !gDpSwitchEnabled && !attempts);
+   assert(gaokun_ext_usb_try_claim(0,1)); stable();
+   assert(!gDpBootRoute && !gDpSwitchEnabled && !attempts);
+   assert(gaokun_ext_usb_release(0,1));
+   assert(gaokun_ext_usb_try_claim(0,kGaokunExtUsbCover));
+   assert(gaokun_dp_usb_aborted(0,1));
+   gDpLane=kLaneFault; stable();
+   assert(!gDpBootRoute && !gDpSwitchEnabled && !attempts);
+   puts("late QHD ignores preparing, unowned, storage-owned and fault lanes PASS");
+   return 0;
+ }
+ if(scenario>=17 && scenario<=19){
+   // R40 field case: USB3 has already won the lane when the QHD
+   // cable is first inserted. No sysctl request primes the watcher.
+   storageArg=scenario-17;
+   assert(gaokun_ext_usb_try_claim(0,kGaokunExtUsbCover));
+   gaokun_dp_ec_update(0,0,1,0,0,0);
+   assert(dpBeginUsb()); dpEndUsbPrepare(0);
+   auto sample=[](){gaokun_dp_ec_update(0,0,2,3,1,0);};
+   sample(); sample();
+   assert(dpUsbCommitted() && !gDpSwitchEnabled && !dpMode(gDpLatest));
+   sample();
+   if(storageArg){
+     assert(!gDpSwitchEnabled && !dpMode(gDpLatest) && !gDpBootRoute);
+     assert(dpUsbCommitted() && !attempts);
+     printf("USB storage %u does not auto-park PASS\n",storageArg);
+     return 0;
+   }
+   assert(dpMode(gDpLatest)==10 && gDpSwitchEnabled && gDpBootRoute==gDpLatest);
+   assert(dpUsbCommitted() && !attempts && !gDpThreadStarted);
+   unsigned last=1;
+   Window core; unsigned regs[1024]={};core.data=regs;
+   regs[cmd/4]=1;pcs[0]=1;pcs[4]=2;pcs[0x1444/4]=3;
+   auto tick=[&](){dpWatchUsb(&core,dpUsbIdle,dpUsbTransition,last);};
+   regs[portsc(1)/4]=0x200;
+   for(unsigned ps:{0x203u,0x2c0u,0x2e0u,0x210u,0xffffffffu}){
+     regs[portsc(2)/4]=ps;tick();tick();sample();
+     assert(dpUsbCommitted() && !gDpParked && !attempts && !gDpParks);
+   }
+   regs[portsc(2)/4]=0x2a0;
+   regs[portsc(1)/4]=0x203;
+   tick();tick();assert(dpUsbCommitted() && !attempts);
+   regs[portsc(1)/4]=0x200;
+   tick();assert(dpUsbCommitted() && !attempts);
+   tick();sample();tick();
+   assert(gDpParked && gDpParks==1 && gDpThreadStarted && attempts==1);
+   assert(dpMode(gDpLatest)==10 && gDpLane==kLaneIdle);
+   assert(!pcs[0x1444/4] && pcs[0x1400/4]==1);
+   // Detach before the worker runs. Drop the stale request, resume USB.
+   gaokun_dp_ec_update(0,0,0,0,0,0);dpProbeThread(nullptr,0);
+   tick();tick();
+   assert(dpUsbCommitted() && !gDpParked && !gDpThreadStarted && gDpResumes==1);
+   sample();sample();sample();tick();
+   assert(dpRequest(0)==0);sample();tick();tick();
+   assert(dpUsbCommitted() && !gDpParked && gDpParks==1 && attempts==1);
+   puts("late QHD auto-arm waits for both USB companions, resumes and cancels PASS");
+   return 0;
+ }
  if(scenario==16){
    // Exercise the actual R40 EC path. A manual decision during debounce
    // must take priority over the third stable sample for this attachment.
@@ -495,7 +558,7 @@ with tempfile.TemporaryDirectory() as t:
                     "adapter.cpp", "-o", "adapter.exe"], cwd=t, check=True)
     subprocess.run([str(path/'adapter.exe')],cwd=t,check=True)
     subprocess.run([str(path/"adapter.exe"),"zero-clocks"],cwd=t,check=True)
-    for scenario in range(1,17):
+    for scenario in range(1,21):
         subprocess.run([str(path/"adapter.exe")]+["mock"]*(scenario+1),cwd=t,check=True,timeout=10)
     for f in path.glob('*.su'):
         for line in f.read_text().splitlines():

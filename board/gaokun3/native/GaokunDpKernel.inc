@@ -265,6 +265,11 @@ static void publishNativeAlloc() {
              gNativeAddress, kNativeBytes, __atomic_load_n(&gNativeState, __ATOMIC_ACQUIRE));
     dpPublish(text);
 }
+static unsigned dpUsbStorageMode() {
+    unsigned mode=0;
+    PE_parse_boot_argn("gaokun-usb-store",&mode,sizeof(mode));
+    return mode;
+}
 static bool dpUsbBusy() {
     const auto lane = __atomic_load_n(&gDpLane, __ATOMIC_ACQUIRE);
     return lane != kLaneIdle && lane != kLaneVideo;
@@ -693,10 +698,9 @@ static void dpProbeThread(void *, wait_result_t) {
     // dpTakeLane above still excludes SS. GaokunNvme may start a standalone
     // store for fallback (1) or external root (2), so keep the full interlock
     // whenever storage is enabled or the boot profile is not an early one.
-    unsigned store=0, boot=0;
-    PE_parse_boot_argn("gaokun-usb-store",&store,sizeof(store));
+    unsigned boot=0;
     PE_parse_boot_argn(GaokunDp::kDpProbeBootArg,&boot,sizeof(boot));
-    const bool laneOnly = !store && (boot==3u || boot==4u);
+    const bool laneOnly = (boot==3u || boot==4u) && !dpUsbStorageMode();
     const bool wholePort = !laneOnly && gaokun_ext_usb_try_claim(0u,kDpWholePortOwner);
     const auto owner = gaokun_ext_usb_owner(0u);
     if (!wholePort && owner!=kGaokunExtUsbCover && !(laneOnly && owner==0u)) {
@@ -1739,6 +1743,17 @@ extern "C" bool gaokun_dp_usb_aborted(unsigned index, unsigned halted) {
                                         __ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE);
 }
 
+// Queueing is distinct from owning the lanes. If USB3 initialized first,
+// dpWatchUsb needs a pending mode before it can park an idle Cover PHY.
+// dpSchedule still refuses USB-owned lanes and only the watcher can park
+// them, after rechecking the route, owner and both companion ports.
+static bool dpCanQueueQhd() {
+    const auto lane=__atomic_load_n(&gDpLane,__ATOMIC_ACQUIRE);
+    if (lane==kLaneIdle) return true;
+    return lane==kLaneUsb && gaokun_ext_usb_owner(0u)==kGaokunExtUsbCover &&
+           !dpUsbStorageMode();
+}
+
 extern "C" void gaokun_dp_ec_update(unsigned port, unsigned cc, unsigned mux,
                                     unsigned pin, unsigned hpd, unsigned irq) {
     if (port != 0u) return;
@@ -1767,8 +1782,7 @@ extern "C" void gaokun_dp_ec_update(unsigned port, unsigned cc, unsigned mux,
         __atomic_compare_exchange_n(&gFirstDpMs,&unset,unsigned(ns/1000000ull),false,
                                     __ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE);
         const uint32_t lastArmed=__atomic_load_n(&gDpBootRoute,__ATOMIC_ACQUIRE);
-        if (samples==3u && route!=lastArmed && !dpUsbBusy() &&
-            __atomic_load_n(&gDpLane,__ATOMIC_ACQUIRE)==kLaneIdle &&
+        if (samples==3u && route!=lastArmed && dpCanQueueQhd() &&
             !__atomic_load_n(&gDpThreadStarted,__ATOMIC_ACQUIRE)) {
             // Replace only a stale generation or an empty command. A concurrent
             // sysctl write wins even if it arrived after the idle checks above.
