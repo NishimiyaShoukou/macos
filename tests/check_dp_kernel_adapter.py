@@ -1,6 +1,6 @@
 """Compile the kernel include as a single TU with fake IOKit. No hardware access."""
 from pathlib import Path
-import re, tempfile, subprocess, shutil
+import os, re, tempfile, subprocess, shutil
 root = Path(__file__).resolve().parents[1]
 native = root / "board/gaokun3/native"
 src = (native / "GaokunDpKernel.inc").read_text(encoding="utf8")
@@ -135,6 +135,10 @@ struct IODeviceMemory {
 # Compile the same wrapper used by the integration tree, mocking only its
 # hardware implementation. Both inherited and cold success return through it.
 phy = (native/"GaokunCoverPhy.cpp").read_text(encoding="utf8")
+# Some register constants are used only by the real qmpReinitOrientation,
+# which is replaced by a mock below. Limit the annotation to that fixture.
+phy_constants = phy[phy.index("constexpr unsigned kSwReset="):phy.index("bool qwrite(")]
+phy_constants = phy_constants.replace("constexpr unsigned", "[[maybe_unused]] constexpr unsigned")
 wrapper = phy[phy.index("int prepareExternalUsbC(unsigned"):phy.index("// Each external nub owns")]
 src += """
 #define GK3_MAIN 1
@@ -157,7 +161,7 @@ bool qmpReinitOrientation(Window&,unsigned,Window&w,unsigned state,unsigned*){
  ++switches;w.data[4]=2|(state>>1);return restartOk;
 }
 static int prepareExternalUsbCImpl(unsigned,Window &w,char*,size_t){++w.calls;return w.rc;}
-""" + phy[phy.index("constexpr unsigned kSwReset="):phy.index("bool qwrite(")] + phy[phy.index("bool qset("):phy.index("bool ecOrientation(")] + phy[phy.index("bool freeSsLane("):phy.index("bool usbHost(")] + wrapper
+""" + phy_constants + phy[phy.index("bool qset("):phy.index("bool ecOrientation(")] + phy[phy.index("bool freeSsLane("):phy.index("bool usbHost(")] + wrapper
 cases = r"""
 static int liveMode = 0;
 static void sleepHook(unsigned ms){
@@ -478,7 +482,17 @@ int main(int argc,char**){
 with tempfile.TemporaryDirectory() as t:
     path=Path(t)
     (path/'adapter.cpp').write_text(shim+src+cases,encoding='utf8')
-    subprocess.run([shutil.which('g++') or r'D:\mingw64\bin\g++.exe','-std=c++17','-O2','-Wall','-Wextra','-Wno-unused-function','-fstack-usage','-I',str(native),'adapter.cpp','-o','adapter.exe'],cwd=t,check=True)
+    cxx = os.environ.get("CXX") or shutil.which("g++") or shutil.which("clang++")
+    if not cxx and os.name == "nt" and Path(r"D:\mingw64\bin\g++.exe").is_file():
+        cxx = r"D:\mingw64\bin\g++.exe"
+    if not cxx:
+        raise SystemExit("no C++17 compiler found (set CXX)")
+    # Match the bring-up harness for the shared GaokunUsbStoreCore.h fixture.
+    version = subprocess.run([cxx, "--version"], capture_output=True, text=True, check=True)
+    flags = [] if "clang" in (version.stdout + version.stderr).lower() else ["-Wno-class-memaccess"]
+    subprocess.run([cxx, *flags, "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror",
+                    "-Wno-unused-function", "-fstack-usage", "-I", str(native),
+                    "adapter.cpp", "-o", "adapter.exe"], cwd=t, check=True)
     subprocess.run([str(path/'adapter.exe')],cwd=t,check=True)
     subprocess.run([str(path/"adapter.exe"),"zero-clocks"],cwd=t,check=True)
     for scenario in range(1,17):
