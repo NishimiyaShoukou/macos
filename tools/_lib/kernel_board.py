@@ -404,6 +404,12 @@ void native_legacy_display_late_probe(void) {
         "native_gop_presenter_static_init();",
         1,
     )
+    # R42: publish a real disconnected connector once the primary display
+    # has started. Do not put phantom EDID or a live output in the boot DT.
+    primary_ready = "finishUnitScalePolicy(true);"
+    require(body.count(primary_ready) == 1, "external display boot hook changed")
+    body = 'extern "C" void gaokun_dp_register_offline(void);\n' + body
+    body = body.replace(primary_ready, primary_ready + "\n                        gaokun_dp_register_offline();", 1)
     # Restore the D30 value from the backed-up native_legacy_display_late_probe.
     a = body.index("            // macOS: the panel")
     b = body.index("            {", a)

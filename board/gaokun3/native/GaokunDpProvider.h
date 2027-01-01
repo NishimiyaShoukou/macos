@@ -179,6 +179,7 @@ public:
     void beginDisconnect();
     void finishDisconnect();
     bool selectMode(uint32_t index);
+    void cancelPendingSwap() { broker_.cancelPendingSwap(); }
     bool submitSwap(const DpSwapRequest &request);
     void onVsync(uint64_t timestampNs);
     bool setTopology(DpTopology topology);

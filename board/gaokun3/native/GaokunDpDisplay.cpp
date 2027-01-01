@@ -220,6 +220,7 @@ bool dpBuildModeList(const DpEdidReadResult &edid, bool allowFallback,
                      DpModeList &out) {
     out = DpModeList{};
     const uint8_t count = edid.info.modeCount;
+    if (count > kEdidMaxModes) return false;
     DpDisplayMode preferred{};
     bool havePreferred = false;
     if (edid.info.hasPreferredMode) {
@@ -348,8 +349,7 @@ bool DpDisplayBroker::onEdid(const DpEdidReadResult &edid, bool allowFallback,
     return true;
 }
 
-void DpDisplayBroker::onDisconnect() {
-    if (status_.state == DpDisplayState::Disconnected) return;
+void DpDisplayBroker::cancelPendingSwap() {
     if (swapPending_) {
         const uint32_t seq = pendingSeq_;
         swapPending_ = false;
@@ -357,6 +357,11 @@ void DpDisplayBroker::onDisconnect() {
         status_.pendingSequence = 0;
         if (callbacks_.onSwapComplete) callbacks_.onSwapComplete(callbacks_.ctx, seq, false);
     }
+}
+
+void DpDisplayBroker::onDisconnect() {
+    if (status_.state == DpDisplayState::Disconnected) return;
+    cancelPendingSwap();
     if (status_.published || callbacks_.onHotplug)
         emitHotplug(false);
     status_.state = DpDisplayState::Disconnected;

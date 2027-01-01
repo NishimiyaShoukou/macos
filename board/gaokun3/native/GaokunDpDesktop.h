@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #pragma once
 #include "GaokunDpScanout.h"
+#include "GaokunDpModeSwitch.h"
 
 namespace GaokunDp {
 // Persistent board object. First connect on a board worker, subsequent calls
@@ -24,6 +25,7 @@ class DpDesktop {
     uint32_t seq_=0;
     bool closing_=false;
     uint64_t lastSubmit_=0;
+    DesktopControl control_{};
     static DpExtProviderCallbacks callbacks(const DesktopHooks &h) {
         DpExtProviderCallbacks c{};
         c.ctx=h.ctx;
@@ -38,26 +40,63 @@ public:
     DpDesktop(const DpDesktop &)=delete;
     DpDesktop &operator=(const DpDesktop &)=delete;
 
-    // Advertise only the exact DTD already programmed by the board.
+    // Start with the programmed timing. A live native controller may also
+    // publish the validated 1080p60 timing from this sink.
+    bool dynamic() const { return control_.change!=nullptr; }
+    bool mode(unsigned index,DpDisplayMode &m) const {
+        const auto &modes=provider_.broker().modes();
+        if (index>=modes.count) return false;
+        m=modes.modes[index];
+        return true;
+    }
+    bool canRetime(unsigned index) const {
+        DpDisplayMode m{};
+        return token_ && !closing_ && dynamic() && mode(index,m) && scan_.canRetime(m);
+    }
+    void cancelPendingSwap() { scan_.cancelPendingSwap(); }
+    RetimeResult retime(unsigned index) {
+        DpDisplayMode before{},next{};
+        if (pending()) return RetimeResult::Busy;
+        if (!canRetime(index) || !mode(index,next) ||
+            !provider_.broker().currentMode(before)) return RetimeResult::Invalid;
+        if (provider_.broker().status().currentModeIndex==index) return RetimeResult::Ok;
+        const auto rc=control_.change(control_.ctx,before,next);
+        if (rc!=RetimeResult::Ok) return rc;
+        if (!provider_.selectMode(index)) {
+            const auto undo=control_.change(control_.ctx,next,before);
+            return undo==RetimeResult::Ok ? RetimeResult::Restored : RetimeResult::Lost;
+        }
+        return RetimeResult::Ok;
+    }
     bool connect(const DpEdidReadResult &edid, unsigned index,
                  const DpScanSlot &front,const DpScanSlot &back,void *ctx,DpScanout::Sync sync,
-                 bool allowSingleSlot = false) {
+                 bool allowSingleSlot = false, DesktopControl control = {}) {
         if (token_ || closing_ || !hooks_.stage || !hooks_.publish || !hooks_.notify ||
             !hooks_.ready || !edidReadOk(edid) || !edid.info.valid ||
-            index>=edid.info.modeCount || index>=sizeof(edid.info.modes)/sizeof(edid.info.modes[0]))
+            index>=edid.info.modeCount || edid.info.modeCount>kEdidMaxModes)
             return false;
         auto single=edid;
-        single.info.modes[0]=edid.info.modes[index];
-        single.info.preferredMode=single.info.modes[0];
-        single.info.modeCount=1;
+        // Keep alternate DTDs as well as CTA modes when the board can
+        // actually change timing. A static/preview pipe offers only its mode.
+        if (!control.change) {
+            single.info.modes[0]=edid.info.modes[index];
+            single.info.modeCount=1;
+            index=0;
+        }
+        single.info.preferredMode=single.info.modes[index];
         single.info.hasPreferredMode=true;
-        single.info.preferredModeIndex=0;
+        single.info.preferredModeIndex=uint8_t(index);
+        control_=control;
         provider_.enable();
-        if (!provider_.onEdid(single,false) || !scan_.bind(front,back,ctx,sync,allowSingleSlot)) return false;
+        if (!provider_.onEdid(single,false) || !scan_.bind(front,back,ctx,sync,allowSingleSlot)) {
+            control_={};
+            return false;
+        }
         token_=scan_.epoch();
         seq_=0;lastSubmit_=0;
         if (provider_.startVideo()==DpExtRegError::Ok) return true;
         token_=0;
+        control_={};
         closing_=!scan_.detach();
         return false;
     }
@@ -98,6 +137,7 @@ public:
     // both DMA mappings and retry shutdown before another connect.
     bool stopFetch() {
         token_=0;
+        control_={};
         closing_=true;
         const bool stopped=scan_.detach();
         // A stuck fetch still owns its memory, but never a visible desktop.
@@ -124,12 +164,14 @@ struct NativeDesktopInput {
     void *ctx;
     DpScanout::Sync sync;
     bool allowSingleSlot = false;
+    DesktopControl control{};
 };
 DesktopHooks nativeDesktopHooks(void *ctx,bool (*ready)(void *,void *));
 bool nativeDesktopConnect(DpDesktop &,const NativeDesktopInput &);
 // Work-loop owned, reset on each real attach. Count swaps separately from VBlank.
 struct DesktopActivity {
     uint32_t ticks=0,submitted=0,completed=0,notifications=0;
+    uint32_t width=0,height=0,timing=0,switches=0,failures=0,cancelled=0;
     bool retry(bool pending) {
         if (submitted || completed) return false;
         if (ticks<120u) ++ticks;

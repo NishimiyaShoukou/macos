@@ -224,6 +224,7 @@ public:
 
     // Hotplug-out. Pending swap is completed as failed, then hotplug(false).
     void onDisconnect();
+    void cancelPendingSwap();
 
     // Mode selection by list index. In Ready the new mode is recorded and
     // onModeChanged fires; in Streaming the caller must reprogram video

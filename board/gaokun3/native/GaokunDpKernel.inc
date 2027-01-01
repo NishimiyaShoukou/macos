@@ -169,8 +169,10 @@ static uint32_t gDpSwitchEnabled = 0;
 static uint32_t gDpCommand=0, gDpAuxPassed=0, gDpPhase=0;
 static uint32_t gDpLiveMode=0, gDpBootRoute=0;
 static uint32_t gFirstDpMs=0;
-// R41 trial: on a new boot probe C1 with AUX first. Once a manual native
-// session has presented a surface, subsequent C1 hotplugs can auto-arm.
+// A first C1 attach validates the sink with AUX before requesting video.
+// The flag is outside the 5 mode bits and inside the route generation mask.
+// Explicit run=0 or run=1 never opts into this automatic continuation.
+constexpr uint32_t kAutoAux=0x40u;
 static uint32_t gDp1Presented=0;
 // One manual reservation for the lifetime of this boot. Never recycle a
 // buffer on a failed stop. Allocation does not program the display or SMMU.
@@ -893,8 +895,12 @@ static void dpProbeThread(void *, wait_result_t) {
                 // Diagnostic only. Never change boot auto-arm, M3A, M3B or the scanout range.
                 if (modeBg == 2u || modeBg >= 5u) {
                     if (res.dpcd.maxLinkRateKbps >= GaokunDp::kDpRateHbrKbps &&
-                        GaokunDp::dpQhdTrialMode(res.edid,tpgMode)) {
+                        GaokunDp::dpQhdTrialMode(res.edid,tpgMode) &&
+                        (modeBg!=10u || GaokunDp::dpModeFitsLink(tpgMode,GaokunDp::kDpRateHbrKbps,4,24))) {
                         lcfg.desiredRateKbps = GaokunDp::kDpRateHbrKbps;
+                    } else if (modeBg==10u && GaokunDp::dpFindFhd60(res.edid,tpgMode)) {
+                        // A pure FHD sink can also use the native WC allocation.
+                        lcfg.desiredRateKbps=GaokunDp::kDpRateRbrKbps;
                     } else if (modeBg!=2u) {
                         appendFmt(reportBuf,reportCap,pos,"m2_abort=qhd_caps_or_edid\n");
                         return false;
@@ -1183,18 +1189,20 @@ static void dpProbeThread(void *, wait_result_t) {
                     static_assert(kStride * 1080u <= kSlotCap,
                                   "1080p RGB565 frame must fit inside external scanout window");
                     const bool scaled = modeBg==8u;
-                    const bool nativeQhd=modeBg==10u;
-                    const bool preview = modeBg==7u || scaled || nativeQhd;
+                    const bool nativeSlot=modeBg==10u;
+                    const bool preview = modeBg==7u || scaled || nativeSlot;
                     const auto mode = preview ? tpgMode : GaokunDp::dpMode1080p60();
-                    if (preview && (mode.width!=2560u || mode.height!=1440u ||
+                    const bool nativeFhd=nativeSlot && GaokunDp::dpFhd60(mode);
+                    if (preview && !nativeFhd && (mode.width!=2560u || mode.height!=1440u ||
                                     lres.trainedRateKbps!=GaokunDp::kDpRateHbrKbps ||
                                     lres.trainedLanes!=4u || !GaokunDp::dpModeFitsLink(mode,lres.trainedRateKbps,4,24))) {
                         appendFmt(reportBuf,reportCap,pos,"preview_abort=mode_or_link\n");
                         if (!dpUsbBusy()) hw.resetLink();
                         return false;
                     }
-                    if (nativeQhd) {
-                        appendFmt(reportBuf,reportCap,pos,"qhd_native=2560x1440 fmt=bgra8888 stride=10240 bytes=14745600 scaling=off\n");
+                    if (nativeSlot) {
+                        appendFmt(reportBuf,reportCap,pos,"native_slot=bgra8888 stride=10240 capacity=14745600 initial=%ux%u\n",
+                                  unsigned(mode.width),unsigned(mode.height));
                         dpPhase(80,"native-qhd-map");
                         dpPublish(reportBuf);
                     } else if (preview) {
@@ -1225,16 +1233,16 @@ static void dpProbeThread(void *, wait_result_t) {
                     }
                     GaokunDp::DpDpuPipe &dpu = *sDesktopPipe;
 
-                    auto *frontMem = nativeQhd ? nullptr : IODeviceMemory::withRange(kFrontIova, kSlotCap);
+                    auto *frontMem = nativeSlot ? nullptr : IODeviceMemory::withRange(kFrontIova, kSlotCap);
                     IOMemoryMap *frontMap = frontMem ? frontMem->map(kIOMapAnywhere | kIOMapWriteCombineCache) : nullptr;
                     if (frontMem) frontMem->release();
-                    const uint32_t scanStride=nativeQhd?10240u:kStride;
-                    const uint32_t scanCap=nativeQhd?kNativeBytes:kSlotCap;
-                    auto *cpu=nativeQhd?gNativeCpu:(frontMap?reinterpret_cast<uint8_t *>(frontMap->getVirtualAddress()):nullptr);
-                    const uint32_t scanAddr=nativeQhd?gNativeAddress:kFrontIova;
-                    const bool mapsOk=cpu && (nativeQhd ? nativeReady() : frontMap && frontMap->getLength()>=scanCap);
+                    const uint32_t scanStride=nativeSlot?10240u:kStride;
+                    const uint32_t scanCap=nativeSlot?kNativeBytes:kSlotCap;
+                    auto *cpu=nativeSlot?gNativeCpu:(frontMap?reinterpret_cast<uint8_t *>(frontMap->getVirtualAddress()):nullptr);
+                    const uint32_t scanAddr=nativeSlot?gNativeAddress:kFrontIova;
+                    const bool mapsOk=cpu && (nativeSlot ? nativeReady() : frontMap && frontMap->getLength()>=scanCap);
                     if (mapsOk) {
-                        if (nativeQhd) {
+                        if (nativeSlot) {
                             auto *fcpu=reinterpret_cast<uint32_t *>(cpu);
                             for (uint32_t i=0;i<2560u*1440u;++i) fcpu[i]=0xff101418u;
                         } else {
@@ -1246,9 +1254,16 @@ static void dpProbeThread(void *, wait_result_t) {
                     GaokunDp::DpDpuResult dprep{}, dkick{};
                     dpPhase(83,"m3b-dpu-prep");
                     const auto perr = mapsOk
-                        ? nativeQhd ? dpu.preparePackedTrial(mode,scanAddr,scanStride,dprep,false) : (preview ? (scaled ? dpu.prepareScaledPreview(mode,dprep) : dpu.preparePreview(mode,dprep)) : dpu.prepareLinear(mode, kFrontIova, kStride, &dprep, true))
+                        ? nativeFhd ? dpu.prepareLinear(mode,scanAddr,scanStride,&dprep,false)
+                        : nativeSlot ? dpu.preparePackedTrial(mode,scanAddr,scanStride,dprep,false) : (preview ? (scaled ? dpu.prepareScaledPreview(mode,dprep) : dpu.preparePreview(mode,dprep)) : dpu.prepareLinear(mode, kFrontIova, kStride, &dprep, true))
                         : GaokunDp::DpDpuError::BufferInvalid;
                     GaokunDp::DpStream stream(bus, port, hw.ctrl());
+                    // Mode changes execute on the external work loop. Only
+                    // read FC under the retimer gate while the loop is online.
+                    GaokunDp::DpRetimer retimer(dpu,stream,bus,scanAddr,scanStride,
+                        lres.trainedRateKbps,lres.trainedLanes,
+                        []() { return dpStillConnected(gDpPendingEc); },
+                        []() { return nativeReady() && dpProbeMdssSmmuRo().stage1Route(); });
                     GaokunDp::DpStreamResult sres{};
                     auto serr = GaokunDp::DpStreamError::BadMode;
                     auto kerr = GaokunDp::DpDpuError::NotActive;
@@ -1287,8 +1302,8 @@ static void dpProbeThread(void *, wait_result_t) {
                         if (!sDesktop) {
                             sDesktop = new GaokunDp::DpDesktop(dpu, GaokunDp::nativeDesktopHooks(nullptr, readyFn), limits);
                         }
-                        // Build single-mode EDID view matching the programmed desktop
-                        // timing while preserving the real sink's raw EDID & identity.
+                        // Keep actual alternate DTDs on a native QHD link.
+                        // Preview and fixed FHD get the programmed mode only.
                         GaokunDp::DpEdidReadResult synthEdid = res.edid;
                         if (synthEdid.blocksRead >= 1u &&
                             uint32_t(synthEdid.raw[126]) + 1u != synthEdid.blocksRead) {
@@ -1306,25 +1321,29 @@ static void dpProbeThread(void *, wait_result_t) {
                         vm.vFrontPorch = mode.vFrontPorch; vm.vSyncWidth = mode.vSyncWidth;
                         vm.vBackPorch = mode.vBackPorch; vm.vTotal = mode.vTotal;
                         vm.refreshMilliHz = mode.refreshMilliHz; vm.refreshHz = 60u;
-                        vm.hSyncPositive = true; vm.vSyncPositive = true;
-                        synthEdid.info.modes[0] = vm;
+                        vm.hSyncPositive = mode.hSyncPositive; vm.vSyncPositive = mode.vSyncPositive;
+                        const bool liveTimings=nativeSlot && !nativeFhd &&
+                            synthEdid.info.preferredModeIndex<synthEdid.info.modeCount;
+                        const uint8_t initial=liveTimings ? synthEdid.info.preferredModeIndex : 0u;
+                        synthEdid.info.modes[initial] = vm;
                         synthEdid.info.preferredMode = vm;
-                        synthEdid.info.modeCount = 1u;
-                        synthEdid.info.preferredModeIndex = 0u;
+                        if (!liveTimings) synthEdid.info.modeCount = 1u;
+                        synthEdid.info.preferredModeIndex = initial;
                         synthEdid.info.hasPreferredMode = true;
                         synthEdid.info.valid = true;
 
                         GaokunDp::NativeDesktopInput inp{};
                         inp.edid = &synthEdid;
-                        inp.index = 0u;
+                        inp.index = initial;
                         const GaokunDp::DpScanSlot slot{
-                            cpu, scanCap, scanAddr, scanStride, !nativeQhd
+                            cpu, scanCap, scanAddr, scanStride, !nativeSlot
                         };
                         inp.front = slot;
                         inp.back  = slot;
                         inp.ctx = nullptr;
                         inp.sync = syncFn;
                         inp.allowSingleSlot = true;
+                        if (liveTimings) inp.control=retimer.control();
 
                         if (preview) {
                             dpPhase(87,"preview-fc");
@@ -1334,7 +1353,7 @@ static void dpProbeThread(void *, wait_result_t) {
                             appendFmt(reportBuf,reportCap,pos,"preview_fc=%u/%u guard=%u\n",f0,f1,unsigned(dkick.guardOk));
                             dpPublish(reportBuf);
                             bool fault=false;
-                            if (nativeQhd) {
+                            if (nativeSlot) {
                                 const auto path=dpProbeMdssSmmuRo();
                                 fault=!(gCb4S1Mem ? path.stage1Route() : path.trialRoute());
                                 appendFmt(reportBuf,reportCap,pos,"native_fc=%u/%u fsr=%x/%x fault=%u\n",f0,f1,path.fsr,path.s2fsr,unsigned(fault));
@@ -1371,14 +1390,19 @@ static void dpProbeThread(void *, wait_result_t) {
                         if (connected && tok) {
                             __atomic_store_n(&gDpLiveMode,activeMode,__ATOMIC_RELEASE);
                             dpPhase(9,"m3b-live");
-                            uint32_t lastFc = bus.read32(bus.ctx, port.dpuIntfBase + 0x0acu);
+                            uint32_t lastFc = 0;
+                            (void)retimer.sample(lastFc);
                             GaokunDp::DesktopActivity stats{};
                             uint32_t hpdLowTicks = 0;
                             uint32_t checkCounter = 0;
                             for (;;) {
                                 IOSleep(1);
-                                const uint32_t fc = bus.read32(bus.ctx, port.dpuIntfBase + 0x0acu);
-                                if (fc != GaokunDp::kMmioReadInvalid && fc != lastFc) {
+                                if (retimer.failed()) {
+                                    IOLog("GK3DP-R42: retime lost, ending external session\n");
+                                    break;
+                                }
+                                uint32_t fc=0;
+                                if (retimer.sample(fc) && fc != lastFc) {
                                     lastFc = fc;
                                     ++vsyncTicks;
                                     const uint64_t absT = mach_absolute_time();
@@ -1391,6 +1415,13 @@ static void dpProbeThread(void *, wait_result_t) {
                                         const auto saved=pos;
                                         appendFmt(reportBuf,reportCap,pos,"preview_live=connect:1 frame:%u vsync:%u/%u submitted:%u completed:%u notify:%u active_mode:%u\n",
                                                   fc,vsyncOk,vsyncTicks,stats.submitted,stats.completed,stats.notifications,activeMode);
+                                        if (nativeSlot) {
+                                            appendFmt(reportBuf,reportCap,pos,
+                                                "qhd_native=%ux%u fmt=bgra8888 stride=10240 bytes=%u scaling=off\n"
+                                                "timing_id=%u switches=%u failures=%u cancelled=%u\n",
+                                                stats.width,stats.height,stats.height*10240u,
+                                                stats.timing,stats.switches,stats.failures,stats.cancelled);
+                                        }
                                         dpPublish(reportBuf);
                                         pos=saved; reportBuf[pos]=0;
                                     }
@@ -1579,11 +1610,27 @@ static void dpProbeThread(void *, wait_result_t) {
     clean = clean && __atomic_load_n(&gDpPorts[index].lane,__ATOMIC_ACQUIRE)!=kLaneFault;
     appendFmt(reportBuf, reportCap, pos, "route=%u clean=%u\n", gDpPendingRoute, unsigned(clean));
     dpPublish(reportBuf);
+    bool advance=false;
     if (modeBg==1 && clean && res.status==GaokunDp::DpProbeStatus::Ok &&
-        res.rollbackAttempted && res.rollbackOk && dpStillConnected(req.ec))
+        res.rollbackAttempted && res.rollbackOk && dpStillConnected(req.ec)) {
         __atomic_store_n(&gDpAuxPassed,gDpPendingRoute,__ATOMIC_RELEASE);
+        const auto generation=gDpPendingRoute&~kDpRouteMask;
+        uint32_t expected=generation|kAutoAux|1u;
+        GaokunDp::DpDisplayMode sink{};
+        if (index==1u && res.dpcd.maxLaneCount>=4u &&
+            ((res.dpcd.maxLinkRateKbps>=GaokunDp::kDpRateHbrKbps &&
+              GaokunDp::dpQhdTrialMode(res.edid,sink) &&
+              GaokunDp::dpModeFitsLink(sink,GaokunDp::kDpRateHbrKbps,4,24)) ||
+             GaokunDp::dpFindFhd60(res.edid,sink)) &&
+            __atomic_compare_exchange_n(&gDpCommand,&expected,generation|10u,false,
+                                        __ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)) {
+            advance=true;
+            IOLog("GK3DP-R42: C1 AUX verified, queue native route=%u\n",gDpPendingRoute);
+        }
+    }
     dpPhase(clean?12:13,clean?"finished":"fault");
-    dpFinishThread(gDpPendingRoute, true);
+    dpFinishThread(gDpPendingRoute, !advance);
+    if (advance) dpSchedule();
     thread_terminate(current_thread());
 }
 
@@ -1704,7 +1751,7 @@ static int sysctlDpSwitch SYSCTL_HANDLER_ARGS {
     const auto lane=__atomic_load_n(&gDpPorts[dpIndex(r)].lane,__ATOMIC_ACQUIRE);
     const char *name=lane==kLaneUsb?"usb":lane==kLaneVideo?"dp":
         lane==kLaneUsbPreparing?"transition":lane==kLaneIdle?"idle":"fault";
-    snprintf(msg,sizeof(msg),"R41 step=%u mode=%u phase=%u mux=%u hpd=%u aux_ok=%u enabled=%u lane=%s parked=%u route=%u parks=%u resumes=%u errors=%u live_mode=%u first_dp_ms=%u wc=%u port=%u c0=0x%x c1=0x%x c1_ready=%u\n",
+    snprintf(msg,sizeof(msg),"R42 step=%u mode=%u phase=%u mux=%u hpd=%u aux_ok=%u enabled=%u lane=%s parked=%u route=%u parks=%u resumes=%u errors=%u live_mode=%u first_dp_ms=%u wc=%u port=%u c0=0x%x c1=0x%x c1_ready=%u\n",
              __atomic_load_n(&gDpSubstep,__ATOMIC_ACQUIRE),dpMode(r),__atomic_load_n(&gDpPhase,__ATOMIC_ACQUIRE),(r>>2)&3u,(r>>8)&1u,
              unsigned(r && __atomic_load_n(&gDpAuxPassed,__ATOMIC_ACQUIRE)==r),
              __atomic_load_n(&gDpSwitchEnabled,__ATOMIC_ACQUIRE),name,
@@ -1845,11 +1892,11 @@ extern "C" void gaokun_dp_ec_update(unsigned port, unsigned cc, unsigned mux,
             const unsigned target=port && !__atomic_load_n(&gDp1Presented,__ATOMIC_ACQUIRE) ? 1u : 10u;
             uint32_t token=__atomic_load_n(&gDpCommand,__ATOMIC_ACQUIRE);
             if ((!token || (token&~kDpRouteMask)!=generation) &&
-                __atomic_compare_exchange_n(&gDpCommand,&token,generation|target,false,
+                __atomic_compare_exchange_n(&gDpCommand,&token,generation|target|(target==1u?kAutoAux:0u),false,
                                             __ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)) {
                 __atomic_store_n(&gDpBootRoute,route,__ATOMIC_RELEASE);
                 __atomic_store_n(&gDpSwitchEnabled,1u,__ATOMIC_RELEASE);
-                IOLog("GK3DP-R41: auto-arm c%u mode=%u ms=%u route=%u\n",
+                IOLog("GK3DP-R42: auto-arm c%u mode=%u ms=%u route=%u\n",
                       port,target,unsigned(ns/1000000ull),route);
             }
         }

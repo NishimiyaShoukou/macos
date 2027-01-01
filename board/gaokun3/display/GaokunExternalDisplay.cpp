@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Experimental single-mode companion to NativeLegacyDisplay. The board
+// Persistent external connector, published offline just after NativeLegacyDisplay. The board
 // worker owns the linear pipe, the two pinned mappings and the producer fence.
 // See UniXNU-sheng package/{LegacyDisplayProbe,ShengExternalDisplay}.cpp.
 #include "GaokunDpDesktop.h"
@@ -38,15 +38,12 @@ __attribute__((noreturn)) void native_legacy_backend_guard(unsigned,void *,void 
 
 namespace {
 using namespace GaokunDp;
-struct DesktopState {
-    DpDesktop *session;
-    OSDictionary *properties;
-    DpDisplayMode mode;
-    uint32_t timing;
-    uint32_t dpi;
-    char uuid[37];
-};
-static DesktopState staged{};
+// One physical display service for the shared C0/C1 hardware path. Its
+// connector identity survives unplug; use EDID only to identify the sink.
+static DpDesktop *desktop;
+static bool connectorUuid(char (&out)[37]) {
+    return dpFormatDisplayUuid(out,"GKN",8280u,0u,"gaokun3-dp-connector");
+}
 static constexpr const char *displayKeys[] = {
     "IOMFBUUID","NativeDisplayEDID","DisplayAttributes","Transport","ColorElements",
     "TimingElements","IOMFBMaxSrcPixels","IOMFBScalingLimits","IOMFBNumLayers"
@@ -90,7 +87,9 @@ static bool setElement(OSObject *element,uint64_t id,uint32_t score) {
 // presenter. All calls after first attach are made on this service's gate.
 class GaokunExternalDisplay final : public IOMobileFramebufferLegacy {
     OSDeclareDefaultStructors(GaokunExternalDisplay)
-    uint32_t width=0,height=0,timing=0,dpi=0,epoch=0;
+    uint32_t width=0,height=0,timing=0,dpi=0,epoch=0,refreshMilliHz=60000;
+    DesktopTimings timings{};
+    bool changing=false,attachingChild=false;
     uint64_t interval=0,lastFrame=0,latchedAfter=0;
     GaokunDp::DpDesktop *session=nullptr;
     const OriginalLegacySwapRequest *inFlight=nullptr;
@@ -123,6 +122,50 @@ class GaokunExternalDisplay final : public IOMobileFramebufferLegacy {
         return int32_t(done - producerTarget) >= 0;
     }
     char uuid[37]{};
+
+    bool publishLimits() {
+        // The service is visible to WindowServer before we know a sink.
+        // No EDID, online state or live timing is invented here.
+        auto *limits=OSDictionary::withCapacity(5);
+        auto *scale=OSDictionary::withCapacity(2);
+        auto *layers=OSDictionary::withCapacity(1);
+        auto *transport=OSDictionary::withCapacity(2);
+        auto put=[](OSDictionary *d,const char *key,OSObject *v) {
+            if (!v) return false;
+            const bool ok=d && d->setObject(key,v);
+            v->release();
+            return ok;
+        };
+        auto num=[&](OSDictionary *d,const char *key,unsigned value) {
+            return put(d,key,OSNumber::withNumber(value,32));
+        };
+        const bool ok=num(limits,"MaxSrcBufferWidth",2560u) &&
+            num(limits,"MaxSrcBufferHeight",1440u) && num(limits,"MaxSrcRectWidth",2560u) &&
+            num(limits,"MaxSrcRectTotal",0) && num(limits,"IOMFBMaxCompressedSizeInBytes",0) &&
+            num(scale,"RGBLayer_MinScaleFraction",1) && num(scale,"RGBLayer_MaxScale",1) &&
+            num(layers,"MaxNumLayers",1) &&
+            put(transport,"Upstream",OSString::withCString("DisplayPort")) &&
+            put(transport,"Downstream",OSString::withCString("DisplayPort")) &&
+            setProperty("IOMFBNumLayers",layers) && setProperty("IOMFBMaxSrcPixels",limits) &&
+            setProperty("Transport",transport) && setProperty("IOMFBScalingLimits",scale);
+        OSSafeReleaseNULL(transport); OSSafeReleaseNULL(layers);
+        OSSafeReleaseNULL(scale); OSSafeReleaseNULL(limits);
+        return ok;
+    }
+    void applyGeometry(const DpDisplayMode &m,uint32_t id) {
+        width=m.width; height=m.height; timing=id; refreshMilliHz=m.refreshMilliHz;
+        nanoseconds_to_absolutetime(1000000000000ull/refreshMilliHz,&interval);
+        installBootDimensions(width,height);
+        setProperty("DisplayWidth",width,32);
+        setProperty("DisplayHeight",height,32);
+        setProperty("DPTimingModeId",timing,32);
+        activity.width=width; activity.height=height; activity.timing=timing;
+    }
+    void announcePower(bool on) {
+        const uint32_t v=on?1u:0u;
+        OriginalLegacyStateRequest req={0,v,0,v,1,{}};
+        applyStateRequest(&req,false);
+    }
 
     void clearMapCache() {
         for (auto &c : mapCache) {
@@ -183,28 +226,37 @@ class GaokunExternalDisplay final : public IOMobileFramebufferLegacy {
     GaokunDp::DesktopActivity activity{};
     IOService *childDisplay=nullptr;
 
+    void updateChild(IOService *disp) {
+        OSData *edid=OSDynamicCast(OSData,getProperty("NativeDisplayEDID"));
+        if (!disp || !edid || edid->getLength()<128u) return;
+        const auto *b=static_cast<const uint8_t *>(edid->getBytesNoCopy());
+        disp->setProperty("IODisplayEDID",edid);
+        disp->setProperty("DisplayVendorID",static_cast<unsigned long long>((b[8]<<8)|b[9]),32);
+        disp->setProperty("DisplayProductID",static_cast<unsigned long long>(b[10]|(b[11]<<8)),32);
+    }
+    static IOReturn finishChild(OSObject *owner,void *arg,void *,void *,void *) {
+        auto *self=static_cast<GaokunExternalDisplay *>(owner);
+        auto *disp=static_cast<IOService *>(arg);
+        self->attachingChild=false;
+        if (disp && self->online && !self->childDisplay) {
+            self->updateChild(disp);
+            if (disp->attach(self)) {
+                disp->retain();
+                self->childDisplay=disp;
+            }
+        }
+        return kIOReturnSuccess;
+    }
     static void attachChildDisplayThread(void *ctx, wait_result_t) {
         auto *self=static_cast<GaokunExternalDisplay *>(ctx);
         const OSReturn loaded=OSKextLoadKextWithIdentifier("com.apple.iokit.IOGraphicsFamily");
         OSObject *obj=(loaded==kOSReturnSuccess || loaded==kOSKextReturnStartStopError)
             ? OSMetaClass::allocClassWithName("IODisplay") : nullptr;
         IOService *disp=OSDynamicCast(IOService,obj);
-        OSData *edid=OSDynamicCast(OSData,self->getProperty("NativeDisplayEDID"));
-        bool attached=false;
-        if (disp && edid && edid->getLength()>=128u && disp->init()) {
-            const uint8_t *b=static_cast<const uint8_t *>(edid->getBytesNoCopy());
-            disp->setProperty("IODisplayEDID",edid);
-            disp->setProperty("DisplayVendorID",
-                              static_cast<unsigned long long>((b[8]<<8)|b[9]),32);
-            disp->setProperty("DisplayProductID",
-                              static_cast<unsigned long long>(b[10]|(b[11]<<8)),32);
-            disp->setName("ExternalDisplay");
-            attached=disp->attach(self);
-            if (attached) {
-                disp->retain();
-                self->childDisplay=disp;
-            }
-        }
+        if (disp && disp->init()) disp->setName("ExternalDisplay");
+        else disp=nullptr;
+        if (auto *loop=self->getWorkLoop())
+            loop->runAction(&GaokunExternalDisplay::finishChild,self,disp);
         OSSafeReleaseNULL(obj);
         self->release();
         thread_terminate(current_thread());
@@ -261,62 +313,56 @@ class GaokunExternalDisplay final : public IOMobileFramebufferLegacy {
         }
         return surface;
     }
-    void drain() {
-        online=false;epoch=0;inFlight=nullptr;producerRequest=nullptr;queryMisses=0;
+    bool retireOldGeometry() {
+        // Do not report cancelled swaps as presented. No old dimensions may
+        // survive into the next timing, including an unmapped producer fence.
+        if (session && session->pending()) {
+            session->cancelPendingSwap(); ++activity.cancelled;
+        }
+        inFlight=nullptr;producerRequest=nullptr;queryMisses=0;
         for (auto &e : validated) e = nullptr;
         clearMapCache();
-        // Never report a cancelled frame as shown.
         for (unsigned i=0;i<64;++i) {
             const auto *r=pendingSwapRequest();
-            if (!r || !activateOnlyPendingSwap(r)) break;
+            if (!r) return true;
+            if (!activateOnlyPendingSwap(r)) return false;
             IOMobileFramebufferLegacy::completeCurrentSwap();
         }
+        return !pendingSwapRequest();
+    }
+    void drain() {
+        online=false;epoch=0;
+        (void)retireOldGeometry();
     }
 public:
-    bool sameSink(const DesktopState &s) const {
-        return !online && !pendingSwapRequest() && !strcmp(s.uuid,uuid) &&
-            width==s.mode.width && height==s.mode.height && timing==s.timing &&
-            s.session==session;
+    bool stageSink(DpDesktop *d,OSDictionary *props,const DesktopTimings &ids,
+                   const DpDisplayMode &first,uint32_t dots) {
+        if (!props || !d || online || changing || pendingSwapRequest() ||
+            !ids.count || !first.refreshMilliHz) return false;
+        for (const char *key:displayKeys) if (!props->getObject(key)) return false;
+        for (const char *key:displayKeys)
+            if (!setProperty(key,props->getObject(key))) return false;
+        session=d;timings=ids;dpi=dots;
+        applyGeometry(first,kExtTimingBase);
+        return true;
     }
     bool isMainDisplay() override {return false;}
     bool startHardware() override {
-        if (!staged.session || !staged.properties || !staged.mode.refreshMilliHz) return false;
-        session=staged.session; width=staged.mode.width;height=staged.mode.height;
-        timing=staged.timing;dpi=staged.dpi;
-        memcpy(uuid,staged.uuid,sizeof(uuid));
-        online=false;submitting=false;epoch=0;inFlight=nullptr;lastFrame=0;childDisplay=nullptr;
-        nanoseconds_to_absolutetime(1000000000000ull/staged.mode.refreshMilliHz,&interval);
+        // Reserve the largest supported default surface once, never swap out
+        // family-owned memory while a client might still hold a reference.
+        width=2560; height=1440; timing=kExtTimingBase; dpi=96;
+        nanoseconds_to_absolutetime(1000000000ull/60u,&interval);
         installBootDimensions(width,height);
-        setProperty("DisplayWidth",width,32);
-        setProperty("DisplayHeight",height,32);
-        setProperty("DPTimingModeId",timing,32);
-        if (!installDefaultSurface(width,height) || !setProperty("external",kOSBooleanTrue)) return false;
-        for (const char *key:displayKeys) {
-            auto *item=staged.properties->getObject(key);
-            if (!item || !setProperty(key,item)) return false;
-        }
-        // publish() only starts a framebuffer with a bound scanout and live
-        // token. Expose the digital-out state before the first matching pass,
-        // just like NativeLegacyDisplay. signal() still owns swap admission.
-        if (!session->token()) return false;
-        const bool refreshed=native_legacy_set_refresh_properties(this);
-        native_legacy_hotplug_notify(this,1);
-        IOLog("GK3DP-EXT: initial-online refresh=%u token=%u\n",
-              unsigned(refreshed),session->token());
-        retain();
-        thread_t th=nullptr;
-        if (kernel_thread_start(&GaokunExternalDisplay::attachChildDisplayThread,this,&th)==KERN_SUCCESS && th)
-            thread_deallocate(th);
-        else
-            release();
+        if (!installDefaultSurface(width,height) || !connectorUuid(uuid) ||
+            !setProperty("IOMFBUUID",uuid) || !setProperty("external",kOSBooleanTrue) ||
+            !publishLimits()) return false;
+        native_legacy_hotplug_notify(this,0);
         return true;
     }
     bool start(IOService *parent) override {
         if (!IOMobileFramebufferLegacy::start(parent)) return false;
-        if (!session || !getWorkLoop()) {IOMobileFramebufferLegacy::stop(parent);return false;}
-        // Match NativeLegacyDisplay::announcePoweredByFirmware(): word 0 is powered=1.
-        OriginalLegacyStateRequest state={1,0,0,1,1,{}};
-        applyStateRequest(&state,false);
+        if (!getWorkLoop()) {IOMobileFramebufferLegacy::stop(parent);return false;}
+        announcePower(true);
         PMinit();
         parent->joinPMtree(this);
         static IOPMPowerState states[2] = {
@@ -343,13 +389,24 @@ public:
             if (!epoch) return;
             activity={};
             activity.notifications=1;
+            activity.width=width; activity.height=height; activity.timing=timing;
             online=true;lastFrame=0;
             native_legacy_set_refresh_properties(this);
-        } else drain();
+            announcePower(true);
+            if (childDisplay) updateChild(childDisplay);
+            else if (!attachingChild) {
+                attachingChild=true;
+                retain();
+                thread_t th=nullptr;
+                if (kernel_thread_start(&GaokunExternalDisplay::attachChildDisplayThread,this,&th)==KERN_SUCCESS && th)
+                    thread_deallocate(th);
+                else {attachingChild=false;release();}
+            }
+        } else {drain(); announcePower(false);}
         native_legacy_hotplug_notify(this,plugged?1:0);
     }
     bool validateSwap(const OriginalLegacySwapRequest *r) override {
-        const bool ok = online && session && epoch==session->token() && surfaceOf(r, true);
+        const bool ok = online && !changing && session && epoch==session->token() && surfaceOf(r, true);
         if (ok) rememberValidated(r);
         return ok;
     }
@@ -361,7 +418,7 @@ public:
                   kicks, unsigned(submitting), inFlight?1:0, unsigned(online),
                   unsigned(isValidated(r)), epoch, session?session->token():0u);
         }
-        if (submitting || inFlight || !online || !session || epoch!=session->token()) return;
+        if (changing || submitting || inFlight || !online || !session || epoch!=session->token()) return;
         if (!r || !isValidated(r)) return;
         auto *s=layer0Surface(r);
         if (!s || !session->ready(s)) {
@@ -451,8 +508,41 @@ public:
         if (!online || !lastFrame || !swap) return kIOReturnUnsupported;
         return native_legacy_relbufinfo_notify_dispatch(this,swap,lastFrame,lastFrame);
     }
+    struct TimingRequest {uint32_t color,tid;};
+    static IOReturn selectGated(OSObject *owner,void *arg,void *,void *,void *) {
+        auto *self=static_cast<GaokunExternalDisplay *>(owner);
+        const auto &r=*static_cast<TimingRequest *>(arg);
+        return self->selectTiming(r.color,r.tid);
+    }
+    IOReturn selectTiming(uint32_t color,uint32_t tid) {
+        if (!online || !session || !epoch || epoch!=session->token()) return kIOReturnNotReady;
+        uint8_t idx=0;
+        if (color!=kExtColorId || !timings.find(tid,idx)) return kIOReturnBadArgument;
+        if (changing || submitting) return kIOReturnBusy;
+        if (timing==tid) return kIOReturnSuccess;
+        DpDisplayMode next{};
+        if (!session->canRetime(idx) || !session->mode(idx,next))
+            return kIOReturnUnsupported;
+        changing=true;
+        const auto rc=retireOldGeometry() ? session->retime(idx) : RetimeResult::Busy;
+        if (rc==RetimeResult::Ok) {
+            applyGeometry(next,tid);
+            ++activity.switches;
+            lastFrame=0;
+            native_legacy_set_refresh_properties(this);
+        } else ++activity.failures;
+        IOLog("GK3DP-R42: timing requested=%u result=%u active=%ux%u id=%u\n",
+              tid,unsigned(rc),width,height,timing);
+        changing=false;
+        if (rc==RetimeResult::Lost) signal(false);
+        return rc==RetimeResult::Ok ? kIOReturnSuccess :
+               rc==RetimeResult::Busy ? kIOReturnBusy : kIOReturnIOError;
+    }
     IOReturn setDigitalOutMode(uint32_t color,uint32_t tid) override {
-        return color==GaokunDp::kExtColorId && timing==tid?kIOReturnSuccess:kIOReturnUnsupported;
+        auto *loop=getWorkLoop();
+        if (!loop) return kIOReturnNotReady;
+        TimingRequest request{color,tid};
+        return loop->runAction(&GaokunExternalDisplay::selectGated,this,&request);
     }
     IOReturn getDotPitch(uint32_t *p) override {
         if (!p) return kIOReturnBadArgument;
@@ -460,7 +550,7 @@ public:
     }
     bool getRefreshAttributes(uint64_t *words,bool fixed) override {
         if (!words || !interval || !IOMobileFramebufferLegacy::getRefreshAttributes(words,fixed)) return false;
-        words[0]=(1000ull<<32)/staged.mode.refreshMilliHz;words[1]=interval;
+        words[0]=(1000ull<<32)/refreshMilliHz;words[1]=interval;
         if (fixed) {words[2]=words[0];words[3]=words[1];}
         return true;
     }
@@ -501,70 +591,36 @@ static GaokunExternalDisplay *external;
 static IOService *externalNub;
 static bool stage(void *,const DpModeList &list,const DpTimingElement *els,
                   uint8_t count,const char *uuid,const DpEdidReadResult *edid) {
-    if (!edid || !els || !uuid || !count || !list.modes[0].refreshMilliHz) {
-        IOLog("GK3DP-EXT: stage bad args count=%u\n", unsigned(count));
-        return false;
+    DesktopTimings ids{};
+    if (!external || !desktop || !edid || !uuid ||
+        !ids.choose(list,els,count,desktop->dynamic())) return false;
+    DpModeList supported{};
+    DpTimingElement entries[2]{};
+    supported.count=ids.count;
+    for (uint8_t i=0;i<ids.count;++i) {
+        supported.modes[i]=list.modes[ids.brokerIndex[i]];
+        supported.modes[i].preferred=(i==0);
+        if (!dpBuildTimingElement(supported.modes[i],i,0,entries[i])) return false;
     }
-    // dpBuildModeList() may append CTA-861 SVD modes from edid.raw even when
-    // DpDesktop::connect() requested a single programmed mode. Filter down to
-    // the single active mode so WindowServer only sees the programmed timing.
-    unsigned pick = 0;
-    for (unsigned i = 0; i < count; ++i) {
-        if (els[i].score == kExtActiveScore) { pick = i; break; }
-    }
-    DpModeList oneList{};
-    oneList.modes[0] = list.modes[pick];
-    oneList.count = 1;
-    oneList.preferredIndex = 0;
-    DpTimingElement oneEl = els[pick];
-    oneEl.timingId = kExtTimingBase;
-    oneEl.score = kExtActiveScore;
-
-    DesktopState next{};
-    next.session=staged.session;
-    next.mode=oneList.modes[0];next.timing=oneEl.timingId;
-    memcpy(next.uuid,uuid,sizeof(next.uuid));
+    char connector[37]{};
+    if (!connectorUuid(connector)) return false;
+    auto *props=dpNativeProperties(supported,entries,ids.count,connector,*edid,setElement);
+    if (!props) return false;
+    const auto &first=supported.modes[0];
     const uint32_t cm=edid->info.widthCm;
-    next.dpi=cm?(uint32_t(next.mode.width)*254u+cm*50u)/(cm*100u):96u;
-    if (external) {
-        // Keep registration stable across cable bounce. A new sink needs a
-        // complete mode/property replacement, not a partial live update.
-        if (!external->sameSink(next) || next.mode.refreshMilliHz!=staged.mode.refreshMilliHz)
-            return false;
-        auto *old=OSDynamicCast(OSData,external->getProperty("NativeDisplayEDID"));
-        const size_t bytes=size_t(edid->blocksRead)*kEdidBlockBytes;
-        return old && bytes && bytes<=sizeof(edid->raw) && old->getLength()==bytes &&
-            !memcmp(old->getBytesNoCopy(),edid->raw,bytes);
-    }
-    next.properties=dpNativeProperties(oneList,&oneEl,1,uuid,*edid,setElement);
-    if (!next.properties) {
-        IOLog("GK3DP-EXT: stage dpNativeProperties failed blocks=%u decl=%u valid=%u count=%u\n",
-              unsigned(edid->blocksRead), unsigned(edid->raw[126]), unsigned(edid->info.valid), unsigned(count));
-        return false;
-    }
-    OSSafeReleaseNULL(staged.properties);
-    staged=next;
-    IOLog("GK3DP-EXT: stage ok %ux%u@%umHz (from %u modes)\n",
-          unsigned(next.mode.width), unsigned(next.mode.height),
-          unsigned(next.mode.refreshMilliHz), unsigned(count));
-    return true;
+    const uint32_t dpi=cm?(uint32_t(first.width)*254u+cm*50u)/(cm*100u):96u;
+    const bool ok=external->stageSink(desktop,props,ids,first,dpi);
+    props->release();
+    IOLog("GK3DP-R42: stage ok=%u %ux%u timings=%u from=%u\n",
+          unsigned(ok),unsigned(first.width),unsigned(first.height),unsigned(ids.count),unsigned(count));
+    return ok;
 }
 static bool publish(void *,bool add) {
-    // The service is retained for the lifetime of this boot. DpExtProvider
-    // treats false as a failed withdrawal and would abort shutdown; ack the
-    // request instead (node/service removal is handled by driver teardown).
-    if (!add) return true;
-    if (external) return external->sameSink(staged);
-    if (!staged.properties || !staged.session || !staged.session->token()) return false;
+    return !add || (external && desktop && desktop->token());
+}
+static bool createOfflineConnector() {
     IOService *parent=IOService::getResourceService();
     if (!parent) return false;
-    // If publishing early during boot (before WindowServer), wait for IOSurfaceRoot
-    // so IOMobileFramebufferLegacy::installDefaultSurface() succeeds cleanly.
-    if (OSDictionary *m = IOService::nameMatching("IOSurfaceRoot")) {
-        IOService *sr = IOService::waitForMatchingService(m, 10000000000ULL);
-        OSSafeReleaseNULL(sr);
-        m->release();
-    }
     IORegistryEntry *duplicate=IORegistryEntry::fromPath("/arm-io/dispext0",gIODTPlane);
     if (duplicate) {duplicate->release();return false;}
     IORegistryEntry *arm=IORegistryEntry::fromPath("/arm-io",gIODTPlane);
@@ -585,9 +641,10 @@ static bool publish(void *,bool add) {
         if (fb->probe(nub,&score)!=fb) { IOLog("GK3DP-EXT: publish probe failed\n"); break; }
         if (!(child=fb->attach(nub))) { IOLog("GK3DP-EXT: publish attach failed\n"); break; }
         if (!fb->start(nub)) { IOLog("GK3DP-EXT: publish start failed\n"); break; }
-        externalNub=nub;external=fb;
+        externalNub=nub;
+        __atomic_store_n(&external,fb,__ATOMIC_RELEASE);
         ok=true;
-        IOLog("GK3DP-EXT: publish ok dispext0\n");
+        IOLog("GK3DP-R42: offline dispext0 ready\n");
     } while(false);
     if (!ok) {
         if (child) fb->detach(nub);
@@ -600,6 +657,23 @@ static bool publish(void *,bool add) {
     OSSafeReleaseNULL(kind);
     arm->release();
     return ok;
+}
+// Late probe runs directly after the primary framebuffer starts, before
+// WindowServer enumerates IOMobileFramebuffer. An early cable can race it.
+// The display-start path never waits on another driver or a DP worker.
+static bool ensureConnector(bool wait) {
+    static uint32_t starting=0;
+    for (unsigned n=0;;++n) {
+        if (__atomic_load_n(&external,__ATOMIC_ACQUIRE)) return true;
+        uint32_t idle=0;
+        if (__atomic_compare_exchange_n(&starting,&idle,1u,false,__ATOMIC_ACQUIRE,__ATOMIC_RELAXED)) {
+            const bool ok=__atomic_load_n(&external,__ATOMIC_ACQUIRE) || createOfflineConnector();
+            __atomic_store_n(&starting,0u,__ATOMIC_RELEASE);
+            return ok;
+        }
+        if (!wait || n>=200u) return false;
+        IOSleep(5);
+    }
 }
 static void notify(void *,bool connected) {
     if (external) external->signal(connected);
@@ -614,13 +688,12 @@ struct Action {
 };
 static IOReturn action(OSObject *,void *arg,void *,void *,void *) {
     auto &a=*static_cast<Action *>(arg);
-    auto *session=staged.session;
+    auto *session=desktop;
     if (!session) return kIOReturnNotReady;
     switch (a.kind) {
         case Action::Connect: {
             const auto &in=*a.input;
-            a.result=session->connect(*in.edid,in.index,in.front,in.back,in.ctx,in.sync,in.allowSingleSlot);
-            OSSafeReleaseNULL(staged.properties);
+            a.result=session->connect(*in.edid,in.index,in.front,in.back,in.ctx,in.sync,in.allowSingleSlot,in.control);
             break;
         }
         case Action::Frame:
@@ -637,23 +710,28 @@ static IOReturn action(OSObject *,void *arg,void *,void *,void *) {
     return kIOReturnSuccess;
 }
 static bool dispatch(Action &a) {
-    if (!external) return action(nullptr,&a,nullptr,nullptr,nullptr)==kIOReturnSuccess && a.result;
+    if (!external) return false;
     auto *loop=external->getWorkLoop();
     return loop && loop->runAction(action,external,&a)==kIOReturnSuccess && a.result;
 }
 } // namespace
+
+extern "C" void gaokun_dp_register_offline(void) {
+    unsigned profile=0;
+    if (PE_parse_boot_argn("gk-dp-probe",&profile,sizeof(profile)) && profile==3u &&
+        !ensureConnector(false))
+        IOLog("GK3DP-R42: offline attach deferred\n");
+}
 
 namespace GaokunDp {
 DesktopHooks nativeDesktopHooks(void *ctx,bool (*ready)(void *,void *)) {
     return {ctx,stage,publish,notify,ready};
 }
 bool nativeDesktopConnect(DpDesktop &d,const NativeDesktopInput &input) {
-    if (!input.edid || (staged.session && staged.session!=&d)) return false;
-    staged.session=&d;
+    if (!input.edid || (desktop && desktop!=&d) || !ensureConnector(true)) return false;
+    desktop=&d;
     Action a{Action::Connect,&input,0,0,0,false};
-    const bool ok=dispatch(a);
-    if (!ok && !external && !d.blocked()) staged.session=nullptr;
-    return ok;
+    return dispatch(a);
 }
 bool nativeDesktopFrame(uint32_t token,uint64_t abs,uint64_t cont,DesktopActivity *stats) {
     Action a{Action::Frame,nullptr,token,abs,cont,false,stats};return dispatch(a);

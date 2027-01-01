@@ -738,7 +738,8 @@ DpDpuError DpDpuPipe::flipLinear(uint32_t iova, uint32_t strideBytes,
         return r.error;
     }
     // Fixed single-slot preview. The caller already issued the write barrier.
-    if (preview_ || (iova==iova_ && strideBytes==stride_ && width_==2560u && !twoLm_)) {
+    if (preview_ || (iova==iova_ && strideBytes==stride_ && !twoLm_ &&
+        (width_==2560u || (width_==1920u && !rgb565_ && stride_==10240u)))) {
         if (iova!=iova_ || strideBytes!=stride_) r.error=DpDpuError::BufferInvalid;
         if (out) *out=r;
         return r.error;

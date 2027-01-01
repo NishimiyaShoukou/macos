@@ -98,7 +98,7 @@ DesktopHooks nativeDesktopHooks(void *,bool (*ready)(void *,void *)) {
 bool nativeDesktopConnect(DpDesktop &d,const NativeDesktopInput &in) {
     if (!gMockDesktopConnect) return false;
     gMockDesktopPtr = &d;
-    return d.connect(*in.edid, in.index, in.front, in.back, in.ctx, in.sync, in.allowSingleSlot);
+    return d.connect(*in.edid, in.index, in.front, in.back, in.ctx, in.sync, in.allowSingleSlot, in.control);
 }
 bool nativeDesktopFrame(uint32_t,uint64_t,uint64_t,DesktopActivity *) { return true; }
 bool nativeDesktopStopFetch() { return gMockStopOk && gMockDesktopPtr && gMockDesktopPtr->stopFetch(); }
@@ -200,6 +200,7 @@ static int prepareExternalUsbCImpl(unsigned,Window &w,char*,size_t){++w.calls;re
 cases = r"""
 static int liveMode = 0;
 static void sleepHook(unsigned ms){
+ if(scenario==25 && ms==250){assert(dpRequest(0)==0);return;}
  if(scenario==7 && gDpPorts[0].lane==kLaneVideo){
    if(ms!=250) return;
    ++polls;
@@ -256,12 +257,14 @@ int main(int argc,char**){
  char buf[4096]={};
  auto report=[&](){sysctlDpProbe(nullptr,nullptr,0,buf);return buf;};
  assert(strstr(report(),"idle"));
- if(scenario==21 || scenario==22){
-   const unsigned cc=scenario-21, pin=cc?9u:3u;
+ if(scenario==21 || scenario==22 || scenario==24 || scenario==25){
+   const unsigned cc=scenario==22?1u:0u, pin=cc?9u:3u;
    assert(gaokun_ext_usb_try_claim(0,kGaokunExtUsbCover));
    assert(dpBeginUsb(0));dpEndUsbPrepare(0,0);
    auto sample=[&](){gaokun_dp_ec_update(1,cc,2,pin,1,0);};
    sample(); sample(); assert(dpIndexNow()==1 && !attempts);
+   if(scenario==24) assert(dpRequest(1)==0); // explicit AUX wins during debounce
+
    gaokun_dp_ec_update(0,0,1,0,0,0);
    sample(); assert(attempts==1 && dpMode(gDpLatest)==1 && dpUsbCommitted(0));
    const auto token=gDpLatest;
@@ -271,10 +274,20 @@ int main(int argc,char**){
    assert(map.resolve(0xae98000) && map.resolve(0xae99000) && map.resolve(0x8903000));
    assert(!map.resolve(0xae90000) && !map.resolve(0x88eb000));map.closeAll();
    dpProbeThread(nullptr,0);
-   assert(c1Seen==31 && gDpAuxPassed==token && !gDpThreadStarted);
+   if(scenario==25){
+     assert(!gDpThreadStarted && dpMode(gDpLatest)==0 && attempts==1);
+     printf("C1 cancelled AUX never advances PASS\n");return 0;
+   }
+   assert(c1Seen==31 && gDpAuxPassed==token);
+   if(scenario==24){
+     assert(!gDpThreadStarted && dpMode(gDpLatest)==1 && attempts==1);
+     assert(dpRequest(10)==0 && attempts==2);
+     printf("explicit C1 AUX remains manual PASS\n");return 0;
+   }
+   assert(gDpThreadStarted && dpMode(gDpLatest)==10 && attempts==2);
    assert(strstr(report(),"edid=ok") && strstr(buf,"ok_restored"));
    assert(dpUsbCommitted(0) && gaokun_ext_usb_owner(0)==kGaokunExtUsbCover);
-   assert(dpRequest(10)==0 && attempts==2);
+   assert(dpRequest(10)==EBUSY && attempts==2);
    gaokun_dp_ec_update(1,0,0,0,0,0);
    dpProbeThread(nullptr,0);
    assert(!gDpThreadStarted && dpIndexNow()==1 && dpUsbCommitted(0));
@@ -641,7 +654,7 @@ with tempfile.TemporaryDirectory() as t:
                     "adapter.cpp", "-o", "adapter.exe"], cwd=t, check=True)
     subprocess.run([str(path/'adapter.exe')],cwd=t,check=True)
     subprocess.run([str(path/"adapter.exe"),"zero-clocks"],cwd=t,check=True)
-    for scenario in range(1,24):
+    for scenario in range(1,26):
         subprocess.run([str(path/"adapter.exe")]+["mock"]*(scenario+1),cwd=t,check=True,timeout=10)
     for f in path.glob('*.su'):
         for line in f.read_text().splitlines():

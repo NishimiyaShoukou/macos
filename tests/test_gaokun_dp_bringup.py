@@ -56,7 +56,7 @@ HEADERS = [
     "GaokunDpAux.h", "GaokunDpPort.h", "GaokunDpLink.h", "GaokunDpOwnership.h",
     "GaokunDpSbu.h", "GaokunDpDisplay.h", "GaokunDpVideo.h", "GaokunDpDpu.h",
     "GaokunDpMainlink.h", "GaokunDpStream.h", "GaokunDpProvider.h",
-    "GaokunDpSession.h",
+    "GaokunDpSession.h", "GaokunDpDesktop.h", "GaokunDpModeSwitch.h",
     "GaokunDpGlue.h",
     "GaokunDpHotplug.h",
     "GaokunDpExtController.h",
@@ -102,17 +102,30 @@ EMBEDDED_CPP = r"""// Host tests for GaokunDpLink / GaokunDpSbuMux / GaokunDpOwn
 #define GK_DP_PROPERTY_TEST
 static int liveOS=0, allocFail=-1;
 struct OSObject {
+    // Space for the IOAV timing id and score at offsets 16 and 24.
+    uint64_t elementStorage[3]{};
     int refs=1;
+    std::map<std::string,OSObject*> keyed;
+    std::vector<uint8_t> bytes;
+    OSObject *metaCast(const char*) {return this;}
+    void retain(){++refs;}
+    OSObject *getObject(const char *key){return keyed.count(key)?keyed.at(key):nullptr;}
+    size_t getLength() const {return bytes.size();}
+    const void *getBytesNoCopy() const {return bytes.data();}
     std::vector<OSObject*> children;
     OSObject(){++liveOS;}
     virtual ~OSObject(){for(auto *v:children)v->release();--liveOS;}
     void release(){if(--refs==0)delete this;}
     bool setObject(OSObject *o){++o->refs;children.push_back(o);return true;}
-    bool setObject(const char*,OSObject *o){return setObject(o);}
+    bool setObject(const char *k,OSObject *o){keyed[k]=o;return setObject(o);}
     static OSObject* withCapacity(unsigned){return allocFail--==0?nullptr:new OSObject;}
     static OSObject* withNumber(unsigned,unsigned){return withCapacity(0);}
     static OSObject* withCString(const char*){return withCapacity(0);}
-    static OSObject* withBytes(const void*,unsigned){return withCapacity(0);}
+    static OSObject* withBytes(const void *p,unsigned n){
+        auto *o=withCapacity(0);
+        if (o && p) {auto *b=static_cast<const uint8_t*>(p);o->bytes.assign(b,b+n);}
+        return o;
+    }
 };
 using OSArray=OSObject;using OSNumber=OSObject;using OSDictionary=OSObject;
 using OSString=OSObject;using OSData=OSObject;using OSSet=OSObject;
@@ -2969,6 +2982,9 @@ static void testGlue() {
     CHECK_EQ(ev.nodeOff, 1);
 }
 
+#include "gaokun_dp_r42_host.inc"
+#include "gaokun_dp_framebuffer_host.inc"
+
 static void testDesktopGlue() {
     std::printf("[DpGlue bringUpLinear + DpDesktop/DpScanout end-to-end]\n");
     const uint8_t raw[16] = {0x14, 0x1e, 0xc4, 0x81, 0, 0, 0x03, 0x85,
@@ -3362,6 +3378,8 @@ int main() {
     testSession();
     testGlue();
     testDesktopGlue();
+    testLiveModes();
+    testExternalModeCallbacks();
     testHotplug();
     testExtController();
     if (gFails == 0) std::printf("ALL OK (%u checks)\n", gChecks);
@@ -3447,7 +3465,8 @@ def main() -> int:
         cmd = [
             cxx, "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror",
             *warn_flags, "-fno-exceptions", "-fno-rtti",
-            "-I", str(NATIVE), str(cpp),
+            "-I", str(NATIVE), "-I", str(NATIVE.parent / "display"),
+            "-I", str(Path(__file__).resolve().parent), str(cpp),
             *[str(NATIVE / s) for s in SOURCES], "-o", str(exe),
         ]
         print("[build] " + " ".join(cmd))

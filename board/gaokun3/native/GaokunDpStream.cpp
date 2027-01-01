@@ -194,9 +194,8 @@ bool DpStream::enablePixelClock(const DpDisplayMode &mode, uint32_t rateKbps,
         waited += 100u;
     }
     const uint32_t branchAddr = kStreamDispccBase + port_.dispccPixel0Cbcr;
-    uint32_t bv = 0;
-    if (bus_.read32(bus_.ctx, branchAddr) == kMmioReadInvalid) return false;
-    bv = bus_.read32(bus_.ctx, branchAddr);
+    const uint32_t bv = bus_.read32(bus_.ctx, branchAddr);
+    if (bv == kMmioReadInvalid) return false;
     pixelWasOn_ = (bv & 1u) != 0u;
     if (!pixelWasOn_) {
         bus_.write32(bus_.ctx, branchAddr, bv | 1u);
@@ -205,7 +204,13 @@ bool DpStream::enablePixelClock(const DpDisplayMode &mode, uint32_t rateKbps,
         const uint32_t v = bus_.read32(bus_.ctx, branchAddr);
         if (v != kMmioReadInvalid && (v & 1u) != 0u && (v & (1u << 31)) == 0u)
             break;
-        if (waited >= 10000u) return false;
+        if (waited >= 10000u) {
+            // Failed enables never set pixelOn_. Drop only our own vote,
+            // preserving unrelated bits and firmware-owned pixel clocks.
+            if (!pixelWasOn_ && v != kMmioReadInvalid && (v & 1u))
+                bus_.write32(bus_.ctx, branchAddr, v & ~1u);
+            return false;
+        }
         bus_.delayUs(bus_.ctx, 100u);
         waited += 100u;
     }

@@ -67,6 +67,18 @@ public:
     }
     uint32_t epoch() const { return bound_ ? epoch_ : 0; }
     bool blocked() const { return blocked_; }
+    // R42 reuses the pinned QHD BGRA allocation. Do not assume a 1080p
+    // RGB565 preview slot or a double buffered path can accept a modeset.
+    bool canRetime(const DpDisplayMode &m) const {
+        if (!bound_ || blocked_ || !pipe_.active() || pipe_.preview()) return false;
+        const auto &a=slots_[0], &b=slots_[1];
+        return !a.rgb565 && !b.rgb565 && a.iova==b.iova && a.cpu==b.cpu &&
+               a.stride==10240u && b.stride==a.stride && valid(a,m,false) && valid(b,m,false);
+    }
+    void cancelPendingSwap() {
+        latched_=0;
+        provider_.cancelPendingSwap();
+    }
 
     // Source is a read-only CPU mapping of a linear BGRA IOSurface. A failed
     // flip can leave either slot in use: prohibit reuse until DPU teardown.
