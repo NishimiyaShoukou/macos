@@ -691,10 +691,18 @@ static void dpProbeThread(void *, wait_result_t) {
         thread_terminate(current_thread());
         return;
     }
-    // Cover may keep the USB2 host. Its SS path must hold the same lane CAS.
-    // For an unclaimed port also exclude standalone USB storage via its table.
-    const bool wholePort = gaokun_ext_usb_try_claim(0u, kDpWholePortOwner);
-    if (!wholePort && gaokun_ext_usb_owner(0u) != kGaokunExtUsbCover) {
+    // Both early EC profiles precede Cover's one-shot USB2 publication.
+    // As in c6737d0, keep C0 claimable by Cover on internal-only boots.
+    // dpTakeLane above still excludes SS. GaokunNvme may start a standalone
+    // store for fallback (1) or external root (2), so keep the full interlock
+    // whenever storage is enabled or the boot profile is not an early one.
+    unsigned store=0, boot=0;
+    PE_parse_boot_argn("gaokun-usb-store",&store,sizeof(store));
+    PE_parse_boot_argn(GaokunDp::kDpProbeBootArg,&boot,sizeof(boot));
+    const bool laneOnly = !store && (boot==3u || boot==4u);
+    const bool wholePort = !laneOnly && gaokun_ext_usb_try_claim(0u,kDpWholePortOwner);
+    const auto owner = gaokun_ext_usb_owner(0u);
+    if (!wholePort && owner!=kGaokunExtUsbCover && !(laneOnly && owner==0u)) {
         dpPublish("status=external_port_busy\n");
         __atomic_store_n(&gDpLane, kLaneIdle, __ATOMIC_RELEASE);
         dpFinishThread(gDpPendingRoute, false);

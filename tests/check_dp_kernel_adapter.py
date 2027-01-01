@@ -93,8 +93,15 @@ static int attempts, maps, dpuAccess;
 static bool mapped;
 static unsigned zeroRegs[1024*1024];
 static bool refused;
-static unsigned mode=3, swArg=0;
-static bool PE_parse_boot_argn(const char* key,unsigned* p,size_t){*p=!strcmp(key,"gk-dp-switch")?swArg:mode;return true;}
+static unsigned mode=3, swArg=0, storageArg=0, bootProfile=0;
+static bool PE_parse_boot_argn(const char* key,unsigned* p,size_t){
+ if(!strcmp(key,"gaokun-usb-store")){
+   if(!storageArg) return false; // absent on an internal boot
+   *p=storageArg;
+ } else if(!strcmp(key,"gk-dp-switch")) *p=swArg;
+ else *p=bootProfile ? bootProfile : mode;
+ return true;
+}
 static int kernel_thread_start(void(*)(void*,int),void*,void**){++attempts;return refused;}
 #define KERN_SUCCESS 0
 #define thread_deallocate(x) ((void)0)
@@ -169,7 +176,19 @@ static void sleepHook(unsigned ms){
    return;
  }
  if(scenario==8 && gDpLane==kLaneVideo){
-   if(gDpPhase==9 && ms==1 && ++polls==1) assert(dpRequest(0)==0);
+   if(gDpPhase==9 && ms==1 && ++polls==1){
+     if(bootProfile){
+       // Simulate Cover's one publication attempt after the DP worker
+       // reached the desktop. The wrapper must leave SS hardware alone.
+       assert(gaokun_ext_usb_owner(0)==(storageArg ? kDpWholePortOwner : 0u));
+       assert(gaokun_ext_usb_try_claim(0,kGaokunExtUsbCover)==!storageArg);
+       assert(!gaokun_ext_usb_try_claim(0,1));
+       Window usb;
+       assert(prepareExternalUsbC(0,usb,nullptr,0)==-6 && !usb.calls);
+       assert(gDpLane==kLaneVideo);
+     }
+     assert(dpRequest(0)==0);
+   }
    return;
  }
  if(ms!=250 || gDpLane!=kLaneVideo) return;
@@ -262,6 +281,13 @@ int main(int argc,char**){
    assert(polls==4 && gDpLane==kLaneIdle && strstr(report(),"m2_video=ended") && strstr(buf,"clean=1"));
    puts("cancel+replug PASS"); return 0;
  }
+ if(scenario>=10 && scenario<=15){
+   // Exercise the same desktop worker under both early profiles, without
+   // requiring a physical QHD allocation in the host model.
+   bootProfile=3+(scenario-10)%2;
+   storageArg=(scenario-10)/2;
+   scenario=8;
+ }
  if(scenario==8){
    mode=4;
    dev.regs[kDpDpuIntf1Base+kIntfTimingEngineEn]=1;
@@ -274,6 +300,12 @@ int main(int argc,char**){
    gMockStopOk=true; gMockFinishOk=true; polls=0; int rel0=mapReleases;
    event(); dpProbeThread(nullptr,0);
    assert(gDpLane==kLaneIdle && strstr(report(),"clean=1") && mapReleases==rel0+int(kKernelDpWindowCount)+1);
+   if(bootProfile){
+     assert(polls && gaokun_ext_usb_owner(0)==(storageArg ? 0u : kGaokunExtUsbCover));
+     if(storageArg) assert(gaokun_ext_usb_try_claim(0,1));
+     printf("desktop C0 profile=%u storage=%u PASS\n",bootProfile,storageArg);
+     return 0;
+   }
    // 2) FinishDisconnect fails -> clean=0, lane=fault, frontMap retained (only MMIO windows released).
    gMockStopOk=true; gMockFinishOk=false; polls=0;
    gDpLane=kLaneIdle; event(0,2,0); event();
@@ -430,7 +462,7 @@ with tempfile.TemporaryDirectory() as t:
     subprocess.run([shutil.which('g++') or r'D:\mingw64\bin\g++.exe','-std=c++17','-O2','-Wall','-Wextra','-Wno-unused-function','-fstack-usage','-I',str(native),'adapter.cpp','-o','adapter.exe'],cwd=t,check=True)
     subprocess.run([str(path/'adapter.exe')],cwd=t,check=True)
     subprocess.run([str(path/"adapter.exe"),"zero-clocks"],cwd=t,check=True)
-    for scenario in range(1,10):
+    for scenario in range(1,16):
         subprocess.run([str(path/"adapter.exe")]+["mock"]*(scenario+1),cwd=t,check=True,timeout=10)
     for f in path.glob('*.su'):
         for line in f.read_text().splitlines():

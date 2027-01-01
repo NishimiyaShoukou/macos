@@ -7,7 +7,6 @@ namespace GaokunDp {
 namespace {
 constexpr uint32_t kStreamDispccBase = 0x0af00000u;
 constexpr uint32_t kAhbHwVersion = 0x000u;
-constexpr uint32_t kCfgCtrlLinkDefault = 0x00000000u;
 }
 
 void dpRationalBestApproximation(uint32_t numerator, uint32_t denominator,
