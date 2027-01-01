@@ -219,9 +219,6 @@ static void publishLowAlloc() {
              gLowAddress,kLowBytes,__atomic_load_n(&gLowState,__ATOMIC_ACQUIRE));
     dpPublish(text);
 }
-[[maybe_unused]] static bool dpEarlyCable(unsigned bg, unsigned route, uint64_t ns) {
-    return bg==3u && ns<90000000000ull && ((route&0x3feu)==0x338u || (route&0x3ffu)==0x399u);
-}
 static unsigned dpMode(unsigned r) {
     const auto token=__atomic_load_n(&gDpCommand,__ATOMIC_ACQUIRE);
     return r && (token>>10)==(r>>10) ? token&0x1fu : 0u;
@@ -1592,7 +1589,12 @@ static int sysctlDpProbe SYSCTL_HANDLER_ARGS {
 // (requires boot arg gk-dp-probe>=3). No persisted arming.
 static int dpRequest(unsigned mode) {
     const auto r=__atomic_load_n(&gDpLatest,__ATOMIC_ACQUIRE);
-    if (!mode) { __atomic_store_n(&gDpCommand,0x20u,__ATOMIC_RELEASE); return 0; }
+    if (!mode) {
+        // Mode bits stay zero. Keep a non-empty token for this route so a
+        // pending auto-arm cannot undo a manual stop during EC debounce.
+        __atomic_store_n(&gDpCommand,(r&~kDpRouteMask)|0x20u,__ATOMIC_RELEASE);
+        return 0;
+    }
     unsigned bg=0;
     if (mode==13u) {
         if (!PE_parse_boot_argn(GaokunDp::kDpProbeBootArg,&bg,sizeof(bg)) || bg!=3u) return EINVAL;
@@ -1768,10 +1770,14 @@ extern "C" void gaokun_dp_ec_update(unsigned port, unsigned cc, unsigned mux,
         if (samples==3u && route!=lastArmed && !dpUsbBusy() &&
             __atomic_load_n(&gDpLane,__ATOMIC_ACQUIRE)==kLaneIdle &&
             !__atomic_load_n(&gDpThreadStarted,__ATOMIC_ACQUIRE)) {
-            uint32_t expected=lastArmed;
-            if (__atomic_compare_exchange_n(&gDpBootRoute,&expected,route,false,
+            // Replace only a stale generation or an empty command. A concurrent
+            // sysctl write wins even if it arrived after the idle checks above.
+            const uint32_t generation=route&~kDpRouteMask;
+            uint32_t token=__atomic_load_n(&gDpCommand,__ATOMIC_ACQUIRE);
+            if ((!token || (token&~kDpRouteMask)!=generation) &&
+                __atomic_compare_exchange_n(&gDpCommand,&token,generation|10u,false,
                                             __ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)) {
-                __atomic_store_n(&gDpCommand,(route&~kDpRouteMask)|10u,__ATOMIC_RELEASE);
+                __atomic_store_n(&gDpBootRoute,route,__ATOMIC_RELEASE);
                 __atomic_store_n(&gDpSwitchEnabled,1u,__ATOMIC_RELEASE);
                 IOLog("GK3DP-R40: auto-arm native 2K ms=%u route=%u\n",
                       unsigned(ns/1000000ull),route);

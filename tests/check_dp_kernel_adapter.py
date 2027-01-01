@@ -217,6 +217,33 @@ int main(int argc,char**){
  char buf[4096]={};
  auto report=[&](){sysctlDpProbe(nullptr,nullptr,0,buf);return buf;};
  assert(strstr(report(),"idle"));
+ if(scenario==16){
+   // Exercise the actual R40 EC path. A manual decision during debounce
+   // must take priority over the third stable sample for this attachment.
+   auto cable=[](unsigned cc,unsigned pin,unsigned hpd=1){
+     gaokun_dp_ec_update(0,cc,2,pin,hpd,0);
+   };
+   for(int i=0;i<3;++i) cable(2,3);
+   for(int i=0;i<3;++i) cable(0,4);
+   for(int i=0;i<3;++i) cable(0,3,0);
+   assert(!attempts && !gDpBootRoute);
+   cable(0,3); cable(0,3);
+   assert(dpRequest(0)==0);
+   cable(0,3); cable(0,3);
+   assert(!attempts && !dpMode(gDpLatest) && !gDpBootRoute);
+   gaokun_dp_ec_update(0,0,0,0,0,0);
+   cable(0,3); cable(0,3);
+   assert(dpRequest(1)==0 && attempts==1);
+   dpProbeThread(nullptr,0);
+   assert(gDpAuxPassed==gDpLatest && !gDpThreadStarted);
+   cable(0,3); cable(0,3);
+   assert(dpMode(gDpLatest)==1 && attempts==1 && !gDpBootRoute);
+   gaokun_dp_ec_update(0,0,0,0,0,0);
+   cable(1,9); cable(1,9); cable(1,9);
+   assert(dpMode(gDpLatest)==10 && attempts==2 && gDpBootRoute==gDpLatest);
+   puts("EC debounce respects cancel, manual AUX and physical replug PASS");
+   return 0;
+ }
  if(scenario==9){
    gaokun_dp_ec_update(0,0,2,3,0,0);
    assert(!attempts && !gDpBootRoute);
@@ -443,16 +470,8 @@ int main(int argc,char**){
    event();assert(!gDpThreadStarted);
  }
  KernelDpBus b{};b.virtBase[0]=0x1000;assert(!b.resolve(0xfffffffcu));
- assert(dpEarlyCable(3,0x799u,1000000000ull));
- assert(!dpEarlyCable(3,0x798u,1000000000ull));
- assert(dpEarlyCable(3,0x738u,1000000000ull));
  assert(nativeAllocate()==ENOMEM && !nativeReady());
  assert(dpRequest(12)==EINVAL);
- assert(dpEarlyCable(3,0x739u,89999999999ull));
- assert(!dpEarlyCable(3,0x738u,90000000000ull));
- assert(!dpEarlyCable(3,0x638u,1u));
- assert(!dpEarlyCable(3,0x748u,1u));
- assert(!dpEarlyCable(2,0x738u,1u));
  puts("kernel shim PASS");
 }
 """
@@ -462,7 +481,7 @@ with tempfile.TemporaryDirectory() as t:
     subprocess.run([shutil.which('g++') or r'D:\mingw64\bin\g++.exe','-std=c++17','-O2','-Wall','-Wextra','-Wno-unused-function','-fstack-usage','-I',str(native),'adapter.cpp','-o','adapter.exe'],cwd=t,check=True)
     subprocess.run([str(path/'adapter.exe')],cwd=t,check=True)
     subprocess.run([str(path/"adapter.exe"),"zero-clocks"],cwd=t,check=True)
-    for scenario in range(1,16):
+    for scenario in range(1,17):
         subprocess.run([str(path/"adapter.exe")]+["mock"]*(scenario+1),cwd=t,check=True,timeout=10)
     for f in path.glob('*.su'):
         for line in f.read_text().splitlines():
