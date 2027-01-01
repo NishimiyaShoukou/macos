@@ -175,7 +175,9 @@ bool DpStream::enablePixelClock(const DpDisplayMode &mode, uint32_t rateKbps,
     if (!rwRead(kStreamDispccBase, cmd + 4u, oldCfg)) return false;
     // dpPixelClockMnd already produced the M/N/D register values; mode is
     // DUAL_EDGE (0x2000) whenever N != 0xffff (i.e. fractional ratio).
-    uint32_t cfg = (oldCfg & 0xffu) | 0x0200u | ((n == 0xffffu) ? 0u : 0x2000u);
+    // SC8280XP disp_cc_parent_map_1 selects DP1 VCO_DIV with 4, not 2.
+    const uint32_t vcoSource=port_.port==1u ? 4u : 2u;
+    uint32_t cfg = (oldCfg & 0xffu) | (vcoSource << 8) | ((n == 0xffffu) ? 0u : 0x2000u);
     rwWrite(kStreamDispccBase, cmd + 8u, m);
     rwWrite(kStreamDispccBase, cmd + 12u, n);
     rwWrite(kStreamDispccBase, cmd + 16u, d);

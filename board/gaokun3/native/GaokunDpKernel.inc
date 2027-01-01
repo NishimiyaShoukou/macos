@@ -52,22 +52,30 @@ namespace {
 
 constexpr uint32_t kDpPageMask = 0x3fffu;
 
-constexpr GaokunDp::DpMmioWindow kKernelDpWindows[] = {
-    {GaokunDp::kDp0AhbBase,  GaokunDp::kDp0AhbLen,  "dp0_ahb"},
-    {GaokunDp::kDp0AuxBase,  GaokunDp::kDp0AuxLen,  "dp0_aux"},
-    {GaokunDp::kDp0LinkBase, GaokunDp::kDp0LinkLen, "dp0_link"},
-    {GaokunDp::kDp0P0Base,   GaokunDp::kDp0P0Len,   "dp0_p0"},
-    {GaokunDp::kDp0PhyBase,  GaokunDp::kDp0PhyLen,  "dp0_phy"},
+// Both controllers live in MDSS0, but have separate DP and QMP windows.
+struct DpWindows { GaokunDp::DpMmioWindow entries[10]; };
+constexpr DpWindows dpWindows(const GaokunDp::DpPortMap &p) {
+    return {{
+    {p.dpAhbBase,  GaokunDp::kDp0AhbLen,  "dp_ahb"},
+    {p.dpAuxBase,  GaokunDp::kDp0AuxLen,  "dp_aux"},
+    {p.dpLinkBase, GaokunDp::kDp0LinkLen, "dp_link"},
+    {p.dpP0Base,   GaokunDp::kDp0P0Len,   "dp_p0"},
+    {p.dpPhyBase,  GaokunDp::kDp0PhyLen,  "dp_phy"},
     {GaokunDp::kTlmmBase,    GaokunDp::kTlmmLen,    "tlmm"},
-    {GaokunDp::kQmp0Base,    GaokunDp::kQmp0Len,    "qmp0"},
+    {p.qmpBase,    p.qmpLen,    "qmp"},
     {GaokunDp::kGccBase,     GaokunDp::kGccLen,     "gcc"},
     {GaokunDp::kDispcc0Base, GaokunDp::kDispcc0Len, "dispcc0"},
     {GaokunDp::kDpDpuBase,   0x0008f000u,           "dpu0"},
+}};
+}
+constexpr DpWindows kKernelDpWindows[] = {
+    dpWindows(GaokunDp::kDpPortC0), dpWindows(GaokunDp::kDpPortC1)
 };
 constexpr uint32_t kKernelDpWindowCount =
-    (uint32_t)(sizeof(kKernelDpWindows) / sizeof(kKernelDpWindows[0]));
+    sizeof(kKernelDpWindows[0].entries) / sizeof(GaokunDp::DpMmioWindow);
 
 struct KernelDpBus {
+    const GaokunDp::DpPortMap *port=&GaokunDp::kDpPortC0;
     IOMemoryMap *maps[kKernelDpWindowCount] = {};
     uint32_t alignedBase[kKernelDpWindowCount] = {};
     uint32_t alignedLen[kKernelDpWindowCount] = {};
@@ -75,7 +83,7 @@ struct KernelDpBus {
 
     bool openAll() {
         for (uint32_t i = 0; i < kKernelDpWindowCount; ++i) {
-            const auto &w = kKernelDpWindows[i];
+            const auto &w = kKernelDpWindows[port->port].entries[i];
             const uint32_t ab = w.base & ~kDpPageMask;
             const uint32_t end = (w.base + w.length + kDpPageMask) & ~kDpPageMask;
             const uint32_t al = end - ab;
@@ -107,7 +115,7 @@ struct KernelDpBus {
     volatile uint32_t *resolve(uint32_t addr) const {
         if (addr & 3u) return nullptr;
         for (uint32_t i = 0; i < kKernelDpWindowCount; ++i) {
-            const auto &w = kKernelDpWindows[i];
+            const auto &w = kKernelDpWindows[port->port].entries[i];
             if (addr >= w.base && w.length >= 4u && addr - w.base <= w.length - 4u && virtBase[i]) {
                 return reinterpret_cast<volatile uint32_t *>(virtBase[i] + (addr - alignedBase[i]));
             }
@@ -138,19 +146,32 @@ struct KernelDpBus {
     }
 
     GaokunDp::MmioBus asBus() {
-        return {this, &KernelDpBus::sRead32, &KernelDpBus::sWrite32, &KernelDpBus::sDelayUs};
+        return {this, &KernelDpBus::sRead32, &KernelDpBus::sWrite32, &KernelDpBus::sDelayUs, port};
     }
 };
 
 enum : uint32_t { kLaneIdle, kLaneUsbPreparing, kLaneUsb, kLaneVideo, kLaneFault };
-static uint32_t gDpLane = kLaneIdle;
+// Only one CTL2/LM2 external pipeline is available. USB ownership and
+// parking, in contrast, always belong to the individual physical connector.
+struct DpUsbState {
+    uint32_t lane=kLaneIdle, parked=0, wire=0;
+    uint32_t candidate=0, tried=0; // sole writer: this port's USB watcher
+};
+static DpUsbState gDpPorts[2]{};
+static constexpr uint32_t kDpPortBit=0x400u;
+static constexpr uint32_t kDpRouteMask=0x7ffu;
+static uint32_t gDpLatest=0;
+static unsigned dpIndex(uint32_t route) { return unsigned((route & kDpPortBit)!=0); }
+static unsigned dpIndexNow() { return dpIndex(__atomic_load_n(&gDpLatest,__ATOMIC_ACQUIRE)); }
 static uint32_t gDpCompleted = 0;
-static uint32_t gDpParked = 0;
 static uint32_t gDpSwitchEnabled = 0;
 // No active probe on boot. Bind a manual request to one physical route epoch.
 static uint32_t gDpCommand=0, gDpAuxPassed=0, gDpPhase=0;
 static uint32_t gDpLiveMode=0, gDpBootRoute=0;
 static uint32_t gFirstDpMs=0;
+// R41 trial: on a new boot probe C1 with AUX first. Once a manual native
+// session has presented a surface, subsequent C1 hotplugs can auto-arm.
+static uint32_t gDp1Presented=0;
 // One manual reservation for the lifetime of this boot. Never recycle a
 // buffer on a failed stop. Allocation does not program the display or SMMU.
 static constexpr unsigned kNativeBytes=10240u*1440u;
@@ -221,7 +242,7 @@ static void publishLowAlloc() {
 }
 static unsigned dpMode(unsigned r) {
     const auto token=__atomic_load_n(&gDpCommand,__ATOMIC_ACQUIRE);
-    return r && (token>>10)==(r>>10) ? token&0x1fu : 0u;
+    return r && (token&~kDpRouteMask)==(r&~kDpRouteMask) ? token&0x1fu : 0u;
 }
 static void dpPhase(unsigned id, const char *name) {
     __atomic_store_n(&gDpPhase,id,__ATOMIC_RELEASE);
@@ -231,11 +252,9 @@ static uint32_t gDpParks=0,gDpResumes=0,gDpSwitchErrors=0;
 static uint32_t gDpThreadStarted = 0;
 static GaokunDp::GkDpEcState gDpPendingEc{};
 static char gDpReportScratch[4096] = {};
-static uint32_t gDpLatest = 0;
 static uint32_t gDpIrq = 0;
 static uint32_t gDpPendingRoute = 0;
 static constexpr uint32_t kDpWholePortOwner = 4u; // ExternalPortOwner::Dp
-static constexpr uint32_t kDpRouteMask = 0x3ffu;
 
 // Single writer. Keep sysctl copyout independent of worker lifetime and never
 // overwrite a pinned snapshot. Slow readers can only delay a diagnostic.
@@ -271,66 +290,71 @@ static unsigned dpUsbStorageMode() {
     return mode;
 }
 static bool dpUsbBusy() {
-    const auto lane = __atomic_load_n(&gDpLane, __ATOMIC_ACQUIRE);
+    const auto lane = __atomic_load_n(&gDpPorts[dpIndexNow()].lane, __ATOMIC_ACQUIRE);
     return lane != kLaneIdle && lane != kLaneVideo;
 }
-static bool dpUsbCommitted() {
-    return __atomic_load_n(&gDpLane, __ATOMIC_ACQUIRE) == kLaneUsb;
+static bool dpUsbCommitted(unsigned index=0u) {
+    return __atomic_load_n(&gDpPorts[index].lane, __ATOMIC_ACQUIRE) == kLaneUsb;
 }
-static bool dpTakeLane(uint32_t owner) {
+static bool dpTakeLane(uint32_t owner, unsigned index) {
     uint32_t free = kLaneIdle;
-    return __atomic_compare_exchange_n(&gDpLane,&free,owner,false,
+    return __atomic_compare_exchange_n(&gDpPorts[index].lane,&free,owner,false,
                                          __ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE);
 }
-static bool dpBeginUsb() {
-    if (__atomic_load_n(&gDpParked,__ATOMIC_ACQUIRE)) return false;
-    const auto r = __atomic_load_n(&gDpLatest,__ATOMIC_ACQUIRE);
+static bool dpBeginUsb(unsigned index=0u) {
+    if (__atomic_load_n(&gDpPorts[index].parked,__ATOMIC_ACQUIRE)) return false;
+    const auto r = __atomic_load_n(&gDpPorts[index].wire,__ATOMIC_ACQUIRE);
     // A known DP-only connection at boot uses the USB2 fallback.
     if (((r >> 2) & 3u) == 2u && (r & 0x100u) && (r & 3u) < 2u) return false;
-    return dpTakeLane(kLaneUsbPreparing);
+    return dpTakeLane(kLaneUsbPreparing,index);
 }
-static void dpEndUsbPrepare(int rc) {
+static void dpEndUsbPrepare(int rc, unsigned index=0u) {
     uint32_t expected = kLaneUsbPreparing;
     const uint32_t next = rc == 0 ? kLaneUsb : rc == -12 ? kLaneFault : kLaneIdle;
-    __atomic_compare_exchange_n(&gDpLane,&expected,next,false,
+    __atomic_compare_exchange_n(&gDpPorts[index].lane,&expected,next,false,
                                  __ATOMIC_RELEASE,__ATOMIC_RELAXED);
 }
 static void dpSchedule();
 // Called by the existing C0 watcher every 250ms. One physical change gets
 // one transition attempt. IRQ-only repeats never reset the PHY.
 static bool dpRouteMatches(unsigned route) {
+    const unsigned index=dpIndex(route);
     return __atomic_load_n(&gDpLatest,__ATOMIC_ACQUIRE)==route &&
-           gaokun_ext_usb_owner(0u)==kGaokunExtUsbCover;
+           gaokun_ext_usb_owner(index)==kGaokunExtUsbCover;
 }
 static bool dpWatchUsb(void *ctx, bool (*idle)(void *),
-                       int (*change)(void *,bool,unsigned,unsigned), unsigned &attempted) {
-    if (!__atomic_load_n(&gDpSwitchEnabled,__ATOMIC_ACQUIRE)) return dpUsbCommitted();
-    static uint32_t candidate=0, tried=0;
+                       int (*change)(void *,bool,unsigned,unsigned), unsigned &attempted,
+                       unsigned index=0u) {
+    if (index>=2u) return false;
+    if (!__atomic_load_n(&gDpSwitchEnabled,__ATOMIC_ACQUIRE)) return dpUsbCommitted(index);
+    auto &candidate=gDpPorts[index].candidate;
+    auto &tried=gDpPorts[index].tried;
     const uint32_t r=__atomic_load_n(&gDpLatest,__ATOMIC_ACQUIRE);
-    const bool parked=__atomic_load_n(&gDpParked,__ATOMIC_ACQUIRE)!=0;
+    if (dpIndex(r)!=index) { candidate=0; return dpUsbCommitted(index); }
+    const bool parked=__atomic_load_n(&gDpPorts[index].parked,__ATOMIC_ACQUIRE)!=0;
     const unsigned mux=(r>>2)&3u, cc=r&3u;
     const bool park=dpMode(r) && mux==2u && (r&0x100u) && cc<2u && !parked;
     // Restore immediately on a confirmed unplug, before USB2 enumeration
     // starts. For a fast swap use the freshly reported USB polarity.
     const bool unplug=mux==0u && !(r&0x100u);
     const bool resume=parked && (unplug || (mux==1u && cc<2u));
-    if (!park && !resume) { candidate=0; return dpUsbCommitted(); }
-    if (gaokun_ext_usb_owner(0u)!=kGaokunExtUsbCover ||
-        __atomic_load_n(&gDpLane,__ATOMIC_ACQUIRE)!=(park?kLaneUsb:kLaneIdle) ||
+    if (!park && !resume) { candidate=0; return dpUsbCommitted(index); }
+    if (gaokun_ext_usb_owner(index)!=kGaokunExtUsbCover ||
+        __atomic_load_n(&gDpPorts[index].lane,__ATOMIC_ACQUIRE)!=(park?kLaneUsb:kLaneIdle) ||
         tried==r || !idle(ctx)) { candidate=0; return false; }
     if (candidate!=r) { candidate=r; return false; }
     candidate=0;
     uint32_t old=park?kLaneUsb:kLaneIdle;
-    if (!__atomic_compare_exchange_n(&gDpLane,&old,kLaneUsbPreparing,false,
+    if (!__atomic_compare_exchange_n(&gDpPorts[index].lane,&old,kLaneUsbPreparing,false,
                                       __ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)) return false;
     if (__atomic_load_n(&gDpLatest,__ATOMIC_ACQUIRE)!=r ||
-        gaokun_ext_usb_owner(0u)!=kGaokunExtUsbCover || !idle(ctx)) {
-        __atomic_store_n(&gDpLane,old,__ATOMIC_RELEASE);
+        gaokun_ext_usb_owner(index)!=kGaokunExtUsbCover || !idle(ctx)) {
+        __atomic_store_n(&gDpPorts[index].lane,old,__ATOMIC_RELEASE);
         return false;
     }
     const unsigned state=unplug?0u:1u|(cc<<1);
     if (park && !dpMode(r)) {
-        __atomic_store_n(&gDpLane,old,__ATOMIC_RELEASE);
+        __atomic_store_n(&gDpPorts[index].lane,old,__ATOMIC_RELEASE);
         return false;
     }
     dpPhase(park?2:11,park?"park-ss":"resume-ss");
@@ -340,10 +364,10 @@ static bool dpWatchUsb(void *ctx, bool (*idle)(void *),
     if (!rc) {
         __atomic_add_fetch(park?&gDpParks:&gDpResumes,1u,__ATOMIC_RELAXED);
         attempted=park ? 0u : state;
-        __atomic_store_n(&gDpParked,park?1u:0u,__ATOMIC_RELEASE);
+        __atomic_store_n(&gDpPorts[index].parked,park?1u:0u,__ATOMIC_RELEASE);
     }
     const uint32_t next=rc<0?kLaneFault:rc>0?old:park?kLaneIdle:kLaneUsb;
-    __atomic_store_n(&gDpLane,next,__ATOMIC_RELEASE);
+    __atomic_store_n(&gDpPorts[index].lane,next,__ATOMIC_RELEASE);
     IOLog("GK3DP-switch route=%u park=%u rc=%d lane=%u\n",r,unsigned(park),rc,next);
     if (next==kLaneIdle) dpSchedule();
     return false;
@@ -353,8 +377,8 @@ static void dpFinishThread(uint32_t route, bool completed) {
     __atomic_store_n(&gDpThreadStarted,0u,__ATOMIC_RELEASE);
     if (__atomic_load_n(&gDpLatest,__ATOMIC_ACQUIRE) != route) dpSchedule();
 }
-static uint32_t dpRoute(const GaokunDp::GkDpEcState &ec) {
-    return ec.cc | (ec.mux << 2) | (ec.pin << 4) | (ec.hpd << 8) | 0x200u;
+static uint32_t dpRoute(const GaokunDp::GkDpEcState &ec, unsigned port) {
+    return ec.cc | (ec.mux << 2) | (ec.pin << 4) | (ec.hpd << 8) | 0x200u | (port ? kDpPortBit : 0u);
 }
 // Count transitions, not reports. A fast unplug/replug can have the same CC.
 // gDpEdgeSeq increments whenever CC, mux, or pin changes (or mux leaves DP-only)
@@ -365,13 +389,13 @@ static uint32_t gDpEdgeSeq = 0;
 static uint32_t dpRecordRoute(uint32_t route) {
     uint32_t old = __atomic_load_n(&gDpLatest, __ATOMIC_ACQUIRE);
     while ((old & kDpRouteMask) != route) {
-        const uint32_t next = ((old & ~kDpRouteMask) + 1024u) | route;
+        const uint32_t next = ((old & ~kDpRouteMask) + kDpRouteMask + 1u) | route;
         if (__atomic_compare_exchange_n(&gDpLatest, &old, next, false,
                                         __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
             const uint32_t oldCfg = old & 0xffu;
             const uint32_t newCfg = route & 0xffu;
             const unsigned newMux = (route >> 2) & 3u;
-            if (oldCfg != newCfg || newMux != 2u) {
+            if (oldCfg != newCfg || ((old^route)&kDpPortBit) || newMux != 2u) {
                 __atomic_add_fetch(&gDpEdgeSeq, 1u, __ATOMIC_RELEASE);
             }
             return next;
@@ -381,7 +405,7 @@ static uint32_t dpRecordRoute(uint32_t route) {
 }
 static bool dpStillConnected(const GaokunDp::GkDpEcState &ec) {
     return dpMode(gDpPendingRoute) && !dpUsbBusy() && ec.mux == 2u &&
-        (gDpPendingRoute & kDpRouteMask) == dpRoute(ec) &&
+        (gDpPendingRoute & kDpRouteMask) == dpRoute(ec,dpIndex(gDpPendingRoute)) &&
         __atomic_load_n(&gDpLatest, __ATOMIC_ACQUIRE) == gDpPendingRoute;
 }
 
@@ -670,6 +694,8 @@ static int cb4ArmStage1() {
 }
 
 static void dpProbeThread(void *, wait_result_t) {
+    const unsigned index=dpIndex(gDpPendingRoute);
+    const auto &port=*GaokunDp::dpPortMap(uint8_t(index));
     thread_set_thread_name(current_thread(), "gaokun-dp-probe");
     // Keep the boot settle window, debounce later cable edges more briefly.
     const bool early=gDpPendingRoute==__atomic_load_n(&gDpBootRoute,__ATOMIC_ACQUIRE);
@@ -688,7 +714,7 @@ static void dpProbeThread(void *, wait_result_t) {
     // Keep M1 configured when running M2A (2) or M2B (3); rollback in M1 (1).
     req.keepConfigured = (modeBg >= 2u);
 
-    if (!dpTakeLane(kLaneVideo)) {
+    if (!dpTakeLane(kLaneVideo,dpIndex(gDpPendingRoute))) {
         dpFinishThread(gDpPendingRoute, false);
         thread_terminate(current_thread());
         return;
@@ -701,24 +727,25 @@ static void dpProbeThread(void *, wait_result_t) {
     unsigned boot=0;
     PE_parse_boot_argn(GaokunDp::kDpProbeBootArg,&boot,sizeof(boot));
     const bool laneOnly = (boot==3u || boot==4u) && !dpUsbStorageMode();
-    const bool wholePort = !laneOnly && gaokun_ext_usb_try_claim(0u,kDpWholePortOwner);
-    const auto owner = gaokun_ext_usb_owner(0u);
+    const bool wholePort = !laneOnly && gaokun_ext_usb_try_claim(index,kDpWholePortOwner);
+    const auto owner = gaokun_ext_usb_owner(index);
     if (!wholePort && owner!=kGaokunExtUsbCover && !(laneOnly && owner==0u)) {
         dpPublish("status=external_port_busy\n");
-        __atomic_store_n(&gDpLane, kLaneIdle, __ATOMIC_RELEASE);
+        __atomic_store_n(&gDpPorts[index].lane, kLaneIdle, __ATOMIC_RELEASE);
         dpFinishThread(gDpPendingRoute, false);
         thread_terminate(current_thread());
         return;
     }
     auto dropLane = [&](bool safe) {
-        if (wholePort && safe) safe = gaokun_ext_usb_release(0u,kDpWholePortOwner);
-        __atomic_store_n(&gDpLane, safe ? kLaneIdle : kLaneFault, __ATOMIC_RELEASE);
+        if (wholePort && safe) safe = gaokun_ext_usb_release(index,kDpWholePortOwner);
+        __atomic_store_n(&gDpPorts[index].lane, safe ? kLaneIdle : kLaneFault, __ATOMIC_RELEASE);
     };
     bool clean = true;
     static GaokunDp::DpProbeResult res{};
     res = GaokunDp::DpProbeResult{};
     res.ec = req.ec;
     KernelDpBus kbus{};
+    kbus.port=&port;
     uint32_t pos = 0;
     char *reportBuf = gDpReportScratch;
     const size_t reportCap = sizeof(gDpReportScratch);
@@ -759,8 +786,8 @@ static void dpProbeThread(void *, wait_result_t) {
             const uint32_t ctl1Act = bus.read32(bus.ctx, GaokunDp::kDpDpuCtl1Base + GaokunDp::kCtlIntfActive);
             const uint32_t ctl2Act = bus.read32(bus.ctx, GaokunDp::kDpDpuCtl2Base + GaokunDp::kCtlIntfActive);
             const uint32_t ctl2Fetch = bus.read32(bus.ctx, GaokunDp::kDpDpuCtl2Base + GaokunDp::kCtlFetchPipeActive);
-            const uint32_t intf0En = bus.read32(bus.ctx, GaokunDp::kDpDpuIntf0Base + GaokunDp::kIntfTimingEngineEn);
-            const uint32_t intf0Mux = bus.read32(bus.ctx, GaokunDp::kDpDpuIntf0Base + 0x25cu);
+            const uint32_t intf0En = bus.read32(bus.ctx, port.dpuIntfBase + GaokunDp::kIntfTimingEngineEn);
+            const uint32_t intf0Mux = bus.read32(bus.ctx, port.dpuIntfBase + 0x25cu);
             const uint32_t intf1Mux = bus.read32(bus.ctx, GaokunDp::kDpDpuIntf1Base + 0x25cu);
             const uint32_t intf2Mux = bus.read32(bus.ctx, GaokunDp::kDpDpuIntf2Base + 0x25cu);
             const uint32_t intf1Fc0 = bus.read32(bus.ctx, GaokunDp::kDpDpuIntf1Base + 0x0acu);
@@ -834,12 +861,12 @@ static void dpProbeThread(void *, wait_result_t) {
                 if (!dpStillConnected(req.ec)) return false;
                 const bool reverse = (res.ec.cc == 1u);
                 // Match Linux qmp_combo_com_init PCS power-down bit (8-bit masked).
-                const uint32_t pcsPd = bus.read32(bus.ctx, GaokunDp::kQmp0Base + 0x1440u);
+                const uint32_t pcsPd = bus.read32(bus.ctx, port.qmpBase + 0x1440u);
                 if (pcsPd == GaokunDp::kMmioReadInvalid) return false;
                 savedPcs = pcsPd;
                 pcsChanged = (pcsPd & 1u) == 0;
                 if (pcsChanged) {
-                    bus.write32(bus.ctx, GaokunDp::kQmp0Base + 0x1440u, pcsPd | 1u);
+                    bus.write32(bus.ctx, port.qmpBase + 0x1440u, pcsPd | 1u);
                 }
 
                 GaokunDp::DpAux aux(bus);
@@ -849,7 +876,7 @@ static void dpProbeThread(void *, wait_result_t) {
                     return false;
                 }
 
-                GaokunDp::DpLinkHardware hw(bus, GaokunDp::kDpPortC0, reverse);
+                GaokunDp::DpLinkHardware hw(bus, port, reverse);
                 hw.markPrepared(); // M1 already did DP reset + QMP COM/AUX init!
 
                 GaokunDp::DpLinkConfig lcfg{};
@@ -897,10 +924,10 @@ static void dpProbeThread(void *, wait_result_t) {
                     if (lerr == GaokunDp::DpLinkError::Ok && !dpUsbBusy()) hw.resetLink();
                     return false;
                 }
-                const uint32_t mlReady = bus.read32(bus.ctx, GaokunDp::kDp0LinkBase + GaokunDp::kDpLinkMainlinkReady);
-                const uint32_t qmpStatus = bus.read32(bus.ctx, GaokunDp::kQmp0Base + GaokunDp::kQmpDpPhyOff + GaokunDp::kQmpDpPhyStatus);
-                const uint32_t linkCbcr = bus.read32(bus.ctx, GaokunDp::kDispcc0Base + GaokunDp::kDpPortC0.dispccLinkCbcr);
-                const uint32_t linkIntfCbcr = bus.read32(bus.ctx, GaokunDp::kDispcc0Base + GaokunDp::kDpPortC0.dispccLinkIntfCbcr);
+                const uint32_t mlReady = bus.read32(bus.ctx, port.dpLinkBase + GaokunDp::kDpLinkMainlinkReady);
+                const uint32_t qmpStatus = bus.read32(bus.ctx, port.qmpBase + GaokunDp::kQmpDpPhyOff + GaokunDp::kQmpDpPhyStatus);
+                const uint32_t linkCbcr = bus.read32(bus.ctx, GaokunDp::kDispcc0Base + port.dispccLinkCbcr);
+                const uint32_t linkIntfCbcr = bus.read32(bus.ctx, GaokunDp::kDispcc0Base + port.dispccLinkIntfCbcr);
 
                 appendFmt(reportBuf, reportCap, pos,
                           "m2_link=err:%s aux_reinit:%s rate:%u lanes:%u pat:%u cleared:%u att:%u cr:%u eq:%u fb:%u v:%u p:%u\n",
@@ -938,12 +965,12 @@ static void dpProbeThread(void *, wait_result_t) {
                     }
                     appendFmt(reportBuf,reportCap,pos,"tpg_mode=%ux%u pclk_khz=%u\n",
                               unsigned(mode.width),unsigned(mode.height),mode.pixelClockKHz);
-                    GaokunDp::DpStream stream(bus, GaokunDp::kDpPortC0, hw.ctrl());
+                    GaokunDp::DpStream stream(bus, port, hw.ctrl());
                     GaokunDp::DpStreamResult sres{};
                     dpPhase(8,"pixclk-enter");
                     const bool pixOk = stream.startPixelClock(mode, lres.trainedRateKbps, &sres);
 
-                    GaokunDp::DpControllerTpg tpg(bus, GaokunDp::kDpPortC0);
+                    GaokunDp::DpControllerTpg tpg(bus, port);
                     GaokunDp::DpControllerTpgResult tres{};
                     dpPhase(81,"tpg-enter");
                     const bool tpgOk = pixOk && tpg.enable(mode, &tres);
@@ -953,10 +980,10 @@ static void dpProbeThread(void *, wait_result_t) {
                         ? stream.program(mode, lres.trainedRateKbps, lres.trainedLanes, &sres)
                         : (pixOk ? GaokunDp::DpStreamError::BadMode : GaokunDp::DpStreamError::PixelClockFailed);
 
-                    const uint32_t mlReady2 = bus.read32(bus.ctx, GaokunDp::kDp0LinkBase + GaokunDp::kDpLinkMainlinkReady);
-                    const uint32_t pixCbcr = bus.read32(bus.ctx, GaokunDp::kDispcc0Base + GaokunDp::kDpPortC0.dispccPixel0Cbcr);
-                    const uint32_t p0En = pixOk ? bus.read32(bus.ctx, GaokunDp::kDp0P0Base + GaokunDp::kDpP0TimingEngineEn) : 0u;
-                    const uint32_t ahbSt2 = bus.read32(bus.ctx, GaokunDp::kDp0AhbBase + GaokunDp::kDpAhbIntrStatus2);
+                    const uint32_t mlReady2 = bus.read32(bus.ctx, port.dpLinkBase + GaokunDp::kDpLinkMainlinkReady);
+                    const uint32_t pixCbcr = bus.read32(bus.ctx, GaokunDp::kDispcc0Base + port.dispccPixel0Cbcr);
+                    const uint32_t p0En = pixOk ? bus.read32(bus.ctx, port.dpP0Base + GaokunDp::kDpP0TimingEngineEn) : 0u;
+                    const uint32_t ahbSt2 = bus.read32(bus.ctx, port.dpAhbBase + GaokunDp::kDpAhbIntrStatus2);
 
                     appendFmt(reportBuf, reportCap, pos,
                               "m2a_tpg=pix:%u ok:%u en:%u step:%u rb:0x%x stream:%s sstep:%u pix_on:%u sent:%u ml_rdy:%u m:%u n:0x%x d:0x%x mvid:%u nvid:%u tu:%u vb:%u\n",
@@ -1049,7 +1076,7 @@ static void dpProbeThread(void *, wait_result_t) {
                     dpPhase(83,"r38-dpu-prep");
                     const auto perr=dpu.preparePackedTrialPlane(mode,scanAddr,kScanStride,
                                                                  planeH,planeY,dprep);
-                    GaokunDp::DpStream stream(bus,GaokunDp::kDpPortC0,hw.ctrl());
+                    GaokunDp::DpStream stream(bus,port,hw.ctrl());
                     GaokunDp::DpStreamResult sres{};
                     auto serr=GaokunDp::DpStreamError::BadMode;
                     auto kerr=GaokunDp::DpDpuError::NotActive;
@@ -1091,7 +1118,7 @@ static void dpProbeThread(void *, wait_result_t) {
                             else hpdLow=0;
                             if (sn<4u && t>=kSampleMs[sn]) {
                                 const uint32_t fc=bus.read32(bus.ctx,
-                                    GaokunDp::kDpDpuIntf0Base+0x0acu);
+                                    port.dpuIntfBase+0x0acu);
                                 const auto sm=dpProbeMdssSmmuRo();
                                 st[sn]=t; sfc[sn]=fc; sf4[sn]=sm.fsr; ss2[sn]=sm.s2fsr;
                                 ++sn;
@@ -1187,11 +1214,11 @@ static void dpProbeThread(void *, wait_result_t) {
                         [](void *, uint32_t addr, uint32_t val) {
                             if (sLiveBus) KernelDpBus::sWrite32(sLiveBus, addr, val);
                         },
-                        &KernelDpBus::sDelayUs
+                        &KernelDpBus::sDelayUs, &port
                     };
                     static GaokunDp::DpDpuPipe *sDesktopPipe = nullptr;
                     if (!sDesktopPipe) sDesktopPipe = new GaokunDp::DpDpuPipe(fwdBus);
-                    if (!sDesktopPipe) {
+                    if (!sDesktopPipe || !sDesktopPipe->selectPort(port)) {
                         sLiveBus=nullptr;
                         if (!dpUsbBusy()) hw.resetLink();
                         return false;
@@ -1221,7 +1248,7 @@ static void dpProbeThread(void *, wait_result_t) {
                     const auto perr = mapsOk
                         ? nativeQhd ? dpu.preparePackedTrial(mode,scanAddr,scanStride,dprep,false) : (preview ? (scaled ? dpu.prepareScaledPreview(mode,dprep) : dpu.preparePreview(mode,dprep)) : dpu.prepareLinear(mode, kFrontIova, kStride, &dprep, true))
                         : GaokunDp::DpDpuError::BufferInvalid;
-                    GaokunDp::DpStream stream(bus, GaokunDp::kDpPortC0, hw.ctrl());
+                    GaokunDp::DpStream stream(bus, port, hw.ctrl());
                     GaokunDp::DpStreamResult sres{};
                     auto serr = GaokunDp::DpStreamError::BadMode;
                     auto kerr = GaokunDp::DpDpuError::NotActive;
@@ -1301,9 +1328,9 @@ static void dpProbeThread(void *, wait_result_t) {
 
                         if (preview) {
                             dpPhase(87,"preview-fc");
-                            uint32_t f0=bus.read32(bus.ctx,GaokunDp::kDpDpuIntf0Base+0xacu);
+                            uint32_t f0=bus.read32(bus.ctx,port.dpuIntfBase+0xacu);
                             IOSleep(100);
-                            uint32_t f1=bus.read32(bus.ctx,GaokunDp::kDpDpuIntf0Base+0xacu);
+                            uint32_t f1=bus.read32(bus.ctx,port.dpuIntfBase+0xacu);
                             appendFmt(reportBuf,reportCap,pos,"preview_fc=%u/%u guard=%u\n",f0,f1,unsigned(dkick.guardOk));
                             dpPublish(reportBuf);
                             bool fault=false;
@@ -1344,19 +1371,22 @@ static void dpProbeThread(void *, wait_result_t) {
                         if (connected && tok) {
                             __atomic_store_n(&gDpLiveMode,activeMode,__ATOMIC_RELEASE);
                             dpPhase(9,"m3b-live");
-                            uint32_t lastFc = bus.read32(bus.ctx, GaokunDp::kDpDpuIntf0Base + 0x0acu);
+                            uint32_t lastFc = bus.read32(bus.ctx, port.dpuIntfBase + 0x0acu);
                             GaokunDp::DesktopActivity stats{};
                             uint32_t hpdLowTicks = 0;
                             uint32_t checkCounter = 0;
                             for (;;) {
                                 IOSleep(1);
-                                const uint32_t fc = bus.read32(bus.ctx, GaokunDp::kDpDpuIntf0Base + 0x0acu);
+                                const uint32_t fc = bus.read32(bus.ctx, port.dpuIntfBase + 0x0acu);
                                 if (fc != GaokunDp::kMmioReadInvalid && fc != lastFc) {
                                     lastFc = fc;
                                     ++vsyncTicks;
                                     const uint64_t absT = mach_absolute_time();
                                     const uint64_t contT = mach_continuous_time();
                                     if (GaokunDp::nativeDesktopFrame(tok, absT, contT,&stats)) ++vsyncOk;
+                                    if (index==1u && activeMode==10u && stats.completed &&
+                                        !__atomic_load_n(&gDp1Presented,__ATOMIC_RELAXED))
+                                        __atomic_store_n(&gDp1Presented,1u,__ATOMIC_RELEASE);
                                     if (vsyncTicks == 1u || (vsyncTicks%60u)==0u) {
                                         const auto saved=pos;
                                         appendFmt(reportBuf,reportCap,pos,"preview_live=connect:1 frame:%u vsync:%u/%u submitted:%u completed:%u notify:%u active_mode:%u\n",
@@ -1466,7 +1496,7 @@ static void dpProbeThread(void *, wait_result_t) {
                     const auto perr = qhd ? dpu.prepareQhdProbe(mode,band,dprep)
                         : (filled == kExtBytes ? dpu.prepareLinear(mode,kExtBufIova,kExtStride,&dprep)
                                               : dpu.prepareSolid(mode,0xff00cc44u,&dprep));
-                    GaokunDp::DpStream stream(bus, GaokunDp::kDpPortC0, hw.ctrl());
+                    GaokunDp::DpStream stream(bus, port, hw.ctrl());
                     GaokunDp::DpStreamResult sres{};
                     auto serr = GaokunDp::DpStreamError::BadMode;
                     auto kerr = GaokunDp::DpDpuError::NotActive;
@@ -1479,7 +1509,7 @@ static void dpProbeThread(void *, wait_result_t) {
                         }
                     }
                     IOSleep(100);
-                    const uint32_t intf0Fc = bus.read32(bus.ctx, GaokunDp::kDpDpuIntf0Base + 0x0acu);
+                    const uint32_t intf0Fc = bus.read32(bus.ctx, port.dpuIntfBase + 0x0acu);
                     const uint32_t intf1Fc = bus.read32(bus.ctx, GaokunDp::kDpDpuIntf1Base + 0x0acu);
                     const uint32_t intf2Fc = bus.read32(bus.ctx, GaokunDp::kDpDpuIntf2Base + 0x0acu);
                     appendFmt(reportBuf, reportCap, pos,
@@ -1509,7 +1539,7 @@ static void dpProbeThread(void *, wait_result_t) {
             bool released = false;
             if (!dpUsbBusy()) {
                 if (pcsChanged) {
-                    const uint32_t addr = GaokunDp::kQmp0Base + 0x1440u;
+                    const uint32_t addr = port.qmpBase + 0x1440u;
                     const uint32_t current = bus.read32(bus.ctx, addr);
                     if (current != GaokunDp::kMmioReadInvalid) {
                         bus.write32(bus.ctx, addr, (current & ~1u) | (savedPcs & 1u));
@@ -1546,7 +1576,7 @@ static void dpProbeThread(void *, wait_result_t) {
     reportBuf[copyLen] = 0;
     clean = clean && (!res.rollbackAttempted || (res.rollbackOk && res.clocksRestored));
     dropLane(clean);
-    clean = clean && __atomic_load_n(&gDpLane,__ATOMIC_ACQUIRE)!=kLaneFault;
+    clean = clean && __atomic_load_n(&gDpPorts[index].lane,__ATOMIC_ACQUIRE)!=kLaneFault;
     appendFmt(reportBuf, reportCap, pos, "route=%u clean=%u\n", gDpPendingRoute, unsigned(clean));
     dpPublish(reportBuf);
     if (modeBg==1 && clean && res.status==GaokunDp::DpProbeStatus::Ok &&
@@ -1559,7 +1589,7 @@ static void dpProbeThread(void *, wait_result_t) {
 
 static int sysctlDpProbe SYSCTL_HANDLER_ARGS {
     (void)oidp; (void)arg1; (void)arg2;
-    const auto lane = __atomic_load_n(&gDpLane, __ATOMIC_ACQUIRE);
+    const auto lane = __atomic_load_n(&gDpPorts[dpIndexNow()].lane, __ATOMIC_ACQUIRE);
     if (lane == kLaneUsb || lane == kLaneUsbPreparing) {
         char busyMsg[] = "status=usb3_owned\nusb3_owned=1\n";
         return SYSCTL_OUT(req,busyMsg,sizeof(busyMsg));
@@ -1633,7 +1663,7 @@ static int dpRequest(unsigned mode) {
     }
     if (mode==16u) {
         if (!PE_parse_boot_argn(GaokunDp::kDpProbeBootArg,&bg,sizeof(bg)) || bg!=3u) return EINVAL;
-        if (__atomic_load_n(&gDpLane,__ATOMIC_ACQUIRE)!=kLaneIdle ||
+        if (__atomic_load_n(&gDpPorts[dpIndexNow()].lane,__ATOMIC_ACQUIRE)!=kLaneIdle ||
             __atomic_load_n(&gDpThreadStarted,__ATOMIC_ACQUIRE)) return EBUSY;
         if (!dpProbeMdssSmmuRo().trialRoute()) return EINVAL;
         return cb4ArmStage1();
@@ -1643,7 +1673,7 @@ static int dpRequest(unsigned mode) {
     if (mode>17u || !PE_parse_boot_argn(GaokunDp::kDpProbeBootArg,&bg,sizeof(bg)) ||
         bg<1 || bg>4 || (mode<=3 && bg<mode) || (mode>=4 && bg<3)) return EINVAL;
     if ((r&3u)>1 || ((r>>2)&3u)!=2 || !(r&0x100u)) return ENXIO;
-    const auto lane=__atomic_load_n(&gDpLane,__ATOMIC_ACQUIRE);
+    const auto lane=__atomic_load_n(&gDpPorts[dpIndexNow()].lane,__ATOMIC_ACQUIRE);
     if (lane==kLaneFault || lane==kLaneUsbPreparing || lane==kLaneVideo ||
         __atomic_load_n(&gDpThreadStarted,__ATOMIC_ACQUIRE)) return EBUSY;
     if ((mode==2 || mode>=5) && __atomic_load_n(&gDpAuxPassed,__ATOMIC_ACQUIRE)!=r) return EINVAL;
@@ -1669,30 +1699,33 @@ SYSCTL_PROC(_kern, OID_AUTO, gaokun_dp_run, CTLTYPE_INT | CTLFLAG_RW,
             nullptr,0,sysctlDpRun,"I","DP manual 0 cancel 1 AUX 2 TPG 3 DPU 4 Desktop 5 QHD-solid 6 QHD-band 7 QHD-preview 8 QHD-scaled 9 R38-safe720 10 QHD-native 11 reserve-WC 12 R38-sysmem12 13 SMMU-cmp 14 R38-lowalloc 15 R38-low12 16 CB4-S1 17 R38-fullsys");
 static int sysctlDpSwitch SYSCTL_HANDLER_ARGS {
     (void)oidp; (void)arg1; (void)arg2;
-    char msg[256] = {};
-    const auto lane=__atomic_load_n(&gDpLane,__ATOMIC_ACQUIRE);
+    char msg[384] = {};
+    const auto r=__atomic_load_n(&gDpLatest,__ATOMIC_ACQUIRE);
+    const auto lane=__atomic_load_n(&gDpPorts[dpIndex(r)].lane,__ATOMIC_ACQUIRE);
     const char *name=lane==kLaneUsb?"usb":lane==kLaneVideo?"dp":
         lane==kLaneUsbPreparing?"transition":lane==kLaneIdle?"idle":"fault";
-    const auto r=__atomic_load_n(&gDpLatest,__ATOMIC_ACQUIRE);
-    snprintf(msg,sizeof(msg),"R40 step=%u mode=%u phase=%u mux=%u hpd=%u aux_ok=%u enabled=%u lane=%s parked=%u route=%u parks=%u resumes=%u errors=%u live_mode=%u first_dp_ms=%u wc=%u\n",
+    snprintf(msg,sizeof(msg),"R41 step=%u mode=%u phase=%u mux=%u hpd=%u aux_ok=%u enabled=%u lane=%s parked=%u route=%u parks=%u resumes=%u errors=%u live_mode=%u first_dp_ms=%u wc=%u port=%u c0=0x%x c1=0x%x c1_ready=%u\n",
              __atomic_load_n(&gDpSubstep,__ATOMIC_ACQUIRE),dpMode(r),__atomic_load_n(&gDpPhase,__ATOMIC_ACQUIRE),(r>>2)&3u,(r>>8)&1u,
              unsigned(r && __atomic_load_n(&gDpAuxPassed,__ATOMIC_ACQUIRE)==r),
              __atomic_load_n(&gDpSwitchEnabled,__ATOMIC_ACQUIRE),name,
-             __atomic_load_n(&gDpParked,__ATOMIC_ACQUIRE),
-             __atomic_load_n(&gDpLatest,__ATOMIC_ACQUIRE),
+             __atomic_load_n(&gDpPorts[dpIndex(r)].parked,__ATOMIC_ACQUIRE),
+             r,
              __atomic_load_n(&gDpParks,__ATOMIC_RELAXED),
              __atomic_load_n(&gDpResumes,__ATOMIC_RELAXED),
              __atomic_load_n(&gDpSwitchErrors,__ATOMIC_RELAXED),
-             __atomic_load_n(&gDpLiveMode,__ATOMIC_ACQUIRE),__atomic_load_n(&gFirstDpMs,__ATOMIC_ACQUIRE),__atomic_load_n(&gNativeState,__ATOMIC_ACQUIRE));
+             __atomic_load_n(&gDpLiveMode,__ATOMIC_ACQUIRE),__atomic_load_n(&gFirstDpMs,__ATOMIC_ACQUIRE),__atomic_load_n(&gNativeState,__ATOMIC_ACQUIRE),dpIndex(r),
+             __atomic_load_n(&gDpPorts[0].wire,__ATOMIC_ACQUIRE),
+             __atomic_load_n(&gDpPorts[1].wire,__ATOMIC_ACQUIRE),
+             __atomic_load_n(&gDp1Presented,__ATOMIC_ACQUIRE));
     return SYSCTL_OUT(req,msg,strlen(msg)+1u);
 }
 SYSCTL_PROC(_kern, OID_AUTO, gaokun_dp_switch,
             CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
-            nullptr, 0, sysctlDpSwitch, "A", "Gaokun3 C0 DP and USB3 handoff");
+            nullptr, 0, sysctlDpSwitch, "A", "Gaokun3 DP0/DP1 and USB3 handoff");
 
 SYSCTL_PROC(_kern, OID_AUTO, gaokun_dp_probe,
             CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
-            nullptr, 0, sysctlDpProbe, "A", "Gaokun3 DP0 probe/bring-up result");
+            nullptr, 0, sysctlDpProbe, "A", "Gaokun3 DP0/DP1 probe/bring-up result");
 
 static void dpSchedule() {
     const uint32_t route = __atomic_load_n(&gDpLatest, __ATOMIC_ACQUIRE);
@@ -1713,7 +1746,7 @@ static void dpSchedule() {
     // DP_ONLY programs all four lanes. A mixed USB/DP mux cannot use it.
     if (ec.mux != 2u || GaokunDp::gaokunDpProbeGate(1u, ec, dpUsbBusy()) !=
         GaokunDp::DpProbeStatus::Ok) return;
-    const auto portOwner = gaokun_ext_usb_owner(0u);
+    const auto portOwner = gaokun_ext_usb_owner(dpIndexNow());
     if (portOwner != 0u && portOwner != kGaokunExtUsbCover) return;
     uint32_t expected = 0;
     if (!__atomic_compare_exchange_n(&gDpThreadStarted, &expected, 1u, false,
@@ -1737,9 +1770,9 @@ static void dpSchedule() {
 
 // Only after Cover aborts a failed publication and verifies halt. Never on HPD.
 extern "C" bool gaokun_dp_usb_aborted(unsigned index, unsigned halted) {
-    if (index || !halted || gaokun_ext_usb_owner(0u) != kGaokunExtUsbCover) return false;
+    if (index>=2u || !halted || gaokun_ext_usb_owner(index) != kGaokunExtUsbCover) return false;
     uint32_t expected = kLaneUsb;
-    return __atomic_compare_exchange_n(&gDpLane,&expected,kLaneIdle,false,
+    return __atomic_compare_exchange_n(&gDpPorts[index].lane,&expected,kLaneIdle,false,
                                         __ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE);
 }
 
@@ -1748,18 +1781,19 @@ extern "C" bool gaokun_dp_usb_aborted(unsigned index, unsigned halted) {
 // dpSchedule still refuses USB-owned lanes and only the watcher can park
 // them, after rechecking the route, owner and both companion ports.
 static bool dpCanQueueQhd() {
-    const auto lane=__atomic_load_n(&gDpLane,__ATOMIC_ACQUIRE);
+    const auto lane=__atomic_load_n(&gDpPorts[dpIndexNow()].lane,__ATOMIC_ACQUIRE);
     if (lane==kLaneIdle) return true;
-    return lane==kLaneUsb && gaokun_ext_usb_owner(0u)==kGaokunExtUsbCover &&
+    return lane==kLaneUsb && gaokun_ext_usb_owner(dpIndexNow())==kGaokunExtUsbCover &&
            !dpUsbStorageMode();
 }
 
 extern "C" void gaokun_dp_ec_update(unsigned port, unsigned cc, unsigned mux,
                                     unsigned pin, unsigned hpd, unsigned irq) {
-    if (port != 0u) return;
+    if (port >= 2u) return;
     uint32_t bg = 0;
     if (!PE_parse_boot_argn(GaokunDp::kDpProbeBootArg, &bg, sizeof(bg)) || bg < 1u || bg > 4u)
         return;
+    if (port && bg==4u) return; // original C0-only 1080p profile
     GaokunDp::GkDpEcState ec{};
     ec.valid = true;
     ec.cc = uint8_t(cc & 3u);
@@ -1767,9 +1801,30 @@ extern "C" void gaokun_dp_ec_update(unsigned port, unsigned cc, unsigned mux,
     ec.pin = uint8_t(pin & 15u);
     ec.hpd = uint8_t(hpd & 1u);
     ec.irq = uint8_t(irq & 1u);
+    const auto wire=dpRoute(ec,port);
+    __atomic_store_n(&gDpPorts[port].wire,wire,__ATOMIC_RELEASE);
+    const auto previous=__atomic_load_n(&gDpLatest,__ATOMIC_ACQUIRE);
+    const auto oldPort=dpIndex(previous);
+    const bool selecting=port!=oldPort;
+    if (selecting) {
+        // EC is the sole route writer. Never let a USB-only sample from
+        // the other port mask a DP disconnect or interrupt a live session.
+        if (ec.mux!=2u || !ec.hpd || ec.cc>=2u ||
+            (((previous>>2)&3u)==2u && (previous&0x100u))) return;
+        uint32_t idle=0;
+        if (!__atomic_compare_exchange_n(&gDpThreadStarted,&idle,2u,false,
+                                         __ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)) return;
+        const auto oldLane=__atomic_load_n(&gDpPorts[oldPort].lane,__ATOMIC_ACQUIRE);
+        if ((oldLane!=kLaneIdle && oldLane!=kLaneUsb) ||
+            __atomic_load_n(&gDpPorts[oldPort].parked,__ATOMIC_ACQUIRE)) {
+            __atomic_store_n(&gDpThreadStarted,0u,__ATOMIC_RELEASE);
+            return;
+        }
+    }
     __atomic_store_n(&gDpIrq, unsigned(ec.irq), __ATOMIC_RELEASE);
-    const uint32_t route = dpRecordRoute(dpRoute(ec));
-    // R40: EC thread is the sole writer. Auto-arm native 2K (mode=10) at boot
+    const uint32_t route = dpRecordRoute(wire);
+    if (selecting) __atomic_store_n(&gDpThreadStarted,0u,__ATOMIC_RELEASE);
+    // R41: EC thread is the sole route writer. Queue the selected mode at boot
     // and on physical replug (new route generation after 3 stable samples).
     // Manual cancel (run=0) or IRQ on the same route never re-arms.
     static uint32_t candidate=0, samples=0;
@@ -1787,14 +1842,15 @@ extern "C" void gaokun_dp_ec_update(unsigned port, unsigned cc, unsigned mux,
             // Replace only a stale generation or an empty command. A concurrent
             // sysctl write wins even if it arrived after the idle checks above.
             const uint32_t generation=route&~kDpRouteMask;
+            const unsigned target=port && !__atomic_load_n(&gDp1Presented,__ATOMIC_ACQUIRE) ? 1u : 10u;
             uint32_t token=__atomic_load_n(&gDpCommand,__ATOMIC_ACQUIRE);
             if ((!token || (token&~kDpRouteMask)!=generation) &&
-                __atomic_compare_exchange_n(&gDpCommand,&token,generation|10u,false,
+                __atomic_compare_exchange_n(&gDpCommand,&token,generation|target,false,
                                             __ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)) {
                 __atomic_store_n(&gDpBootRoute,route,__ATOMIC_RELEASE);
                 __atomic_store_n(&gDpSwitchEnabled,1u,__ATOMIC_RELEASE);
-                IOLog("GK3DP-R40: auto-arm native 2K ms=%u route=%u\n",
-                      unsigned(ns/1000000ull),route);
+                IOLog("GK3DP-R41: auto-arm c%u mode=%u ms=%u route=%u\n",
+                      port,target,unsigned(ns/1000000ull),route);
             }
         }
     } else if (bg==3u) {
@@ -1802,7 +1858,7 @@ extern "C" void gaokun_dp_ec_update(unsigned port, unsigned cc, unsigned mux,
     }
     // Only explicit opt-in gk-dp-probe=4 auto-arms M3B (mode=4) once at boot
     // when C0 is already in DP-only mode (mux=2, hpd=1) and USB3 is not busy.
-    if (bg == 4u && ec.mux == 2u && ec.hpd == 1u && ec.cc < 2u && !dpUsbBusy()) {
+    if (port==0u && bg == 4u && ec.mux == 2u && ec.hpd == 1u && ec.cc < 2u && !dpUsbBusy()) {
         static uint32_t sAutoArmed = 0;
         uint32_t zero = 0;
         if (__atomic_compare_exchange_n(&sAutoArmed, &zero, 1u, false,

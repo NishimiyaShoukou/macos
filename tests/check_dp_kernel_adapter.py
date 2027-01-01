@@ -28,7 +28,42 @@ model = model.replace("if (isDpAddr(a)) return aux.read32(a);", """
         if (a == kDpDpuIntf0Base + 0x0acu) return ++regs[a];
         if (isDpAddr(a)) return aux.read32(a);""")
 src = src.replace("namespace {", model + "\nstatic MockProbeDevice dev;\nnamespace {",1)
-src = src.replace("auto bus = kbus.asBus();","auto bus = scenario ? probeMockBus(dev) : kbus.asBus();")
+# Decode DP1 addresses using a separate expectation table. Never silently
+# redirect a DP0/PHY0/GPIO164 access during a C1 transaction.
+c1_model = r"""
+static unsigned c1Seen;
+static uint32_t c1Address(uint32_t a){
+  if(a>=0xae98000u && a<0xae99800u){ c1Seen|=1; return a-0x8000; }
+  if(a>=0x8903000u && a<0x8907000u){ c1Seen|=2; return a-0x18000; }
+  if(a>=0xf12f000u && a<0xf12f008u){ c1Seen|=4; return a+0x75000; }
+  if(a>=0xaf00000u && a<0xaf20000u){
+    switch(a-0xaf00000u){
+      case 0x20a0:c1Seen|=8;return 0xaf0206c;
+      case 0x22d0:return 0xaf02238;
+      case 0x22d4:return 0xaf0223c;
+      case 0x605c:case 0x3000:case 0xa000:case 0x2000:
+      case 0x20bc:case kDispccRegMdssAhbCmd:case kDispccRegMdssAhbCfg:return a;
+    }
+  }
+  if(a>=0x100000u && a<0x2f0000u){
+    switch(a-0x100000u){
+      case 0x10004:case 0x10054:case 0x10058:case 0x1005c:c1Seen|=16;return a-0x1000;
+      case 0x8c010:return 0x18c02c;
+      case 0x5000c:return 0x150000;
+      case 0xb9020:return 0x14a008;
+    }
+  }
+  std::fprintf(stderr,"unexpected C1 register 0x%x\n",a);
+  assert(false);return a;
+}
+static MmioBus c1Bus(){
+  return {&dev, [](void *c,uint32_t a){return probeMockRead(c,c1Address(a));},
+          [](void *c,uint32_t a,uint32_t v){probeMockWrite(c,c1Address(a),v);},
+          probeMockDelay,&kDpPortC1};
+}
+"""
+src = src.replace("static MockProbeDevice dev;", "static MockProbeDevice dev;"+c1_model,1)
+src = src.replace("auto bus = kbus.asBus();","auto bus = scenario ? (index==1 ? c1Bus() : probeMockBus(dev)) : kbus.asBus();")
 src = src.replace("trainer.run(res.dpcd, lres)", "scenario>=2 ? (lres.trainedLanes=4,lres.trainedRateKbps=lcfg.desiredRateKbps,GaokunDp::DpLinkError::Ok) : trainer.run(res.dpcd, lres)")
 # R5 split pixel-clock start from stream.program and enabled PIXEL0 before any
 # P0 access. For the synthetic success scenarios bypass both hardware pieces;
@@ -151,7 +186,7 @@ struct Window {
  unsigned read(unsigned off)const{return data[off/4];}
  bool open(unsigned,unsigned,bool){return true;}
 };
-constexpr unsigned cmd=4,sts=8,fatal=4,kGccSpan=0,kGccBcrPhy[]={0x300},kGccBcrCom[]={0x304};
+constexpr unsigned cmd=4,sts=8,fatal=4,kGccSpan=0,kGccBcrPhy[]={0x300,0x308},kGccBcrCom[]={0x304,0x30c};
 constexpr unsigned portsc(unsigned n){return 0x100+16*n;}
 bool usbHost(const Window&){return true;}
 bool qmpMap(Window&,unsigned,bool){return true;}
@@ -165,7 +200,7 @@ static int prepareExternalUsbCImpl(unsigned,Window &w,char*,size_t){++w.calls;re
 cases = r"""
 static int liveMode = 0;
 static void sleepHook(unsigned ms){
- if(scenario==7 && gDpLane==kLaneVideo){
+ if(scenario==7 && gDpPorts[0].lane==kLaneVideo){
    if(ms!=250) return;
    ++polls;
    if(liveMode==1 && polls==1) { assert(dpRequest(0)==0); } // live cancel while HPD high
@@ -179,7 +214,7 @@ static void sleepHook(unsigned ms){
    }
    return;
  }
- if(scenario==8 && gDpLane==kLaneVideo){
+ if(scenario==8 && gDpPorts[0].lane==kLaneVideo){
    if(gDpPhase==9 && ms==1 && ++polls==1){
      if(bootProfile){
        // Simulate Cover's one publication attempt after the DP worker
@@ -189,13 +224,13 @@ static void sleepHook(unsigned ms){
        assert(!gaokun_ext_usb_try_claim(0,1));
        Window usb;
        assert(prepareExternalUsbC(0,usb,nullptr,0)==-6 && !usb.calls);
-       assert(gDpLane==kLaneVideo);
+       assert(gDpPorts[0].lane==kLaneVideo);
      }
      assert(dpRequest(0)==0);
    }
    return;
  }
- if(ms!=250 || gDpLane!=kLaneVideo) return;
+ if(ms!=250 || gDpPorts[0].lane!=kLaneVideo) return;
  assert(++polls<=6);
  char buf[4096]={};
  sysctlDpProbe(nullptr,nullptr,0,buf);
@@ -221,6 +256,54 @@ int main(int argc,char**){
  char buf[4096]={};
  auto report=[&](){sysctlDpProbe(nullptr,nullptr,0,buf);return buf;};
  assert(strstr(report(),"idle"));
+ if(scenario==21 || scenario==22){
+   const unsigned cc=scenario-21, pin=cc?9u:3u;
+   assert(gaokun_ext_usb_try_claim(0,kGaokunExtUsbCover));
+   assert(dpBeginUsb(0));dpEndUsbPrepare(0,0);
+   auto sample=[&](){gaokun_dp_ec_update(1,cc,2,pin,1,0);};
+   sample(); sample(); assert(dpIndexNow()==1 && !attempts);
+   gaokun_dp_ec_update(0,0,1,0,0,0);
+   sample(); assert(attempts==1 && dpMode(gDpLatest)==1 && dpUsbCommitted(0));
+   const auto token=gDpLatest;
+   gaokun_dp_ec_update(0,cc,2,pin,1,0);
+   assert(token==gDpLatest);
+   KernelDpBus map{};map.port=&kDpPortC1;assert(map.openAll());
+   assert(map.resolve(0xae98000) && map.resolve(0xae99000) && map.resolve(0x8903000));
+   assert(!map.resolve(0xae90000) && !map.resolve(0x88eb000));map.closeAll();
+   dpProbeThread(nullptr,0);
+   assert(c1Seen==31 && gDpAuxPassed==token && !gDpThreadStarted);
+   assert(strstr(report(),"edid=ok") && strstr(buf,"ok_restored"));
+   assert(dpUsbCommitted(0) && gaokun_ext_usb_owner(0)==kGaokunExtUsbCover);
+   assert(dpRequest(10)==0 && attempts==2);
+   gaokun_dp_ec_update(1,0,0,0,0,0);
+   dpProbeThread(nullptr,0);
+   assert(!gDpThreadStarted && dpIndexNow()==1 && dpUsbCommitted(0));
+   for(int i=0;i<3;++i)gaokun_dp_ec_update(0,cc,2,pin,1,0);
+   assert(dpIndexNow()==0 && dpMode(gDpLatest)==10 && gDpLatest!=token);
+   assert(dpRequest(10)==EINVAL);
+   printf("C1 orientation %u AUX EDID, C0 isolation, reselect PASS\n",cc);
+   return 0;
+ }
+ if(scenario==23){
+   assert(gaokun_ext_usb_try_claim(1,kGaokunExtUsbCover));
+   assert(dpBeginUsb(1)); dpEndUsbPrepare(0,1);
+   for(int i=0;i<3;++i)gaokun_dp_ec_update(1,1,2,9,1,0);
+   assert(!attempts && dpMode(gDpLatest)==1 && dpUsbCommitted(1));
+   Window w; unsigned regs[1024]={};w.data=regs;
+   regs[cmd/4]=1;regs[portsc(1)/4]=0x200;regs[portsc(2)/4]=0x2a0;
+   pcs[0]=1; pcs[4]=2; pcs[0x1444/4]=3;
+   unsigned last=1;
+   auto tick=[&](unsigned p){dpWatchUsb(&w,dpUsbIdle,dpUsbTransition,last,p);};
+   tick(0);tick(0);assert(dpUsbCommitted(1) && !gDpParks);
+   tick(1);tick(1);assert(gDpPorts[1].parked && !gDpPorts[0].parked && attempts==1);
+   gaokun_dp_ec_update(1,0,0,0,0,0);dpProbeThread(nullptr,0);
+   tick(1);tick(1);assert(dpUsbCommitted(1) && !gDpPorts[1].parked);
+   gDp1Presented=1;
+   for(int i=0;i<3;++i)gaokun_dp_ec_update(1,0,2,3,1,0);
+   assert(dpMode(gDpLatest)==10 && dpIndexNow()==1);
+   puts("C1 late attach: per-port park, detach, resume and rearm PASS");
+   return 0;
+ }
  if(scenario==20){
    auto stable=[](){for(int i=0;i<3;++i) gaokun_dp_ec_update(0,0,2,3,1,0);};
    assert(dpBeginUsb()); stable();
@@ -232,7 +315,7 @@ int main(int argc,char**){
    assert(gaokun_ext_usb_release(0,1));
    assert(gaokun_ext_usb_try_claim(0,kGaokunExtUsbCover));
    assert(gaokun_dp_usb_aborted(0,1));
-   gDpLane=kLaneFault; stable();
+   gDpPorts[0].lane=kLaneFault; stable();
    assert(!gDpBootRoute && !gDpSwitchEnabled && !attempts);
    puts("late QHD ignores preparing, unowned, storage-owned and fault lanes PASS");
    return 0;
@@ -263,7 +346,7 @@ int main(int argc,char**){
    regs[portsc(1)/4]=0x200;
    for(unsigned ps:{0x203u,0x2c0u,0x2e0u,0x210u,0xffffffffu}){
      regs[portsc(2)/4]=ps;tick();tick();sample();
-     assert(dpUsbCommitted() && !gDpParked && !attempts && !gDpParks);
+     assert(dpUsbCommitted() && !gDpPorts[0].parked && !attempts && !gDpParks);
    }
    regs[portsc(2)/4]=0x2a0;
    regs[portsc(1)/4]=0x203;
@@ -271,16 +354,16 @@ int main(int argc,char**){
    regs[portsc(1)/4]=0x200;
    tick();assert(dpUsbCommitted() && !attempts);
    tick();sample();tick();
-   assert(gDpParked && gDpParks==1 && gDpThreadStarted && attempts==1);
-   assert(dpMode(gDpLatest)==10 && gDpLane==kLaneIdle);
+   assert(gDpPorts[0].parked && gDpParks==1 && gDpThreadStarted && attempts==1);
+   assert(dpMode(gDpLatest)==10 && gDpPorts[0].lane==kLaneIdle);
    assert(!pcs[0x1444/4] && pcs[0x1400/4]==1);
    // Detach before the worker runs. Drop the stale request, resume USB.
    gaokun_dp_ec_update(0,0,0,0,0,0);dpProbeThread(nullptr,0);
    tick();tick();
-   assert(dpUsbCommitted() && !gDpParked && !gDpThreadStarted && gDpResumes==1);
+   assert(dpUsbCommitted() && !gDpPorts[0].parked && !gDpThreadStarted && gDpResumes==1);
    sample();sample();sample();tick();
    assert(dpRequest(0)==0);sample();tick();tick();
-   assert(dpUsbCommitted() && !gDpParked && gDpParks==1 && attempts==1);
+   assert(dpUsbCommitted() && !gDpPorts[0].parked && gDpParks==1 && attempts==1);
    puts("late QHD auto-arm waits for both USB companions, resumes and cancels PASS");
    return 0;
  }
@@ -357,7 +440,7 @@ int main(int argc,char**){
    assert(dpRequest(8)==EINVAL && dpRequest(9)==EINVAL);
    // mode 3 (DPU path) is requestable when boot arg >=3 without a reboot.
    event();
-   assert(!gDpThreadStarted && gDpLane==kLaneIdle);
+   assert(!gDpThreadStarted && gDpPorts[0].lane==kLaneIdle);
    assert(dpRequest(3)==0 && gDpThreadStarted);
    assert(dpRequest(0)==0);
    puts("manual gate PASS");return 0;
@@ -366,13 +449,13 @@ int main(int argc,char**){
    mode=2;
    // 1) Live cancel via dpRequest(0) while HPD stays high exits immediately.
    liveMode=1; polls=0; event(); dpProbeThread(nullptr,0);
-   assert(polls==1 && gDpLane==kLaneIdle && strstr(report(),"m2_video=ended") && strstr(buf,"clean=1"));
+   assert(polls==1 && gDpPorts[0].lane==kLaneIdle && strstr(report(),"m2_video=ended") && strstr(buf,"clean=1"));
    // 2) Fast same-orientation unplug+replug between two 250ms polls exits immediately.
    liveMode=2; polls=0; event(0,2,0); event(); dpProbeThread(nullptr,0);
-   assert(polls==1 && gDpLane==kLaneIdle && strstr(report(),"m2_video=ended") && strstr(buf,"clean=1"));
+   assert(polls==1 && gDpPorts[0].lane==kLaneIdle && strstr(report(),"m2_video=ended") && strstr(buf,"clean=1"));
    // 3) Brief 2-tick HPD-low glitch with same mux/cc/pin is tolerated until cancel on tick 4.
    liveMode=3; polls=0; event(0,2,0); event(); dpProbeThread(nullptr,0);
-   assert(polls==4 && gDpLane==kLaneIdle && strstr(report(),"m2_video=ended") && strstr(buf,"clean=1"));
+   assert(polls==4 && gDpPorts[0].lane==kLaneIdle && strstr(report(),"m2_video=ended") && strstr(buf,"clean=1"));
    puts("cancel+replug PASS"); return 0;
  }
  if(scenario>=10 && scenario<=15){
@@ -393,7 +476,7 @@ int main(int argc,char**){
    // 1) Normal desktop disconnect: both stop+finish succeed -> clean=1, lane=idle, frontMap released (+1 over MMIO windows).
    gMockStopOk=true; gMockFinishOk=true; polls=0; int rel0=mapReleases;
    event(); dpProbeThread(nullptr,0);
-   assert(gDpLane==kLaneIdle && strstr(report(),"clean=1") && mapReleases==rel0+int(kKernelDpWindowCount)+1);
+   assert(gDpPorts[0].lane==kLaneIdle && strstr(report(),"clean=1") && mapReleases==rel0+int(kKernelDpWindowCount)+1);
    if(bootProfile){
      assert(polls && gaokun_ext_usb_owner(0)==(storageArg ? 0u : kGaokunExtUsbCover));
      if(storageArg) assert(gaokun_ext_usb_try_claim(0,1));
@@ -402,16 +485,16 @@ int main(int argc,char**){
    }
    // 2) FinishDisconnect fails -> clean=0, lane=fault, frontMap retained (only MMIO windows released).
    gMockStopOk=true; gMockFinishOk=false; polls=0;
-   gDpLane=kLaneIdle; event(0,2,0); event();
+   gDpPorts[0].lane=kLaneIdle; event(0,2,0); event();
    int rel1=mapReleases; dpProbeThread(nullptr,0);
-   assert(gDpLane==kLaneFault && strstr(report(),"clean=0") && mapReleases==rel1+int(kKernelDpWindowCount));
+   assert(gDpPorts[0].lane==kLaneFault && strstr(report(),"clean=0") && mapReleases==rel1+int(kKernelDpWindowCount));
    if (gMockDesktopPtr) gMockDesktopPtr->finishDisconnect();
    // 3) StopFetch fails -> clean=0, lane=fault, frontMap retained (only MMIO windows released).
    gMockStopOk=false; gMockFinishOk=true; polls=0;
    gaokun_ext_usb_release(0u, kDpWholePortOwner);
-   gDpLane=kLaneIdle; event(0,2,0); event();
+   gDpPorts[0].lane=kLaneIdle; event(0,2,0); event();
    int rel2=mapReleases; dpProbeThread(nullptr,0);
-   assert(gDpLane==kLaneFault && strstr(report(),"clean=0") && mapReleases==rel2+int(kKernelDpWindowCount));
+   assert(gDpPorts[0].lane==kLaneFault && strstr(report(),"clean=0") && mapReleases==rel2+int(kKernelDpWindowCount));
    puts("desktop disconnect fault PASS"); return 0;
  }
  mode=0;event();mode=3;
@@ -437,7 +520,7 @@ int main(int argc,char**){
  assert(gaokun_ext_usb_release(0,1));
  event(1); // storage release and a fresh physical connection
  Window usb;
- assert(prepareExternalUsbC(1,usb,nullptr,0)==0 && gDpLane==kLaneIdle);
+ assert(prepareExternalUsbC(1,usb,nullptr,0)==0 && gDpPorts[0].lane==kLaneIdle);
  assert(gaokun_ext_usb_try_claim(0,kGaokunExtUsbCover));
  assert(prepareExternalUsbC(0,usb,nullptr,0)==0 && dpUsbCommitted());
  assert(!gaokun_dp_usb_aborted(0,0) && !gaokun_dp_usb_aborted(1,1));
@@ -475,7 +558,7 @@ int main(int argc,char**){
    assert(maps==int(kKernelDpWindowCount) && strstr(report(),"xo_clock_off"));
    assert(dpuAccess==0 && !strstr(report(),"m2_link="));
  } else assert(maps==1 && strstr(report(),"iokit_map_failed"));
- assert(gDpLane==kLaneIdle);
+ assert(gDpPorts[0].lane==kLaneIdle);
  const auto pinned=gDpPublished;
  assert(pinned<3 && dpPin(gDpReports[pinned]));
  char frozen[4096]={};strcpy(frozen,gDpReports[pinned].text);
@@ -510,30 +593,30 @@ int main(int argc,char**){
    regs[portsc(1)/4]=0x200;
    event(3);tick();tick();assert(dpUsbCommitted());
    event();tick();assert(dpUsbCommitted());tick();
-   assert(gDpParked && gDpThreadStarted && !pcs[0x1444/4] && pcs[0x1400/4]==1);
+   assert(gDpPorts[0].parked && gDpThreadStarted && !pcs[0x1444/4] && pcs[0x1400/4]==1);
    polls=0;
    dpProbeThread(nullptr,0);
-   assert(polls==6 && !gDpThreadStarted && gDpLane==kLaneIdle);
+   assert(polls==6 && !gDpThreadStarted && gDpPorts[0].lane==kLaneIdle);
    event(1,1);tick();tick();
-   assert(switches==1 && last==3 && dpUsbCommitted() && !gDpParked);
+   assert(switches==1 && last==3 && dpUsbCommitted() && !gDpPorts[0].parked);
    pcs[0x1444/4]=3;pcs[0x1400/4]=0;
-   event();tick();tick();assert(gDpParked && gDpThreadStarted);
+   event();tick();tick();assert(gDpPorts[0].parked && gDpThreadStarted);
    event(0,3,0);dpProbeThread(nullptr,0);
-   tick();tick();assert(switches==2 && dpUsbCommitted() && !gDpParked);
+   tick();tick();assert(switches==2 && dpUsbCommitted() && !gDpPorts[0].parked);
    pcs[0x1444/4]=3;pcs[0x1400/4]=0;
-   event();tick();tick();assert(gDpParked && gDpThreadStarted);
+   event();tick();tick();assert(gDpPorts[0].parked && gDpThreadStarted);
    event(1,1);dpProbeThread(nullptr,0);
    restartOk=false;tick();tick();tick();tick();
-   assert(switches==3 && gDpLane==kLaneFault);
+   assert(switches==3 && gDpPorts[0].lane==kLaneFault);
    sysctlDpSwitch(nullptr,nullptr,0,buf);
    assert(strstr(buf,"lane=fault") && strstr(buf,"parks=3 resumes=2 errors=1"));
 
  } else {
    event();assert(!gDpThreadStarted); // no retry loop
  }
- if(gDpLane==kLaneIdle){
+ if(gDpPorts[0].lane==kLaneIdle){
    event(1); Window usb;usb.rc=-12;
-   assert(prepareExternalUsbC(0,usb,nullptr,0)==-12 && gDpLane==kLaneFault);
+   assert(prepareExternalUsbC(0,usb,nullptr,0)==-12 && gDpPorts[0].lane==kLaneFault);
    event();assert(!gDpThreadStarted);
  }
  KernelDpBus b{};b.virtBase[0]=0x1000;assert(!b.resolve(0xfffffffcu));
@@ -558,7 +641,7 @@ with tempfile.TemporaryDirectory() as t:
                     "adapter.cpp", "-o", "adapter.exe"], cwd=t, check=True)
     subprocess.run([str(path/'adapter.exe')],cwd=t,check=True)
     subprocess.run([str(path/"adapter.exe"),"zero-clocks"],cwd=t,check=True)
-    for scenario in range(1,21):
+    for scenario in range(1,24):
         subprocess.run([str(path/"adapter.exe")]+["mock"]*(scenario+1),cwd=t,check=True,timeout=10)
     for f in path.glob('*.su'):
         for line in f.read_text().splitlines():

@@ -58,6 +58,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include "GaokunDpRegs.h"
+#include "GaokunDpPort.h"
 
 namespace GaokunDp {
 
@@ -79,6 +80,8 @@ struct MmioBus {
     uint32_t (*read32)(void *ctx, uint32_t address);
     void (*write32)(void *ctx, uint32_t address, uint32_t value);
     void (*delayUs)(void *ctx, uint32_t microseconds);
+    // The port map has static lifetime and is pinned for each probe/session.
+    const DpPortMap *port = &kDpPortC0;
 };
 
 // --------------------------------------------------------------------------
@@ -732,10 +735,10 @@ private:
     // DpAux register constants are block-relative offsets; every MMIO access
     // must carry the absolute physical address so a kernel adapter can map
     // windows and dispatch unambiguously.
-    uint32_t ahbRead(uint32_t off) const { return read32(kDp0AhbBase + off); }
-    void ahbWrite(uint32_t off, uint32_t v) const { write32(kDp0AhbBase + off, v); }
-    uint32_t auxRead(uint32_t off) const { return read32(kDp0AuxBase + off); }
-    void auxWrite(uint32_t off, uint32_t v) const { write32(kDp0AuxBase + off, v); }
+    uint32_t ahbRead(uint32_t off) const { return read32(bus_.port->dpAhbBase + off); }
+    void ahbWrite(uint32_t off, uint32_t v) const { write32(bus_.port->dpAhbBase + off, v); }
+    uint32_t auxRead(uint32_t off) const { return read32(bus_.port->dpAuxBase + off); }
+    void auxWrite(uint32_t off, uint32_t v) const { write32(bus_.port->dpAuxBase + off, v); }
 
     DpAuxStatus clearPhyAuxInterrupts() {
         if (auxRead(kDpAuxRegPhyIntStatus) == kMmioReadInvalid) {

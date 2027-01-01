@@ -493,7 +493,9 @@ bool DpLinkClocks::enable(uint32_t rateKbps) {
     if (!validRate(rateKbps)) return false;
     const uint32_t cmd = port_.dispccLinkCmdRcg;
     GK_DP_STEP(616, "link-rcg");
-    if (!updateRcg(cmd, cmd + 4u, 0x101u)) {
+    // SC8280XP disp_cc_parent_map_0: DP0 link=1, DP1 link=2.
+    const uint32_t linkSource=port_.port==1u ? 2u : 1u;
+    if (!updateRcg(cmd, cmd + 4u, (linkSource << 8) | 1u)) {
         lastStep_ = 401;
         return false;
     }

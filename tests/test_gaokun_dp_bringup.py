@@ -1139,7 +1139,8 @@ public:
     uint32_t read32(uint32_t a) {
         // Model two self-clearing DPU statuses used by the driver waits:
         // CTL_FLUSH bits clear once consumed; INTF0 FRAME_COUNT advances.
-        if (a == kDpDpuIntf0Base + 0x0acu) return ++intf0Frames;
+        if (a == kDpDpuIntf0Base + 0x0acu || a == kDpPortC1.dpuIntfBase + 0x0acu)
+            return ++intf0Frames;
         if (a==kDpDpuCtl2Base+0x030u && regs[a] && resetWorks) {
             stuck=false; regs[a]=0; regs[kDpDpuCtl2Base+kCtlFlush]=0;
         }
@@ -1524,6 +1525,22 @@ static void testDpu() {
     CHECK_EQ((int)d1440.stop(), (int)DpDpuError::Ok);
     CHECK_EQ(r1440.regs[kDpDpuLm3Base + kLmOutSize], 0u);
 
+    // Rebind a stopped persistent pipe to DP1 without touching INTF0.
+    const auto intf4=kDpPortC1.dpuIntfBase;
+    r1440.regs[kDpDpuIntf0Base+kIntfTimingEngineEn]=0xbadc0deu;
+    CHECK(d1440.selectPort(kDpPortC1));
+    CHECK_EQ((int)d1440.startSolid(m1440,0xff00cc44u,&res1440),(int)DpDpuError::Ok);
+    CHECK(!d1440.selectPort(kDpPortC0));
+    CHECK_EQ(r1440.regs[kDpDpuCtl2Base+kCtlIntfActive],16u);
+    CHECK_EQ(r1440.regs[kDpDpuCtl2Base+kCtlIntfMaster],16u);
+    CHECK_EQ(r1440.regs[kDpDpuCtl2Base+kCtlIntfFlush],16u);
+    CHECK_EQ(r1440.regs[intf4+kIntfTimingEngineEn],1u);
+    CHECK_EQ(r1440.regs[intf4+kIntfHsyncCtl],(2720u<<16)|32u);
+    CHECK_EQ((int)d1440.stop(),(int)DpDpuError::Ok);
+    CHECK_EQ(r1440.regs[intf4+kIntfTimingEngineEn],0u);
+    CHECK_EQ(r1440.regs[kDpDpuIntf0Base+kIntfTimingEngineEn],0xbadc0deu);
+    CHECK(d1440.selectPort(kDpPortC0));
+
     // Target already armed -> fail closed.
     MockRegs r3; seedDsiState(r3);
     r3.regs[kDpDpuCtl2Base + kCtlIntfActive] = 1u;
@@ -1860,7 +1877,13 @@ static void testMainlinkHw() {
     CHECK_EQ(hw3.regs[0x08903000u + 0x221cu], 0x4cu);
     CHECK_EQ(hw3.regs[0x08903000u + 0x2270u], 0x02u);
     CHECK_EQ(hw3.regs[kDpPortC1.dpLinkBase + kDpLinkConfigurationCtrl], 0x4157u);
-    CHECK_EQ(hw3.regs[0x0af00000u + kDpPortC1.dispccLinkCmdRcg + 4u], 0x101u);
+    CHECK_EQ(hw3.regs[0x0af00000u + kDpPortC1.dispccLinkCmdRcg + 4u], 0x201u);
+    DpStream st1(bus3,kDpPortC1,link3.ctrl());
+    DpStreamResult sr1{};
+    CHECK(st1.startPixelClock(dpMode1080p60(),kDpRateHbr2Kbps,&sr1));
+    CHECK_EQ(hw3.regs[0x0af00000u + kDpPortC1.dispccPixel0CmdRcg + 4u] & 0x700u, 0x400u);
+    CHECK(!hw3.regs.count(0x0af00000u+kDpPortC0.dispccLinkCmdRcg+4u));
+    CHECK(!hw3.regs.count(0x0af00000u+kDpPortC0.dispccPixel0CmdRcg+4u));
     CHECK_EQ(hw3.regs[0x0af00000u + kDpPortC1.dispccLinkCbcr] & 1u, 1u);
     CHECK_EQ(hw3.regs[0x0af00000u + kDpPortC1.dispccLinkIntfCbcr] & 1u, 1u);
 }
@@ -3365,7 +3388,7 @@ def audit() -> list[str]:
                 problems.append(f"{name}: {why}: {m.group(0)!r}")
     # Guard against accidental editing of the internal DSI paths.
     dpu = (NATIVE / "GaokunDpDpu.cpp").read_text(encoding="utf-8")
-    for need in ("kDpDpuCtl2Base", "kDpDpuVig2Base", "kDpDpuLm2Base", "kDpDpuIntf0Base",
+    for need in ("kDpDpuCtl2Base", "kDpDpuVig2Base", "kDpDpuLm2Base", "bus_.port->dpuIntfBase", "bus_.port->dpuIntfIndex",
                  "kDpDpuCtl0Base", "kDpDpuIntf1Base", "kDpDpuIntf2Base",
                  "dpCaptureDsiGuard", "kCtlFetchVig2", "kCtlFlushOneLmIntf"):
         if need not in dpu:

@@ -1340,7 +1340,7 @@ static void publishExternalUsbC() {
         if(rrc!=0) {
             pos+=size_t(snprintf(summary+pos,sizeof(summary)-pos,"%s=smmu(%d) ",pt.name,rrc));
 #if GK3_MAIN
-            if(idx==0u && ssReady && gaokun_dp_usb_aborted && clkView.clocked(pt,cmask) && extPortIdle(&rw))
+            if(ssReady && gaokun_dp_usb_aborted && clkView.clocked(pt,cmask) && extPortIdle(&rw))
                 (void)gaokun_dp_usb_aborted(idx,1u);
 #endif
             releaseClaim();
@@ -1409,7 +1409,7 @@ static void publishExternalUsbC() {
                 if(nubAttached)nub->detach(IOService::getPlatform());
                 OSSafeReleaseNULL(nub);
 #if GK3_MAIN
-                if(idx==0u && ssReady && gaokun_dp_usb_aborted && clkView.clocked(pt,cmask) && extPortIdle(&rw))
+                if(ssReady && gaokun_dp_usb_aborted && clkView.clocked(pt,cmask) && extPortIdle(&rw))
                     (void)gaokun_dp_usb_aborted(idx,1u);
 #endif
                 releaseClaim();

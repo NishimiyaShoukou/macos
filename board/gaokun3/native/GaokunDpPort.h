@@ -4,9 +4,8 @@
 // C0 = mdss0_dp0 + usb_0_qmpphy + DPU INTF0 + SBU GPIO164 + external USB owner 0
 // C1 = mdss0_dp1 + usb_1_qmpphy + DPU INTF4 + SBU GPIO47  + external USB owner 1
 //
-// Only C0 is exercised by the M1 AUX probe and the first host-test target.
-// C1 entries are provided so ownership/SBU/link-clock code is port-generic
-// instead of hard-coding C0, and are marked TODO(verify) on hardware.
+// The single external display pipeline selects its controller by the EC
+// connector index. Never derive the second controller by a uniform offset.
 //
 // Sources (mainline v6.12 / gaokun3 fork fc0dc32e):
 //   arch/arm64/boot/dts/qcom/sc8280xp.dtsi:

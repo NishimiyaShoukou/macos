@@ -120,14 +120,14 @@ struct Exec : DpProbeResources {
         res.ahbCmd = reqRead(kDispcc0Base + kDispccRegMdssAhbCmd);
         res.ahbCfg = reqRead(kDispcc0Base + kDispccRegMdssAhbCfg);
         res.coreBcr = reqRead(kDispcc0Base + kDispccRegMdssCoreBcr);
-        res.usb30Gdscr = reqRead(kGccBase + kGccRegUsb30PrimGdscr);
+        res.usb30Gdscr = reqRead(kGccBase + bus.port->gccUsb30Gdsc);
         // Optional diagnostics: read but never fail the probe if unmapped.
         const uint32_t int2 = rd(kDispcc0Base + kDispccRegMdssInt2Gdscr);
         res.mdssInt2Gdscr = badRead(int2) ? 0u : int2;
 
         // Save original TLMM state before any write; if unreadable abort.
-        res.sbuCtlBefore = reqRead(tlmmGpioCtlAddr(kTlmmGpioSbuC0));
-        res.sbuIoBefore = reqRead(tlmmGpioIoAddr(kTlmmGpioSbuC0));
+        res.sbuCtlBefore = reqRead(tlmmGpioCtlAddr(bus.port->sbuGpio));
+        res.sbuIoBefore = reqRead(tlmmGpioIoAddr(bus.port->sbuGpio));
         if (!ok) return fail(DpProbeStatus::FailedPreflight, "mmio_read_invalid");
         res.sbuSaved = true;
 
@@ -187,17 +187,17 @@ struct Exec : DpProbeResources {
 
     DpProbeStatus acquireClocks() {
         // DISPCC0 DP0 AUX branch: the only DP0 clock M1 needs to newly enable.
-        res.auxCbcrBefore = rd(kDispcc0Base + kDispccRegDptx0AuxCbcr);
-        res.auxCmdBefore = rd(kDispcc0Base + kDispccRegDptx0AuxCmd);
-        res.auxCfgBefore = rd(kDispcc0Base + kDispccRegDptx0AuxCfg);
+        res.auxCbcrBefore = rd(kDispcc0Base + bus.port->dispccAuxCbcr);
+        res.auxCmdBefore = rd(kDispcc0Base + bus.port->dispccAuxCmdRcg);
+        res.auxCfgBefore = rd(kDispcc0Base + bus.port->dispccAuxCfgRcg);
         if (badRead(res.auxCbcrBefore) || badRead(res.auxCmdBefore) || badRead(res.auxCfgBefore))
             return fail(DpProbeStatus::FailedClock, "aux_clock_read_invalid");
         uint32_t after = res.auxCbcrBefore;
         if ((res.auxCbcrBefore & kCbcrClockEnable) == 0u) {
-            wr(kDispcc0Base + kDispccRegDptx0AuxCbcr, res.auxCbcrBefore | kCbcrClockEnable);
+            wr(kDispcc0Base + bus.port->dispccAuxCbcr, res.auxCbcrBefore | kCbcrClockEnable);
             auxClockAcquired = true;
             res.auxClockAcquired = true;
-            if (!waitCbcrRunning(kDispcc0Base + kDispccRegDptx0AuxCbcr, after)) {
+            if (!waitCbcrRunning(kDispcc0Base + bus.port->dispccAuxCbcr, after)) {
                 res.auxCbcrAfter = after;
                 return fail(DpProbeStatus::FailedClock,
                             ((after == kMmioReadInvalid) ? "aux_clock_read_invalid"
@@ -206,14 +206,14 @@ struct Exec : DpProbeResources {
         } else if (cbcrRunning(res.auxCbcrBefore)) {
             res.auxClockAlreadyOn = true;
         } else {
-            if (!waitCbcrRunning(kDispcc0Base + kDispccRegDptx0AuxCbcr, after)) {
+            if (!waitCbcrRunning(kDispcc0Base + bus.port->dispccAuxCbcr, after)) {
                 res.auxCbcrAfter = after;
                 return fail(DpProbeStatus::FailedClock, "aux_clock_stuck");
             }
         }
-        res.auxCbcrAfter = rd(kDispcc0Base + kDispccRegDptx0AuxCbcr);
-        res.auxCmdAfter = rd(kDispcc0Base + kDispccRegDptx0AuxCmd);
-        res.auxCfgAfter = rd(kDispcc0Base + kDispccRegDptx0AuxCfg);
+        res.auxCbcrAfter = rd(kDispcc0Base + bus.port->dispccAuxCbcr);
+        res.auxCmdAfter = rd(kDispcc0Base + bus.port->dispccAuxCmdRcg);
+        res.auxCfgAfter = rd(kDispcc0Base + bus.port->dispccAuxCfgRcg);
         if (badRead(res.auxCbcrAfter) || !cbcrRunning(res.auxCbcrAfter))
             return fail(DpProbeStatus::FailedClock, "aux_clock_not_running");
         // Root-off is recorded above via auxCmdAfter; we do not force the
@@ -222,10 +222,10 @@ struct Exec : DpProbeResources {
 
         // GCC QMP0 branches: aux, ref, com_aux, pipe. Order follows existing
         // GaokunCoverPhy::ClockVotes and Linux clk_bulk_enable order.
-        res.gccAuxCbcrBefore = rd(kGccBase + kGccRegUsb3PrimPhyAuxCbcr);
-        res.gccRefCbcrBefore = rd(kGccBase + kGccRegUsb4EudClkrefCbcr);
-        res.gccComAuxCbcrBefore = rd(kGccBase + kGccRegUsb3PrimPhyComAuxCbcr);
-        res.gccPipeCbcrBefore = rd(kGccBase + kGccRegUsb3PrimPhyPipeCbcr);
+        res.gccAuxCbcrBefore = rd(kGccBase + bus.port->gccAuxCbcr);
+        res.gccRefCbcrBefore = rd(kGccBase + bus.port->gccRefCbcr);
+        res.gccComAuxCbcrBefore = rd(kGccBase + bus.port->gccComAuxCbcr);
+        res.gccPipeCbcrBefore = rd(kGccBase + bus.port->gccPipeCbcr);
         if (badRead(res.gccAuxCbcrBefore) || badRead(res.gccRefCbcrBefore) ||
             badRead(res.gccComAuxCbcrBefore) || badRead(res.gccPipeCbcrBefore))
             return fail(DpProbeStatus::FailedClock, "gcc_clock_read_invalid");
@@ -259,25 +259,25 @@ struct Exec : DpProbeResources {
         };
 
         const bool auxOk = acquireBranch(
-            kGccBase + kGccRegUsb3PrimPhyAuxCbcr,
+            kGccBase + bus.port->gccAuxCbcr,
             res.gccAuxCbcrBefore, res.gccAuxCbcrAfter,
             gccAuxAcquired, false, "gcc_aux_clock_stuck");
         res.gccAuxAcquired = gccAuxAcquired;
         if (!auxOk) return DpProbeStatus::FailedClock;
         const bool refOk = acquireBranch(
-            kGccBase + kGccRegUsb4EudClkrefCbcr,
+            kGccBase + bus.port->gccRefCbcr,
             res.gccRefCbcrBefore, res.gccRefCbcrAfter,
             gccRefAcquired, false, "gcc_ref_clock_stuck");
         res.gccRefAcquired = gccRefAcquired;
         if (!refOk) return DpProbeStatus::FailedClock;
         const bool comOk = acquireBranch(
-            kGccBase + kGccRegUsb3PrimPhyComAuxCbcr,
+            kGccBase + bus.port->gccComAuxCbcr,
             res.gccComAuxCbcrBefore, res.gccComAuxCbcrAfter,
             gccComAcquired, false, "gcc_com_aux_clock_stuck");
         res.gccComAuxAcquired = gccComAcquired;
         if (!comOk) return DpProbeStatus::FailedClock;
         const bool pipeOk = acquireBranch(
-            kGccBase + kGccRegUsb3PrimPhyPipeCbcr,
+            kGccBase + bus.port->gccPipeCbcr,
             res.gccPipeCbcrBefore, res.gccPipeCbcrAfter,
             gccPipeAcquired, true, "gcc_pipe_clock_stuck");
         res.gccPipeAcquired = gccPipeAcquired;
@@ -289,26 +289,26 @@ struct Exec : DpProbeResources {
     // [DPCAT] dp_catalog_ctrl_reset(): DP_SW_RESET bit0, 1 ms, clear.
     // [DPCAT] dp_catalog_ctrl_phy_reset(): PHY_CTRL bits RESET|RESET_PLL, 1 ms, 0.
     DpProbeStatus resetDpController() {
-        res.dpSwResetBefore = rd(kDp0AhbBase + kDpAhbRegSwReset);
-        res.dpPhyCtrlBefore = rd(kDp0AhbBase + kDpAhbRegPhyCtrl);
+        res.dpSwResetBefore = rd(bus.port->dpAhbBase + kDpAhbRegSwReset);
+        res.dpPhyCtrlBefore = rd(bus.port->dpAhbBase + kDpAhbRegPhyCtrl);
         if (badRead(res.dpSwResetBefore) || badRead(res.dpPhyCtrlBefore))
             return fail(DpProbeStatus::FailedDpReset, "dp_reset_read_invalid");
         dpTouched = true;
-        wr(kDp0AhbBase + kDpAhbRegSwReset, res.dpSwResetBefore | kDpAhbSwResetDp);
+        wr(bus.port->dpAhbBase + kDpAhbRegSwReset, res.dpSwResetBefore | kDpAhbSwResetDp);
         delay(kDpSwResetUs);
-        wr(kDp0AhbBase + kDpAhbRegSwReset, res.dpSwResetBefore & ~kDpAhbSwResetDp);
+        wr(bus.port->dpAhbBase + kDpAhbRegSwReset, res.dpSwResetBefore & ~kDpAhbSwResetDp);
         delay(100u);
-        const uint32_t swAfter = rd(kDp0AhbBase + kDpAhbRegSwReset);
+        const uint32_t swAfter = rd(bus.port->dpAhbBase + kDpAhbRegSwReset);
         if (badRead(swAfter) || (swAfter & kDpAhbSwResetDp) != 0u) {
             res.dpSwResetAfter = swAfter;
             return fail(DpProbeStatus::FailedDpReset, "dp_sw_reset_stuck");
         }
         const uint32_t phyBits = kDpAhbPhyResetPll | kDpAhbPhyReset;
-        wr(kDp0AhbBase + kDpAhbRegPhyCtrl, res.dpPhyCtrlBefore | phyBits);
+        wr(bus.port->dpAhbBase + kDpAhbRegPhyCtrl, res.dpPhyCtrlBefore | phyBits);
         delay(kDpPhyResetUs);
-        wr(kDp0AhbBase + kDpAhbRegPhyCtrl, res.dpPhyCtrlBefore & ~phyBits);
+        wr(bus.port->dpAhbBase + kDpAhbRegPhyCtrl, res.dpPhyCtrlBefore & ~phyBits);
         delay(100u);
-        const uint32_t phyAfter = rd(kDp0AhbBase + kDpAhbRegPhyCtrl);
+        const uint32_t phyAfter = rd(bus.port->dpAhbBase + kDpAhbRegPhyCtrl);
         if (badRead(phyAfter) || (phyAfter & phyBits) != 0u) {
             res.dpSwResetAfter = swAfter;
             res.dpPhyCtrlAfter = phyAfter;
@@ -317,28 +317,28 @@ struct Exec : DpProbeResources {
         res.dpSwResetAfter = swAfter;
         res.dpPhyCtrlAfter = phyAfter;
         res.dpResetsDone = true;
-        const uint32_t hw = rd(kDp0AhbBase + kDpAhbRegHwVersion);
+        const uint32_t hw = rd(bus.port->dpAhbBase + kDpAhbRegHwVersion);
         res.dpHwVersion = badRead(hw) ? 0u : hw;
         return DpProbeStatus::Ok;
     }
 
     // ---------------- QMP BCR pulse ----------------
     DpProbeStatus pulseQmpResets() {
-        res.bcrPhyBefore = rd(kGccBase + kGccRegUsb3PhyPrimBcr);
-        res.bcrComBefore = rd(kGccBase + kGccRegUsb4DpPhyPrimBcr);
+        res.bcrPhyBefore = rd(kGccBase + bus.port->gccPhyBcr);
+        res.bcrComBefore = rd(kGccBase + bus.port->gccComBcr);
         if (badRead(res.bcrPhyBefore) || badRead(res.bcrComBefore))
             return fail(DpProbeStatus::FailedQmpInit, "qmp_bcr_read_invalid");
         bcrTouched = true;
         // [QMP] qmp_combo_com_init(): assert both resets, deassert both;
         // existing qmpResetBcr() uses the same pulse and 20 us spacing.
-        wr(kGccBase + kGccRegUsb3PhyPrimBcr, res.bcrPhyBefore | 1u);
-        wr(kGccBase + kGccRegUsb4DpPhyPrimBcr, res.bcrComBefore | 1u);
+        wr(kGccBase + bus.port->gccPhyBcr, res.bcrPhyBefore | 1u);
+        wr(kGccBase + bus.port->gccComBcr, res.bcrComBefore | 1u);
         delay(kQmpResetPulseUs);
-        wr(kGccBase + kGccRegUsb3PhyPrimBcr, res.bcrPhyBefore & ~1u);
-        wr(kGccBase + kGccRegUsb4DpPhyPrimBcr, res.bcrComBefore & ~1u);
+        wr(kGccBase + bus.port->gccPhyBcr, res.bcrPhyBefore & ~1u);
+        wr(kGccBase + bus.port->gccComBcr, res.bcrComBefore & ~1u);
         delay(kQmpResetPulseUs);
-        res.bcrPhyAfter = rd(kGccBase + kGccRegUsb3PhyPrimBcr);
-        res.bcrComAfter = rd(kGccBase + kGccRegUsb4DpPhyPrimBcr);
+        res.bcrPhyAfter = rd(kGccBase + bus.port->gccPhyBcr);
+        res.bcrComAfter = rd(kGccBase + bus.port->gccComBcr);
         if (badRead(res.bcrPhyAfter) || badRead(res.bcrComAfter) ||
             (res.bcrPhyAfter & 1u) != 0u || (res.bcrComAfter & 1u) != 0u)
             return fail(DpProbeStatus::FailedQmpInit, "qmp_bcr_stuck_asserted");
@@ -354,7 +354,7 @@ struct Exec : DpProbeResources {
     DpProbeStatus snapshotQmp() {
         bool ok = true;
         for (uint32_t i = 0; i < kQmpSnapshotCount; ++i) {
-            const uint32_t v = rd(kQmp0Base + kQmpSnapshotOffsets[i]);
+            const uint32_t v = rd(bus.port->qmpBase + kQmpSnapshotOffsets[i]);
             if (badRead(v)) { ok = false; break; }
             res.qmpSnapshot[i] = v;
         }
@@ -373,7 +373,7 @@ struct Exec : DpProbeResources {
         // are already saved in res.qmpSnapshot[] for rollback).
         uint32_t cur[kQmpSnapshotCount] = {};
         for (uint32_t i = 0; i < kQmpSnapshotCount; ++i) {
-            const uint32_t v = rd(kQmp0Base + kQmpSnapshotOffsets[i]);
+            const uint32_t v = rd(bus.port->qmpBase + kQmpSnapshotOffsets[i]);
             if (badRead(v)) {
                 return fail(DpProbeStatus::FailedQmpInit, "qmp_post_reset_read_invalid");
             }
@@ -393,29 +393,29 @@ struct Exec : DpProbeResources {
         const uint32_t wantSwi = cur[3] & ~kQmpComSwiMask;
         const uint32_t wantSwReset = cur[1] & ~kQmpComSwResetBit;
 
-        wr(kQmp0Base + kQmpComRegPowerDownCtrl, wantPowerDown);
-        wr(kQmp0Base + kQmpComRegResetOvrdCtrl, wantResetOvrdA);
-        wr(kQmp0Base + kQmpComRegTypecCtrl, wantTypec);
-        wr(kQmp0Base + kQmpComRegPhyModeCtrl, kQmpPhyModeDpOnly);
-        wr(kQmp0Base + kQmpComRegResetOvrdCtrl, wantResetOvrdB);
-        wr(kQmp0Base + kQmpComRegSwiCtrl, wantSwi);
-        wr(kQmp0Base + kQmpComRegSwReset, wantSwReset);
+        wr(bus.port->qmpBase + kQmpComRegPowerDownCtrl, wantPowerDown);
+        wr(bus.port->qmpBase + kQmpComRegResetOvrdCtrl, wantResetOvrdA);
+        wr(bus.port->qmpBase + kQmpComRegTypecCtrl, wantTypec);
+        wr(bus.port->qmpBase + kQmpComRegPhyModeCtrl, kQmpPhyModeDpOnly);
+        wr(bus.port->qmpBase + kQmpComRegResetOvrdCtrl, wantResetOvrdB);
+        wr(bus.port->qmpBase + kQmpComRegSwiCtrl, wantSwi);
+        wr(bus.port->qmpBase + kQmpComRegSwReset, wantSwReset);
 
         // Verify COM state before the DP AUX register table.
         // SC8280XP QMP 8-bit registers replicate byte 0 across all 4 bytes
         // on 32-bit MMIO reads (e.g. 0x02020202 for DP_ONLY=0x02).
-        res.qmpModeAfter = rd(kQmp0Base + kQmpComRegPhyModeCtrl);
-        res.qmpTypecAfter = rd(kQmp0Base + kQmpComRegTypecCtrl);
-        res.qmpResetOverrideAfter = rd(kQmp0Base + kQmpComRegResetOvrdCtrl);
+        res.qmpModeAfter = rd(bus.port->qmpBase + kQmpComRegPhyModeCtrl);
+        res.qmpTypecAfter = rd(bus.port->qmpBase + kQmpComRegTypecCtrl);
+        res.qmpResetOverrideAfter = rd(bus.port->qmpBase + kQmpComRegResetOvrdCtrl);
         if (badRead(res.qmpModeAfter) || badRead(res.qmpTypecAfter) ||
             badRead(res.qmpResetOverrideAfter) ||
             (res.qmpModeAfter & 0xffu) != (kQmpPhyModeDpOnly & 0xffu) ||
             (res.qmpTypecAfter & 3u) != (wantTypec & 3u) ||
             (res.qmpResetOverrideAfter & kQmpComResetAllMask) !=
                 (wantResetOvrdB & kQmpComResetAllMask) ||
-            ((rd(kQmp0Base + kQmpComRegPowerDownCtrl) & 0xffu) != (wantPowerDown & 0xffu)) ||
-            ((rd(kQmp0Base + kQmpComRegSwiCtrl) & 0xffu) != (wantSwi & 0xffu)) ||
-            ((rd(kQmp0Base + kQmpComRegSwReset) & 0xffu) != (wantSwReset & 0xffu)))
+            ((rd(bus.port->qmpBase + kQmpComRegPowerDownCtrl) & 0xffu) != (wantPowerDown & 0xffu)) ||
+            ((rd(bus.port->qmpBase + kQmpComRegSwiCtrl) & 0xffu) != (wantSwi & 0xffu)) ||
+            ((rd(bus.port->qmpBase + kQmpComRegSwReset) & 0xffu) != (wantSwReset & 0xffu)))
             return fail(DpProbeStatus::FailedQmpInit, "qmp_com_verify_failed");
 
         // [QMP] qmp_v4_dp_aux_init(): 13 exact writes (the only DP AUX analog
@@ -423,11 +423,12 @@ struct Exec : DpProbeResources {
         for (uint32_t i = 0; i < (uint32_t)(sizeof(kQmpDpAuxInitTable) /
                                               sizeof(kQmpDpAuxInitTable[0]));
              ++i) {
-            wr(kQmpDpAuxInitTable[i].address, kQmpDpAuxInitTable[i].value);
+            const auto &entry = kQmpDpAuxInitTable[i];
+            wr(bus.port->qmpBase + (entry.address - kQmp0Base), entry.value);
         }
         delay(20u);
         for (uint32_t i = 0; i < kQmpSnapshotCount; ++i) {
-            const uint32_t v = rd(kQmp0Base + kQmpSnapshotOffsets[i]);
+            const uint32_t v = rd(bus.port->qmpBase + kQmpSnapshotOffsets[i]);
             if (badRead(v)) {
                 res.qmpAfter[i] = v;
                 return fail(DpProbeStatus::FailedQmpInit, "qmp_post_read_invalid");
@@ -461,11 +462,11 @@ struct Exec : DpProbeResources {
         const uint32_t ctl = (res.sbuCtlBefore & ~kSbuGpioCtlValueMask) |
                              kSbuGpioCtlDesired;
         // Preload the output value before enabling the output driver.
-        wr(tlmmGpioIoAddr(kTlmmGpioSbuC0), io);
-        wr(tlmmGpioCtlAddr(kTlmmGpioSbuC0), ctl);
+        wr(tlmmGpioIoAddr(bus.port->sbuGpio), io);
+        wr(tlmmGpioCtlAddr(bus.port->sbuGpio), ctl);
         delay(kSbuSettleUs);
-        res.sbuCtlAfter = rd(tlmmGpioCtlAddr(kTlmmGpioSbuC0));
-        res.sbuIoAfter = rd(tlmmGpioIoAddr(kTlmmGpioSbuC0));
+        res.sbuCtlAfter = rd(tlmmGpioCtlAddr(bus.port->sbuGpio));
+        res.sbuIoAfter = rd(tlmmGpioIoAddr(bus.port->sbuGpio));
         if (badRead(res.sbuCtlAfter) || badRead(res.sbuIoAfter) ||
             (res.sbuCtlAfter & kSbuGpioCtlValueMask) != kSbuGpioCtlDesired ||
             (res.sbuIoAfter & (1u << kTlmmGpioOutBit)) !=
@@ -565,11 +566,11 @@ struct Exec : DpProbeResources {
         // 2. Restore DP controller local reset registers to their exact pre
         //    values (normal case: both zero).
         if (dpTouched) {
-            wr(kDp0AhbBase + kDpAhbRegSwReset, res.dpSwResetBefore);
-            wr(kDp0AhbBase + kDpAhbRegPhyCtrl, res.dpPhyCtrlBefore);
+            wr(bus.port->dpAhbBase + kDpAhbRegSwReset, res.dpSwResetBefore);
+            wr(bus.port->dpAhbBase + kDpAhbRegPhyCtrl, res.dpPhyCtrlBefore);
             delay(20u);
-            const uint32_t sw = rd(kDp0AhbBase + kDpAhbRegSwReset);
-            const uint32_t ph = rd(kDp0AhbBase + kDpAhbRegPhyCtrl);
+            const uint32_t sw = rd(bus.port->dpAhbBase + kDpAhbRegSwReset);
+            const uint32_t ph = rd(bus.port->dpAhbBase + kDpAhbRegPhyCtrl);
             if (sw == res.dpSwResetBefore && ph == res.dpPhyCtrlBefore)
                 res.dpRestored = true;
             else
@@ -582,11 +583,11 @@ struct Exec : DpProbeResources {
             bool ok = true;
             for (uint32_t i = kQmpSnapshotCount; i > 0u; --i) {
                 const uint32_t idx = i - 1u;
-                wr(kQmp0Base + kQmpSnapshotOffsets[idx], res.qmpSnapshot[idx]);
+                wr(bus.port->qmpBase + kQmpSnapshotOffsets[idx], res.qmpSnapshot[idx]);
             }
             delay(20u);
             for (uint32_t i = 0; i < kQmpSnapshotCount; ++i) {
-                const uint32_t v = rd(kQmp0Base + kQmpSnapshotOffsets[i]);
+                const uint32_t v = rd(bus.port->qmpBase + kQmpSnapshotOffsets[i]);
                 if (badRead(v) || (v & 0xffu) != (res.qmpSnapshot[i] & 0xffu)) ok = false;
             }
             res.qmpRestored = ok;
@@ -595,11 +596,11 @@ struct Exec : DpProbeResources {
 
         // 4. Restore SBU mux GPIO (value first, then control).
         if (sbuTouched) {
-            wr(tlmmGpioIoAddr(kTlmmGpioSbuC0), res.sbuIoBefore);
-            wr(tlmmGpioCtlAddr(kTlmmGpioSbuC0), res.sbuCtlBefore);
+            wr(tlmmGpioIoAddr(bus.port->sbuGpio), res.sbuIoBefore);
+            wr(tlmmGpioCtlAddr(bus.port->sbuGpio), res.sbuCtlBefore);
             delay(20u);
-            const uint32_t io = rd(tlmmGpioIoAddr(kTlmmGpioSbuC0));
-            const uint32_t ctl = rd(tlmmGpioCtlAddr(kTlmmGpioSbuC0));
+            const uint32_t io = rd(tlmmGpioIoAddr(bus.port->sbuGpio));
+            const uint32_t ctl = rd(tlmmGpioCtlAddr(bus.port->sbuGpio));
             // TLMM_OUT is bit1; TLMM_IN (bit0) mirrors the pad and may change
             // with external SBU/connector state, so only require the driven
             // output bit (plus the full control register) to match.
@@ -613,11 +614,11 @@ struct Exec : DpProbeResources {
 
         // 5. Restore QMP reset BCRs to their exact pre values.
         if (bcrTouched) {
-            wr(kGccBase + kGccRegUsb3PhyPrimBcr, res.bcrPhyBefore);
-            wr(kGccBase + kGccRegUsb4DpPhyPrimBcr, res.bcrComBefore);
+            wr(kGccBase + bus.port->gccPhyBcr, res.bcrPhyBefore);
+            wr(kGccBase + bus.port->gccComBcr, res.bcrComBefore);
             delay(20u);
-            if (rd(kGccBase + kGccRegUsb3PhyPrimBcr) == res.bcrPhyBefore &&
-                rd(kGccBase + kGccRegUsb4DpPhyPrimBcr) == res.bcrComBefore)
+            if (rd(kGccBase + bus.port->gccPhyBcr) == res.bcrPhyBefore &&
+                rd(kGccBase + bus.port->gccComBcr) == res.bcrComBefore)
                 res.bcrRestored = true;
             else
                 ++errors;
@@ -625,19 +626,19 @@ struct Exec : DpProbeResources {
 
         // 6. Release the GCC QMP clocks we enabled (reverse order); never
         //    touch a branch that was already enabled before the probe.
-        restoreGccBranch(kGccBase + kGccRegUsb3PrimPhyPipeCbcr,
+        restoreGccBranch(kGccBase + bus.port->gccPipeCbcr,
                          gccPipeAcquired, res.gccPipeCbcrBefore, true, errors);
-        restoreGccBranch(kGccBase + kGccRegUsb3PrimPhyComAuxCbcr,
+        restoreGccBranch(kGccBase + bus.port->gccComAuxCbcr,
                          gccComAcquired, res.gccComAuxCbcrBefore, false, errors);
-        restoreGccBranch(kGccBase + kGccRegUsb4EudClkrefCbcr,
+        restoreGccBranch(kGccBase + bus.port->gccRefCbcr,
                          gccRefAcquired, res.gccRefCbcrBefore, false, errors);
-        restoreGccBranch(kGccBase + kGccRegUsb3PrimPhyAuxCbcr,
+        restoreGccBranch(kGccBase + bus.port->gccAuxCbcr,
                          gccAuxAcquired, res.gccAuxCbcrBefore, false, errors);
 
         // 7. Release the DISPCC DP0 AUX clock if (and only if) we enabled it.
         if (auxClockAcquired) {
-            wr(kDispcc0Base + kDispccRegDptx0AuxCbcr, res.auxCbcrBefore);
-            if (!waitClockOff(kDispcc0Base + kDispccRegDptx0AuxCbcr)) ++errors;
+            wr(kDispcc0Base + bus.port->dispccAuxCbcr, res.auxCbcrBefore);
+            if (!waitClockOff(kDispcc0Base + bus.port->dispccAuxCbcr)) ++errors;
         }
         res.clocksRestored = true; // refined below if errors came from clocks
         // We conservatively mark clocksRestored=false only if we know a clock
@@ -648,11 +649,11 @@ struct Exec : DpProbeResources {
         res.rollbackOk = (errors == 0u);
         // Exact clock-restore result: check restored registers against saved.
         bool clocksOk = true;
-        if (gccAuxAcquired && rd(kGccBase + kGccRegUsb3PrimPhyAuxCbcr) != res.gccAuxCbcrBefore) clocksOk = false;
-        if (gccRefAcquired && rd(kGccBase + kGccRegUsb4EudClkrefCbcr) != res.gccRefCbcrBefore) clocksOk = false;
-        if (gccComAcquired && rd(kGccBase + kGccRegUsb3PrimPhyComAuxCbcr) != res.gccComAuxCbcrBefore) clocksOk = false;
-        if (gccPipeAcquired && rd(kGccBase + kGccRegUsb3PrimPhyPipeCbcr) != res.gccPipeCbcrBefore) clocksOk = false;
-        if (auxClockAcquired && rd(kDispcc0Base + kDispccRegDptx0AuxCbcr) != res.auxCbcrBefore) clocksOk = false;
+        if (gccAuxAcquired && rd(kGccBase + bus.port->gccAuxCbcr) != res.gccAuxCbcrBefore) clocksOk = false;
+        if (gccRefAcquired && rd(kGccBase + bus.port->gccRefCbcr) != res.gccRefCbcrBefore) clocksOk = false;
+        if (gccComAcquired && rd(kGccBase + bus.port->gccComAuxCbcr) != res.gccComAuxCbcrBefore) clocksOk = false;
+        if (gccPipeAcquired && rd(kGccBase + bus.port->gccPipeCbcr) != res.gccPipeCbcrBefore) clocksOk = false;
+        if (auxClockAcquired && rd(kDispcc0Base + bus.port->dispccAuxCbcr) != res.auxCbcrBefore) clocksOk = false;
         res.clocksRestored = clocksOk;
     }
 

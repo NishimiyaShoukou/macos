@@ -115,7 +115,7 @@ bool DpDpuPipe::waitFrameAdvance(uint32_t before, uint32_t timeoutUs) {
     uint32_t waited = 0;
     for (;;) {
         uint32_t v = 0;
-        if (!rd(kDpDpuIntf0Base + 0x0acu, v)) return false;
+        if (!rd(bus_.port->dpuIntfBase + 0x0acu, v)) return false;
         if (v != before) return true;
         if (waited >= timeoutUs) return false;
         bus_.delayUs(bus_.ctx, 100u);
@@ -134,7 +134,7 @@ bool DpDpuPipe::wr(uint32_t addr, uint32_t v) {
 bool DpDpuPipe::checkIdle(DpDpuResult &r) const {
     uint32_t en = 0, intf = 0, fetch = 0, size = 0, addr = 0, lm = 0, lm3 = 0;
     uint32_t mrgAct = 0, mrgMode = 0;
-    if (!rd(kDpDpuIntf0Base + kIntfTimingEngineEn, en) ||
+    if (!rd(bus_.port->dpuIntfBase + kIntfTimingEngineEn, en) ||
         !rd(kDpDpuCtl2Base + kCtlIntfActive, intf) ||
         !rd(kDpDpuCtl2Base + kCtlFetchPipeActive, fetch) ||
         !rd(kDpDpuVig2Base + kSsppSrcSize, size) ||
@@ -162,7 +162,7 @@ void DpDpuPipe::disableTarget() {
     recovered_=false;
     stopStage_=1; stopValue_=0;
     stopPending_ = true;
-    stopReadback_=kDpDpuIntf0Base+kIntfStatus;
+    stopReadback_=bus_.port->dpuIntfBase+kIntfStatus;
     // Stage empty VIG2/LM2 composition while INTF0 is STILL active in CTL2 so
     // the next hardware VSync cleanly latches and self-clears CTL2_FLUSH.
     wr(kDpDpuCtl2Base + kCtlFetchPipeActive, 0u);
@@ -178,7 +178,7 @@ void DpDpuPipe::disableTarget() {
     wr(kDpDpuCtl2Base + kCtlStart, 1u);
     if (active_) (void)waitFlushCleared(detachFlush, 35000u);
     // Now disable INTF0 timing engine and wait for hardware frame end.
-    wr(kDpDpuIntf0Base + kIntfTimingEngineEn, 0u);
+    wr(bus_.port->dpuIntfBase + kIntfTimingEngineEn, 0u);
     if (active_) bus_.delayUs(bus_.ctx, 18000u);
     // Detach INTF0/Merge3D from CTL2 only after timing engine is stopped.
     wr(kDpDpuCtl2Base + kCtlIntfActive, 0u);
@@ -189,7 +189,7 @@ void DpDpuPipe::disableTarget() {
     // dismantling the CTL path. Retain mappings if DMA may still be live.
     for (uint32_t waited = 0;;) {
         uint32_t st = 0;
-        if (rd(kDpDpuIntf0Base + kIntfStatus, st) && (st & 1u) == 0u) break;
+        if (rd(bus_.port->dpuIntfBase + kIntfStatus, st) && (st & 1u) == 0u) break;
         if (waited >= 50000u) return;
         bus_.delayUs(bus_.ctx, 100u);
         waited += 100u;
@@ -206,8 +206,8 @@ void DpDpuPipe::disableTarget() {
             return rd(addr,stopValue_);
         };
         auto idle=[&](unsigned i) {
-            return sample(i,kDpDpuIntf0Base+kIntfTimingEngineEn) && !stopValue_ &&
-                   sample(i+1,kDpDpuIntf0Base+kIntfStatus) && !(stopValue_&1u) &&
+            return sample(i,bus_.port->dpuIntfBase+kIntfTimingEngineEn) && !stopValue_ &&
+                   sample(i+1,bus_.port->dpuIntfBase+kIntfStatus) && !(stopValue_&1u) &&
                    sample(i+2,kDpDpuCtl2Base+kCtlFetchPipeActive) && !stopValue_ &&
                    sample(i+3,kDpDpuCtl2Base+kCtlIntfActive) && !stopValue_;
         };
@@ -250,8 +250,8 @@ void DpDpuPipe::disableTarget() {
     // Restore original INTF_MUX selection while preserving upper bits.
     {
         uint32_t mux = 0;
-        if (rd(kDpDpuIntf0Base + 0x25cu, mux))
-            wr(kDpDpuIntf0Base + 0x25cu, (mux & ~0x0fu) | (savedMux_ & 0x0fu));
+        if (rd(bus_.port->dpuIntfBase + 0x25cu, mux))
+            wr(bus_.port->dpuIntfBase + 0x25cu, (mux & ~0x0fu) | (savedMux_ & 0x0fu));
     }
     wr(kDpDpuCtl2Base + kCtlTop, 0u);
     if (scale_) {
@@ -353,7 +353,7 @@ DpDpuError DpDpuPipe::prepare(const DpDisplayMode &mode, bool solid,
     const uint32_t sizeWord = (h << 16) | w;
     const uint32_t lmSizeWord = twoLm ? ((h << 16) | (w >> 1)) : sizeWord;
     // Read every RMW operand before touching the target, including LM3.
-    if (!rd(kDpDpuIntf0Base + 0x25cu, savedMux_) ||
+    if (!rd(bus_.port->dpuIntfBase + 0x25cu, savedMux_) ||
         !rd(kDpDpuLm2Base, savedLm2_) ||
         (twoLm && !rd(kDpDpuLm3Base, savedLm3_))) {
         r.error = DpDpuError::BusReadInvalid;
@@ -378,33 +378,33 @@ DpDpuError DpDpuPipe::prepare(const DpDisplayMode &mode, bool solid,
     packedTrial_ = packedTrial;
 
     // 1. INTF0 timing registers (widebus OFF, 1 pixel/clock, DATA_HCTL_EN).
-    wr(kDpDpuIntf0Base + kIntfTimingEngineEn, 0u);
-    wr(kDpDpuIntf0Base + 0x060u, kIntfCfg2DataHctlEn);
-    wr(kDpDpuIntf0Base + 0x064u, t.displayHctl); // DISPLAY_DATA_HCTL
-    wr(kDpDpuIntf0Base + 0x068u, 0u);             // ACTIVE_DATA_HCTL (Linux: 0)
-    wr(kDpDpuIntf0Base + kIntfHsyncCtl, t.hsyncCtl);
-    wr(kDpDpuIntf0Base + kIntfVsyncPeriodF0, t.vsyncPeriodF0);
-    wr(kDpDpuIntf0Base + kIntfVsyncPeriodF1, 0u);
-    wr(kDpDpuIntf0Base + kIntfVsyncPulseWidthF0, t.vsyncPulseWidthF0);
-    wr(kDpDpuIntf0Base + kIntfVsyncPulseWidthF1, 0u);
-    wr(kDpDpuIntf0Base + kIntfDisplayHctl, t.displayHctl);
-    wr(kDpDpuIntf0Base + kIntfActiveHctl, t.activeHctl);
-    wr(kDpDpuIntf0Base + kIntfDisplayVStartF0, t.displayVStartF0);
-    wr(kDpDpuIntf0Base + kIntfDisplayVEndF0, t.displayVEndF0);
-    wr(kDpDpuIntf0Base + kIntfDisplayVStartF1, 0u);
-    wr(kDpDpuIntf0Base + kIntfDisplayVEndF1, 0u);
-    wr(kDpDpuIntf0Base + kIntfActiveVStartF0, t.activeVStartF0);
-    wr(kDpDpuIntf0Base + kIntfActiveVEndF0, t.activeVEndF0);
-    wr(kDpDpuIntf0Base + kIntfActiveVStartF1, 0u);
-    wr(kDpDpuIntf0Base + kIntfActiveVEndF1, 0u);
-    wr(kDpDpuIntf0Base + kIntfBorderColor, 0u);
-    wr(kDpDpuIntf0Base + kIntfUnderflowColor, kIntfUnderflowValue);
-    wr(kDpDpuIntf0Base + kIntfHsyncSkew, 0u);
-    wr(kDpDpuIntf0Base + kIntfPolarityCtl, t.polarityCtl);
-    wr(kDpDpuIntf0Base + kIntfFrameLineCountEn, kIntfFrameLineCountEnValue);
-    wr(kDpDpuIntf0Base + kIntfConfig, t.config);
-    wr(kDpDpuIntf0Base + kIntfPanelFormat, kIntfPanelFormatArgb8888);
-    wr(kDpDpuIntf0Base + 0x25cu, (savedMux_ & ~0x0fu) | 2u);
+    wr(bus_.port->dpuIntfBase + kIntfTimingEngineEn, 0u);
+    wr(bus_.port->dpuIntfBase + 0x060u, kIntfCfg2DataHctlEn);
+    wr(bus_.port->dpuIntfBase + 0x064u, t.displayHctl); // DISPLAY_DATA_HCTL
+    wr(bus_.port->dpuIntfBase + 0x068u, 0u);             // ACTIVE_DATA_HCTL (Linux: 0)
+    wr(bus_.port->dpuIntfBase + kIntfHsyncCtl, t.hsyncCtl);
+    wr(bus_.port->dpuIntfBase + kIntfVsyncPeriodF0, t.vsyncPeriodF0);
+    wr(bus_.port->dpuIntfBase + kIntfVsyncPeriodF1, 0u);
+    wr(bus_.port->dpuIntfBase + kIntfVsyncPulseWidthF0, t.vsyncPulseWidthF0);
+    wr(bus_.port->dpuIntfBase + kIntfVsyncPulseWidthF1, 0u);
+    wr(bus_.port->dpuIntfBase + kIntfDisplayHctl, t.displayHctl);
+    wr(bus_.port->dpuIntfBase + kIntfActiveHctl, t.activeHctl);
+    wr(bus_.port->dpuIntfBase + kIntfDisplayVStartF0, t.displayVStartF0);
+    wr(bus_.port->dpuIntfBase + kIntfDisplayVEndF0, t.displayVEndF0);
+    wr(bus_.port->dpuIntfBase + kIntfDisplayVStartF1, 0u);
+    wr(bus_.port->dpuIntfBase + kIntfDisplayVEndF1, 0u);
+    wr(bus_.port->dpuIntfBase + kIntfActiveVStartF0, t.activeVStartF0);
+    wr(bus_.port->dpuIntfBase + kIntfActiveVEndF0, t.activeVEndF0);
+    wr(bus_.port->dpuIntfBase + kIntfActiveVStartF1, 0u);
+    wr(bus_.port->dpuIntfBase + kIntfActiveVEndF1, 0u);
+    wr(bus_.port->dpuIntfBase + kIntfBorderColor, 0u);
+    wr(bus_.port->dpuIntfBase + kIntfUnderflowColor, kIntfUnderflowValue);
+    wr(bus_.port->dpuIntfBase + kIntfHsyncSkew, 0u);
+    wr(bus_.port->dpuIntfBase + kIntfPolarityCtl, t.polarityCtl);
+    wr(bus_.port->dpuIntfBase + kIntfFrameLineCountEn, kIntfFrameLineCountEnValue);
+    wr(bus_.port->dpuIntfBase + kIntfConfig, t.config);
+    wr(bus_.port->dpuIntfBase + kIntfPanelFormat, kIntfPanelFormatArgb8888);
+    wr(bus_.port->dpuIntfBase + 0x25cu, (savedMux_ & ~0x0fu) | 2u);
 
     // 2. VIG2 source rectangle + format.
     const uint32_t planeSize = packedTrial ? ((uint32_t(packedHeight) << 16) | w)
@@ -509,8 +509,8 @@ DpDpuError DpDpuPipe::prepare(const DpDisplayMode &mode, bool solid,
 
     // 4. CTL2: video mode, group15, INTF0, INTF_MASTER=BIT(0), VIG2 fetch, LM2 layer.
     wr(kDpDpuCtl2Base + kCtlTop, kCtlTopVideoGroup15);
-    wr(kDpDpuCtl2Base + kCtlIntfActive, 1u);          // INTF0 is bit0
-    wr(kDpDpuCtl2Base + kCtlIntfMaster, 1u);          // INTF0 master (mirrors CTL0=0x2)
+    wr(kDpDpuCtl2Base + kCtlIntfActive, 1u << bus_.port->dpuIntfIndex);
+    wr(kDpDpuCtl2Base + kCtlIntfMaster, 1u << bus_.port->dpuIntfIndex);
     wr(kDpDpuCtl2Base + kCtlFetchPipeActive, kCtlFetchVig2);
     wr(kDpDpuCtl2Base + kCtlLayerLm2, 0x01000080u);   // VIG2 at stage0 shift6
     wr(kDpDpuCtl2Base + kCtlLayerExtLm2, 0u);
@@ -573,10 +573,10 @@ DpDpuError DpDpuPipe::kickoff(DpDpuResult *out) {
     const uint32_t lmSizeWord = twoLm ? ((h << 16) | (w >> 1)) : sizeWord;
     const uint32_t startWrites = writeCount_;
     uint32_t frame0 = 0;
-    (void)rd(kDpDpuIntf0Base + 0x0acu, frame0);
+    (void)rd(bus_.port->dpuIntfBase + 0x0acu, frame0);
 
     if (twoLm) wr(kDpDpuCtl2Base + kCtlMerge3dFlush, kDpMerge1Mask);
-    wr(kDpDpuCtl2Base + kCtlIntfFlush, 1u);
+    wr(kDpDpuCtl2Base + kCtlIntfFlush, 1u << bus_.port->dpuIntfIndex);
     const uint32_t flushMask = twoLm ? kCtlFlushTwoLmIntf : kCtlFlushOneLmIntf;
     wr(kDpDpuCtl2Base + kCtlFlush, flushMask);
     wr(kDpDpuCtl2Base + kCtlStart, 1u);
@@ -590,10 +590,10 @@ DpDpuError DpDpuPipe::kickoff(DpDpuResult *out) {
         return r.error;
     }
 
-    wr(kDpDpuIntf0Base + kIntfTimingEngineEn, 1u);
+    wr(bus_.port->dpuIntfBase + kIntfTimingEngineEn, 1u);
     if (!waitFrameAdvance(frame0, 50000u)) {
         r.error = DpDpuError::ReadbackFailed;
-        r.failedReadback = kDpDpuIntf0Base + 0x0acu;
+        r.failedReadback = bus_.port->dpuIntfBase + 0x0acu;
         disableTarget();
         prepared_ = false;
         last_ = r;
@@ -603,10 +603,10 @@ DpDpuError DpDpuPipe::kickoff(DpDpuResult *out) {
     r.writes += writeCount_ - startWrites;
 
     uint32_t rb = 0;
-    bool ok = rd(kDpDpuIntf0Base + kIntfTimingEngineEn, rb) && (rb & 1u) != 0u;
-    if (!ok) r.failedReadback = kDpDpuIntf0Base + kIntfTimingEngineEn;
+    bool ok = rd(bus_.port->dpuIntfBase + kIntfTimingEngineEn, rb) && (rb & 1u) != 0u;
+    if (!ok) r.failedReadback = bus_.port->dpuIntfBase + kIntfTimingEngineEn;
     if (ok) {
-        ok = rd(kDpDpuCtl2Base + kCtlIntfActive, rb) && (rb & 1u) != 0u;
+        ok = rd(kDpDpuCtl2Base + kCtlIntfActive, rb) && (rb & (1u << bus_.port->dpuIntfIndex)) != 0u;
         if (!ok) r.failedReadback = kDpDpuCtl2Base + kCtlIntfActive;
     }
     if (ok) {

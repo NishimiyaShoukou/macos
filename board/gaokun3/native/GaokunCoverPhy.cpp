@@ -8,11 +8,11 @@ extern "C" int gaokun_cover_supply(void);
 extern "C" void gaokun_usb_checkpoint(void);
 #if GK3_MAIN
 namespace {
-static bool dpBeginUsb();
-static void dpEndUsbPrepare(int rc);
-static bool dpUsbCommitted();
+static bool dpBeginUsb(unsigned);
+static void dpEndUsbPrepare(int rc,unsigned);
+static unsigned dpIndex(uint32_t);
 static bool dpRouteMatches(unsigned);
-static bool dpWatchUsb(void *, bool (*)(void *), int (*)(void *,bool,unsigned,unsigned), unsigned &);
+static bool dpWatchUsb(void *, bool (*)(void *), int (*)(void *,bool,unsigned,unsigned), unsigned &, unsigned);
 }
 #endif
 extern "C" int gaokun_ec_usb_orientation(unsigned,unsigned *) __attribute__((weak_import));
@@ -520,17 +520,17 @@ static int prepareExternalUsbCImpl(unsigned index,Window &core,char *diag,size_t
 // Claim before clock votes or resets. Covers both inherited and cold PHY success.
 int prepareExternalUsbC(unsigned index,Window &core,char *diag,size_t diagLen) {
 #if GK3_MAIN
-    if(index==0u && !dpBeginUsb()) return -6;
+    if(index>=2u || !dpBeginUsb(index)) return -6;
 #endif
     const int rc=prepareExternalUsbCImpl(index,core,diag,diagLen);
 #if GK3_MAIN
-    if(index==0u) dpEndUsbPrepare(rc);
+    dpEndUsbPrepare(rc,index);
 #endif
     return rc;
 }
 
 #if GK3_MAIN
-// The C0 watcher is the sole user of these callbacks. Don't halt xHCI or
+// The selected connector watcher is the sole user of these callbacks. Don't halt xHCI or
 // touch PORTSC, DMA routing, or the USB2 PHY when handing off the SS lanes.
 static bool dpUsbIdle(void *ctx) {
     auto &core=*static_cast<Window *>(ctx);
@@ -541,8 +541,9 @@ static bool dpUsbIdle(void *ctx) {
 // 0: completed, 1: no write / restored USB, -1: quarantine.
 static int dpUsbTransition(void *ctx,bool park,unsigned state,unsigned route) {
     Window gcc,qmp;
-    if(!gcc.open(kGccBase,kGccSpan,false) || !qmpMap(qmp,0,false) ||
-       (gcc.read(kGccBcrPhy[0])&1u) || (gcc.read(kGccBcrCom[0])&1u) ||
+    const unsigned index=dpIndex(route);
+    if(!gcc.open(kGccBase,kGccSpan,false) || !qmpMap(qmp,index,false) ||
+       (gcc.read(kGccBcrPhy[index])&1u) || (gcc.read(kGccBcrCom[index])&1u) ||
        (qmp.read(kPhyMode)&7u)!=kUsb3Mode)return 1;
     const unsigned ctl=qmp.read(kTypec);
     if(ctl==UINT32_MAX || !dpUsbIdle(ctx))return 1;
@@ -560,9 +561,9 @@ static int dpUsbTransition(void *ctx,bool park,unsigned state,unsigned route) {
     }
     unsigned fresh=0,step=0;
     if(!state)state=1u|((ctl&1u)<<1);
-    else if(!ecOrientation(0,fresh) || fresh!=state)return 1;
+    else if(!ecOrientation(index,fresh) || fresh!=state)return 1;
     if(!dpUsbIdle(ctx) || !dpRouteMatches(route))return 1;
-    if(!qmpReinitOrientation(gcc,0,qmp,state,&step))return -1;
+    if(!qmpReinitOrientation(gcc,index,qmp,state,&step))return -1;
     const unsigned actual=qmp.read(kTypec);
     return actual!=UINT32_MAX && (actual&3u)==(kSwPortselectMux|(state>>1)) &&
            (qmp.read(kPhyMode)&7u)==kUsb3Mode ? 0 : -1;
@@ -573,7 +574,7 @@ static int dpUsbTransition(void *ctx,bool park,unsigned state,unsigned route) {
 // from USB2 traffic (a mouse or a HS disk may be working normally).
 void serviceExternalUsbC(unsigned index,Window &core,unsigned &attempted) {
 #if GK3_MAIN
-    if(index==0u && !dpWatchUsb(&core,dpUsbIdle,dpUsbTransition,attempted)) return;
+    if(!dpWatchUsb(&core,dpUsbIdle,dpUsbTransition,attempted,index)) return;
 #endif
     if(index>=2 || !usbHost(core) || (core.read(cmd)&3u)!=1u || (core.read(sts)&1u))return;
     unsigned state=0;

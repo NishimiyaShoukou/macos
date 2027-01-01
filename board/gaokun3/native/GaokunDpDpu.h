@@ -196,6 +196,12 @@ struct DpDpuResult {
 class DpDpuPipe {
 public:
     explicit DpDpuPipe(const MmioBus &bus) : bus_(bus) {}
+    // The persistent display service reuses a stopped pipe on a new connector.
+    bool selectPort(const DpPortMap &port) {
+        if (active_ || prepared_ || stopPending_) return false;
+        bus_.port = &port;
+        return true;
+    }
 
     // Solid fill via VIG2 constant-colour (no memory traffic).
     DpDpuError startSolid(const DpDisplayMode &mode, uint32_t argbColor,
