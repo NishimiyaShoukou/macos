@@ -363,11 +363,8 @@ bool DpCtrl::resetHost() {
     bus_.write32(bus_.ctx, ahb + kDpAhbSwReset, 1u);
     bus_.delayUs(bus_.ctx, cfg_.resetUs);
     bus_.write32(bus_.ctx, ahb + kDpAhbSwReset, 0u);
-    uint32_t v = 0;
-    if (!rwRead(0u, v) && !rwRead(kDpLinkStateCtrl, v)) {
-        // Only a diagnostic reachability probe; AHB itself is write-only in
-        // some revisions, so a read failure here is not fatal.
-    }
+    // AHB is available here. LINK is not clocked until configure(), so
+    // even an optional reachability read must wait for that point.
     lastStep_ = 0;
     return true;
 }
@@ -604,7 +601,12 @@ bool DpLinkHardware::finishVideo() {
 }
 
 bool DpLinkHardware::releaseLink(bool video) {
-    if (!configured_) return true;
+    if (!configured_) {
+        // A failed training attempt may already have released the clocks
+        // and powered the PHY down. The next mode needs fresh COM/AUX init.
+        if (video) prepared_=false;
+        return true;
+    }
     ctrl_.setPattern(0u);
     const bool disabled=ctrl_.disableMainlink();
     const bool ok=disabled && (!video || ctrl_.resetController());

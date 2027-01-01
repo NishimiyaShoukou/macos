@@ -30,9 +30,23 @@ struct R42Bus {
     MockLinkHw link;
     const DpPortMap &port;
     int pixelFailures=0;
+    MockDpAuxDevice *sink=nullptr;
+    unsigned gatedAccess=0;
+    uint32_t translatedAux(uint32_t a) const {
+        if (!sink || a==port.dpAhbBase+kDpAhbIntrStatus2) return 0;
+        if (a-port.dpAhbBase<kDp0AhbLen) return kDp0AhbBase+(a-port.dpAhbBase);
+        if (a-port.dpAuxBase<kDp0AuxLen) return kDp0AuxBase+(a-port.dpAuxBase);
+        return 0;
+    }
+    void checkClock(uint32_t a) {
+        if (sink && (a-port.dpLinkBase<kDp0LinkLen || a-port.dpP0Base<kDp0P0Len) &&
+            !(link.regs[0x0af00000u+port.dispccLinkIntfCbcr]&1u)) ++gatedAccess;
+    }
     explicit R42Bus(const DpPortMap &p):port(p) { seedDsiState(dpu); }
     static uint32_t read(void *ctx,uint32_t a) {
         auto &b=*static_cast<R42Bus *>(ctx);
+        b.checkClock(a);
+        if (const uint32_t aa=b.translatedAux(a)) return b.sink->read32(aa);
         if (a>=0x0ae01000u && a<0x0ae6f000u) return b.dpu.read32(a);
         if (a==0x0af00000u+b.port.dispccPixel0CmdRcg+4u && b.pixelFailures) {
             --b.pixelFailures;
@@ -43,6 +57,8 @@ struct R42Bus {
     static void write(void *ctx,uint32_t a,uint32_t v) {
         auto &b=*static_cast<R42Bus *>(ctx);
         if (a>=0x0ae01000u && a<0x0ae6f000u) {b.dpu.write32(a,v); return;}
+        b.checkClock(a);
+        if (const uint32_t aa=b.translatedAux(a)) {b.sink->write32(aa,v);return;}
         b.link.write32(a,v);
         const auto l=b.port.dpLinkBase;
         const auto irq=b.port.dpAhbBase+kDpAhbIntrStatus2;
@@ -53,7 +69,10 @@ struct R42Bus {
         }
         if (a==irq && (v&2u)) b.link.regs[irq]&=~1u;
     }
-    static void delay(void *,uint32_t) {}
+    static void delay(void *ctx,uint32_t us) {
+        auto &b=*static_cast<R42Bus *>(ctx);
+        if (b.sink) b.sink->delayUs(us);
+    }
     MmioBus bus() {return MmioBus{this,read,write,delay,&port};}
 };
 
@@ -117,7 +136,89 @@ struct R42Rig {
     }
 };
 
+// Drive the same AUX, source, clock, pattern and scanout code used by the
+// worker. In particular, a mock that only accepts SEND_VIDEO misses R42b.
+static void testR42Retrain(const DpPortMap &p) {
+    r42Valid=true;r42DisconnectAt=0;r42Polls=0;
+    R42Bus b(p);
+    MockDpAuxDevice sink;
+    b.sink=&sink;
+    const uint8_t raw[16]={0x14,0x1e,0xc4,0x81,0,0,0x03,0x85,
+                           0x02,0x10,0x04,0x08,0x10,0x03,0x84,0x03};
+    sink.dpcd.assign(0x300,0);
+    for (unsigned i=0;i<16;++i) sink.dpcd[i]=raw[i];
+    for (unsigned i=0;i<6;++i) sink.dpcd[0x202+i]=0x77;
+    auto bus=b.bus();DpAux aux(bus);DpLinkHardware hw(bus,p,p.port==1);
+    CHECK(hw.prepare());
+    CHECK_EQ(aux.init(),DpAuxStatus::Ok);
+    DpDpcdInfo caps{};
+    CHECK_EQ(aux.readDpcd(caps),DpAuxStatus::Ok);
+    DpLinkConfig cfg{};
+    cfg.desiredRateKbps=kDpRateHbrKbps;cfg.desiredLanes=4;
+    cfg.allowTps3=cfg.allowTps4=false;cfg.singleAttempt=true;
+    DpLinkTrainer trainer(aux,hw.phyOps(),cfg);DpLinkResult ls{};
+    CHECK_EQ(trainer.run(caps,ls),DpLinkError::Ok);
+    DpDisplayMode q{},f{};const auto e=r42Edid(true);
+    CHECK(dpQhdTrialMode(e,q));CHECK(dpFindFhd60(e,f));
+    const uint32_t addr=0xc7000000u,stride=10240u;
+    DpDpuPipe pipe(bus);CHECK(pipe.selectPort(p));DpDpuResult prep{};
+    DpStream stream(bus,p,hw.ctrl());
+    CHECK_EQ(pipe.preparePackedTrial(q,addr,stride,prep,false),DpDpuError::Ok);
+    CHECK_EQ(stream.program(q,kDpRateHbrKbps,4),DpStreamError::Ok);
+    CHECK_EQ(pipe.kickoff(),DpDpuError::Ok);
+    DpRetimer rt(pipe,stream,bus,addr,stride,kDpRateHbrKbps,4,r42Current,r42Healthy);
+    rt.bindLink(hw,aux,caps,cfg);
+    size_t cmdOffset=sink.cmds.size();
+    auto verify=[&](uint8_t expectedBw,uint32_t width) {
+        int rates=0,off=0;
+        for (;cmdOffset<sink.cmds.size();++cmdOffset) {
+            const auto &c=sink.cmds[cmdOffset];
+            if (!c.native || c.read || c.payload.empty()) continue;
+            if (c.addr==0x100u) {++rates;CHECK_EQ(c.payload[0],expectedBw);}
+            if (c.addr==0x102u && c.payload[0]==0) ++off;
+        }
+        CHECK_EQ(rates,1);CHECK_EQ(off,1);
+        CHECK(pipe.active() && pipe.last().guardOk && !rt.failed());
+        CHECK_EQ(pipe.last().width,width);
+        CHECK_EQ(pipe.last().strideBytes,stride);
+        CHECK_EQ(rt.forward().stage,RetimeStage::Running);
+        CHECK_EQ(rt.restore().stage,RetimeStage::None);
+        CHECK_EQ(b.gatedAccess,0u);
+    };
+    for (unsigned i=0;i<2;++i) {
+        CHECK_EQ(rt.change(q,f),RetimeResult::Ok);
+        verify(6,1920);
+        CHECK_EQ(rt.change(f,q),RetimeResult::Ok);
+        verify(10,2560);
+    }
+    b.pixelFailures=1;
+    CHECK_EQ(rt.change(q,f),RetimeResult::Restored);
+    CHECK_EQ(rt.forward().stage,RetimeStage::Stream);
+    CHECK_EQ(rt.forward().error,int32_t(DpStreamError::PixelClockFailed));
+    CHECK_EQ(rt.restore().stage,RetimeStage::Running);
+    CHECK_EQ(rt.restore().rate,kDpRateHbrKbps);
+    CHECK(pipe.active() && pipe.last().width==q.width && !rt.failed());
+    // Miss the first CR during the new mode. The failed trainer drops
+    // link clocks itself. Undo must reinitialize COM and never read gated LINK.
+    unsigned trains=0;
+    sink.statusGen=[&](int,const Cmd &c) {
+        if (!c.read && c.addr==0x100) ++trains;
+        if (trains==1 && c.read && c.addr==0x202) return uint32_t(0);
+        return kDpIntrAuxXferDone;
+    };
+    CHECK_EQ(rt.change(q,f),RetimeResult::Restored);
+    CHECK_EQ(trains,2u);
+    CHECK_EQ(rt.forward().stage,RetimeStage::Train);
+    CHECK(rt.forward().error!=0);
+    CHECK_EQ(rt.restore().stage,RetimeStage::Running);
+    CHECK(pipe.active() && pipe.last().width==q.width && !rt.failed());
+    CHECK_EQ(b.gatedAccess,0u);
+    CHECK_EQ(pipe.stop(),DpDpuError::Ok);stream.stop();CHECK(hw.finishVideo());
+}
+
 static void testLiveModes() {
+    testR42Retrain(kDpPortC0);
+    testR42Retrain(kDpPortC1);
     std::printf("[R42: two ports, native modes, rollback, stale frames, disconnect]\n");
     DpDisplayMode f{};
     CHECK(!dpFindFhd60(r42Edid(false),f));

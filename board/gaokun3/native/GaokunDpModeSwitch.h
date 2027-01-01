@@ -4,6 +4,7 @@
 #include "GaokunDpDpu.h"
 #include "GaokunDpStream.h"
 #include "GaokunDpLink.h"
+#include "GaokunDpMainlink.h"
 
 namespace GaokunDp {
 
@@ -65,6 +66,20 @@ struct DesktopControl {
     RetimeResult (*change)(void *,const DpDisplayMode &,const DpDisplayMode &)=nullptr;
 };
 
+// One stage and error per attempt. Keep the forward error even when an
+// independent rollback succeeds. Details are step numbers, never addresses.
+enum class RetimeStage : uint8_t {
+    None, Validate, Drain, Idle, LinkOff, Host, Aux, Train, Prepare,
+    Stream, Kick, Check, Running
+};
+struct RetimeAttempt {
+    RetimeStage stage=RetimeStage::None;
+    int32_t error=0;
+    uint32_t detail=0, rate=0;
+    bool idle=false;
+};
+using RetimeObserve=void (*)(bool rollback,const RetimeAttempt &attempt);
+
 class DpRetimer {
     DpDpuPipe &pipe_;
     DpStream &stream_;
@@ -73,38 +88,111 @@ class DpRetimer {
     uint8_t lanes_;
     bool (*current_)();
     bool (*healthy_)();
+    DpLinkHardware *link_=nullptr;
+    DpAux *aux_=nullptr;
+    const DpDpcdInfo *caps_=nullptr;
+    DpLinkConfig cfg_{};
+    RetimeObserve observe_=nullptr;
+    RetimeAttempt forward_{},restore_{};
+    bool rollback_=false;
+    RetimeAttempt &attempt() {return rollback_ ? restore_ : forward_;}
+    void mark(RetimeStage stage) {
+        attempt().stage=stage;
+        if (observe_) observe_(rollback_,attempt());
+    }
+    bool fail(int32_t rc,uint32_t detail=0) {
+        attempt().error=rc;
+        attempt().detail=detail;
+        if (observe_) observe_(rollback_,attempt());
+        return false;
+    }
+    bool here() {return current_() || fail(-100);}
+    bool sound() {return healthy_() || fail(-101);}
     bool stop() {
         // CTL2 must latch the detach while the old video clock still runs.
-        if (pipe_.stop()!=DpDpuError::Ok) return false;
+        // A failed drain leaves the mapping and clocks for worker cleanup.
+        mark(RetimeStage::Drain);
+        const auto err=pipe_.stop();
+        if (err!=DpDpuError::Ok) return fail(int32_t(err),pipe_.stopStage());
+        mark(RetimeStage::Idle);
         stream_.stop();
+        attempt().idle=stream_.idleConfirmed();
+        if (link_) {
+            if (!here()) return false;
+            mark(RetimeStage::LinkOff);
+            if (!link_->finishVideo()) return fail(-102);
+        }
         return true;
     }
+    bool train(uint32_t rate) {
+        // The same worker retains the physical port, polarity, SBU mux,
+        // EDID, mapping and service. Only the video path is reacquired.
+        mark(RetimeStage::Host);
+        if (!link_->prepare()) return fail(-103,link_->lastStep());
+        if (!here()) return false;
+        mark(RetimeStage::Aux);
+        const auto init=aux_->init();
+        if (init!=DpAuxStatus::Ok) return fail(int32_t(init));
+        if (!here()) return false;
+        mark(RetimeStage::Train);
+        auto cfg=cfg_;
+        cfg.desiredRateKbps=rate;
+        cfg.desiredLanes=lanes_;
+        cfg.clearPatternOnSuccess=true;
+        cfg.singleAttempt=true;
+        DpLinkTrainer trainer(*aux_,link_->phyOps(),cfg);
+        DpLinkResult r{};
+        const auto rc=trainer.run(*caps_,r);
+        if (rc!=DpLinkError::Ok) return fail(int32_t(rc),link_->lastStep());
+        if (!r.patternCleared || r.trainedRateKbps!=rate || r.trainedLanes!=lanes_)
+            return fail(-104);
+        return here();
+    }
     bool start(const DpDisplayMode &m) {
-        if (!current_()) return false;
+        if (!here() || !sound()) return false;
+        // Match the two native cold-start paths. rate_ remains the validated
+        // maximum for the session so a return to QHD is always admissible.
+        const uint32_t rate=link_ && dpFhd60(m) ? kDpRateRbrKbps : rate_;
+        attempt().rate=rate;
+        if (link_ && !train(rate)) return false;
+        mark(RetimeStage::Prepare);
         DpDpuResult prep{};
         const auto err=dpFhd60(m)
             ? pipe_.prepareLinear(m,addr_,pitch_,&prep,false)
             : pipe_.preparePackedTrial(m,addr_,pitch_,prep,false);
-        if (err!=DpDpuError::Ok || !current_()) return false;
-        if (stream_.program(m,rate_,lanes_)!=DpStreamError::Ok || !current_()) return false;
-        // kickoff checks timing enable, dimensions, readbacks, a real frame
-        // advance and the independent internal panel guard before committing.
-        return pipe_.kickoff()==DpDpuError::Ok && current_() && healthy_();
+        if (err!=DpDpuError::Ok) return fail(int32_t(err),pipe_.stopStage());
+        if (!here()) return false;
+        mark(RetimeStage::Stream);
+        const auto sr=stream_.program(m,rate,lanes_);
+        if (sr!=DpStreamError::Ok) return fail(int32_t(sr),stream_.lastStep());
+        if (!here()) return false;
+        mark(RetimeStage::Kick);
+        const auto kick=pipe_.kickoff();
+        if (kick!=DpDpuError::Ok) return fail(int32_t(kick),pipe_.stopStage());
+        mark(RetimeStage::Check);
+        if (!here() || !sound()) return false;
+        mark(RetimeStage::Running);
+        return true;
     }
     RetimeResult lost() {
         __atomic_store_n(&failed_,1u,__ATOMIC_RELEASE);
         return RetimeResult::Lost;
     }
     RetimeResult reprogram(const DpDisplayMode &old,const DpDisplayMode &next) {
+        forward_={};restore_={};rollback_=false;
+        mark(RetimeStage::Validate);
         const auto &hw=pipe_.last();
         if (!pipe_.active() || hw.width!=old.width || hw.height!=old.height ||
-            hw.strideBytes!=pitch_ || hw.iova!=addr_ || !current_() || !healthy_())
-            return RetimeResult::Invalid;
+            hw.strideBytes!=pitch_ || hw.iova!=addr_) {
+            fail(-105);return RetimeResult::Invalid;
+        }
+        if (!here() || !sound()) return RetimeResult::Invalid;
         if (!stop()) return lost();
         if (start(next)) return RetimeResult::Ok;
-        // A partial prepare can still reference the pinned slot. Never release
-        // or overwrite it on a failed stop. Don't start a vanished connector.
-        if (!stop() || !current_() || !healthy_() || !start(old)) return lost();
+        // Only one rollback. Never re-enable video on a changed connector,
+        // after a stuck drain or after the scanout mapping has faulted.
+        rollback_=true;
+        if (!stop() || !start(old)) return lost();
         return RetimeResult::Restored;
     }
 public:
@@ -113,6 +201,13 @@ public:
               bool (*current)(), bool (*healthy)())
         :pipe_(pipe),stream_(stream),bus_(bus),addr_(addr),pitch_(pitch),rate_(rate),
          lanes_(lanes),current_(current),healthy_(healthy) {}
+    // Bind before publishing control(); each reference lives until stopFetch.
+    void bindLink(DpLinkHardware &hw,DpAux &aux,const DpDpcdInfo &caps,
+                  const DpLinkConfig &cfg,RetimeObserve observe=nullptr) {
+        link_=&hw;aux_=&aux;caps_=&caps;cfg_=cfg;observe_=observe;
+    }
+    const RetimeAttempt &forward() const {return forward_;}
+    const RetimeAttempt &restore() const {return restore_;}
     bool failed() const { return __atomic_load_n(&failed_,__ATOMIC_ACQUIRE)!=0; }
     bool sample(uint32_t &fc) {
         uint32_t idle=0;
