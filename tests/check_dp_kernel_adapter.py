@@ -8,12 +8,21 @@ src = src.replace('extern "C" void flush_dcache64(addr64_t addr, unsigned count,
 using addr64_t=uint64_t; using IOByteCount=uint64_t; using IOOptionBits=unsigned;
 constexpr int kIOMemoryMapperNone=8,kIOMemoryHostPhysicallyContiguous=16,kernel_task=0,kIODirectionInOut=1,kIOMemoryPhysicallyContiguous=2,kIOReturnSuccess=0;
 static void flush_dcache64(addr64_t,unsigned,int){}
+static unsigned allocLimit=0,allocCount=0,allocLast=0;
+static uint64_t allocPhysical=0x90000000u;
 struct IOBufferMemoryDescriptor {
-    static IOBufferMemoryDescriptor *inTaskWithPhysicalMask(int,unsigned,unsigned,uint64_t){return nullptr;}
+    static IOBufferMemoryDescriptor *inTaskWithPhysicalMask(int,unsigned,unsigned n,uint64_t mask){
+        static IOBufferMemoryDescriptor obj;
+        ++allocCount;allocLast=n;
+        return mask==0xffffc000ULL && n<=allocLimit ? &obj : nullptr;
+    }
     static IOBufferMemoryDescriptor *withOptions(unsigned,unsigned,unsigned){return nullptr;}
     void complete(){} void release(){} int prepare(){return -1;}
-    uint64_t getPhysicalSegment(int,IOByteCount*,int=0){return 0;}
-    void *getBytesNoCopy(){return nullptr;}
+    uint64_t getPhysicalSegment(int,IOByteCount *bytes,int=0){
+        if(bytes)*bytes=allocLast;
+        return allocPhysical;
+    }
+    void *getBytesNoCopy(){alignas(16) static uint8_t area[64];return area+8;}
 };
 """)
 src = re.sub(r'^#include <.*?>|^\s*__asm__ volatile.*?;', '', src, flags=re.M)
@@ -245,6 +254,38 @@ static void sleepHook(unsigned ms){
 int main(int argc,char**){
  mapped=argc>1;
  scenario=mapped ? argc-2 : 0;
+ if (scenario>=26 && scenario<=29) {
+   assert(nativeCapacity()==0 && !nativeReady());
+   if (scenario==26) {
+     allocLimit=kNativeBytes;
+     gaokun_dp_reserve_scanout();
+     assert(nativeReady() && nativeCapacity()==kNativeBytes && gNativeState==2);
+     gaokun_dp_reserve_scanout();
+     assert(nativeAllocate(true)==0 && allocCount==1);
+   } else if (scenario==27) {
+     allocLimit=(kFhdBytes+16383u)&~16383u;
+     gaokun_dp_reserve_scanout();
+     assert(!nativeCapacity() && gNativeError==ENOMEM && allocCount==1);
+     assert(nativeAllocate(true)==0 && allocCount==3 && allocLast==allocLimit);
+     assert(gFullError==ENOMEM && gNativeError==0 && gNativeState==3);
+     assert(!nativeReady() && nativeCapacity()==kFhdBytes);
+     assert(nativeAllocate()==EBUSY && nativeAllocate(true)==0 && allocCount==3);
+     assert(dpRequest(17)==EINVAL && dpRequest(12)==EINVAL);
+   } else if (scenario==28) {
+     allocLimit=kNativeBytes;
+     for(uint64_t bad:{0xc6200000ULL,0xc81fc000ULL,0x100000000ULL,0x80000001ULL,0xffc00000ULL}){
+        allocPhysical=bad;
+        assert(nativeAllocate(true)==EINVAL && !nativeCapacity() && !gNativeMem);
+     }
+   } else {
+     assert(nativeAllocate(true)==ENOMEM && !nativeCapacity() && allocCount==2);
+     allocLimit=kNativeBytes;
+     assert(nativeAllocate(true)==0 && nativeReady() && allocCount==3);
+   }
+   assert(!dpuAccess && !gDpThreadStarted);
+   puts("early allocation/true-color fallback PASS");
+   return 0;
+ }
  fillKnownAux(dev);
  auto event=[](unsigned mux=2,unsigned cc=0,unsigned hpd=1){
     gaokun_dp_ec_update(0,cc,mux,4,hpd,0);
@@ -654,7 +695,7 @@ with tempfile.TemporaryDirectory() as t:
                     "adapter.cpp", "-o", "adapter.exe"], cwd=t, check=True)
     subprocess.run([str(path/'adapter.exe')],cwd=t,check=True)
     subprocess.run([str(path/"adapter.exe"),"zero-clocks"],cwd=t,check=True)
-    for scenario in range(1,26):
+    for scenario in range(1,30):
         subprocess.run([str(path/"adapter.exe")]+["mock"]*(scenario+1),cwd=t,check=True,timeout=10)
     for f in path.glob('*.su'):
         for line in f.read_text().splitlines():

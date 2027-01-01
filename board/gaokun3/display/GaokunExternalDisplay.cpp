@@ -22,6 +22,7 @@
 extern "C" {
 void flush_dcache64(addr64_t addr, unsigned count, int phys);
 bool gaokun_desktop_live(void);
+void gaokun_dp_reserve_scanout(void);
 bool native_adreno_fences(uint32_t *, uint32_t *);
 IOMemoryDescriptor *native_legacy_surface_descriptor(OSObject *);
 uint64_t native_legacy_surface_width(OSObject *);
@@ -718,9 +719,9 @@ static bool dispatch(Action &a) {
 
 extern "C" void gaokun_dp_register_offline(void) {
     unsigned profile=0;
-    if (PE_parse_boot_argn("gk-dp-probe",&profile,sizeof(profile)) && profile==3u &&
-        !ensureConnector(false))
-        IOLog("GK3DP-R42: offline attach deferred\n");
+    if (!PE_parse_boot_argn("gk-dp-probe",&profile,sizeof(profile)) || profile!=3u) return;
+    gaokun_dp_reserve_scanout();
+    if (!ensureConnector(false)) IOLog("GK3DP-R42: offline attach deferred\n");
 }
 
 namespace GaokunDp {

@@ -24,7 +24,7 @@ static void IOFree(void *p,size_t) {std::free(p);}
 static uint64_t fakeTime=1000;
 static uint64_t mach_absolute_time(){return ++fakeTime;}
 static void nanoseconds_to_absolutetime(uint64_t ns,uint64_t *out){*out=ns;}
-static unsigned testProfile=3;
+static unsigned testProfile=3,reservations=0;
 static bool PE_parse_boot_argn(const char *key,unsigned *v,size_t) {
     if (std::strcmp(key,"gk-dp-probe")) return false;
     *v=testProfile;return true;
@@ -85,6 +85,7 @@ static std::vector<unsigned> notices;
 extern "C" {
 void flush_dcache64(addr64_t,unsigned,int){}
 bool gaokun_desktop_live(){return true;}
+void gaokun_dp_reserve_scanout(){++reservations;}
 bool native_adreno_fences(uint32_t *a,uint32_t *b){*a=*b=0;return true;}
 IOMemoryDescriptor *native_legacy_surface_descriptor(OSObject *){return &testMemory();}
 uint64_t native_legacy_surface_width(OSObject *){return sw;}
@@ -125,9 +126,10 @@ static void testExternalModeCallbacks() {
     allocFail=-1;
     testProfile=1;
     gaokun_dp_register_offline();
-    CHECK(!external);
+    CHECK(!external && reservations==0);
     testProfile=3;
     gaokun_dp_register_offline();
+    CHECK_EQ(reservations,1u);
     auto *fb=external;
     CHECK(fb && !fb->isMainDisplay());
     if (!fb) return;
@@ -213,6 +215,39 @@ static void testExternalModeCallbacks() {
     CHECK(nativeDesktopStopFetch());rig.stream.stop();
     CHECK(nativeDesktopFinishDisconnect());
     CHECK_EQ(notices.size(),5u);
+    // Compact full-color fallback. All 256 values per channel must survive
+    // a scanout copy, including the last pixel; no 5:6:5 quantization.
+    const unsigned pitch=1920u*4u,cap=pitch*1080u;
+    std::vector<uint8_t> compact(cap+64u,0xcd),src(cap,0u);
+    auto fhdBytes=glueEdid1080();
+    rig.edid={};
+    std::memcpy(rig.edid.raw,fhdBytes.data(),128);
+    rig.edid.blocksRead=1;
+    rig.edid.transport=DpAuxStatus::Ok;
+    rig.edid.parse=parseEdid(rig.edid.raw,128,rig.edid.info);
+    CHECK(dpFindFhd60(rig.edid,rig.f));
+    in.front=in.back=DpScanSlot{compact.data(),cap,rig.addr,pitch,false};
+    in.control={};
+    CHECK_EQ(rig.pipe.prepareLinear(rig.f,rig.addr,pitch,&prep,false),DpDpuError::Ok);
+    CHECK_EQ(rig.stream.program(rig.f,kDpRateRbrKbps,4),DpStreamError::Ok);
+    CHECK_EQ(rig.pipe.kickoff(),DpDpuError::Ok);
+    CHECK(nativeDesktopConnect(desk,in));
+    CHECK_EQ(fb->bootW,1920u);
+    CHECK_EQ(fb->setDigitalOutMode(200,2001),kIOReturnBadArgument);
+    CHECK(!desk.dynamic());
+    for(unsigned x=0;x<256u;++x) {
+        src[x*4u]=src[x*4u+1]=src[x*4u+2]=uint8_t(x);src[x*4u+3]=0xff;
+    }
+    src[cap-1]=0x76;
+    const auto writes=rig.hw.dpu.writes.size();
+    CHECK(desk.present(desk.token(),&surface,pitch,src.data(),cap,++fakeTime));
+    CHECK(nativeDesktopFrame(desk.token(),++fakeTime,0,&a));
+    CHECK_EQ(rig.hw.dpu.writes.size(),writes);
+    CHECK(std::equal(src.begin(),src.end(),compact.begin()));
+    CHECK(std::all_of(compact.begin()+cap,compact.end(),[](uint8_t b){return b==0xcd;}));
+    CHECK(nativeDesktopStopFetch());rig.stream.stop();
+    CHECK(nativeDesktopFinishDisconnect());
+    CHECK_EQ(notices.size(),7u);
     fb->stop(externalNub);
     OSSafeReleaseNULL(external);
     OSSafeReleaseNULL(externalNub);

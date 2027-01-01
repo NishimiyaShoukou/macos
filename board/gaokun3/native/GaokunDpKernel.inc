@@ -174,36 +174,54 @@ static uint32_t gFirstDpMs=0;
 // Explicit run=0 or run=1 never opts into this automatic continuation.
 constexpr uint32_t kAutoAux=0x40u;
 static uint32_t gDp1Presented=0;
-// One manual reservation for the lifetime of this boot. Never recycle a
-// buffer on a failed stop. Allocation does not program the display or SMMU.
-static constexpr unsigned kNativeBytes=10240u*1440u;
+// R42b: reserve before the compositor and its large surfaces fragment low
+// physical memory. State 2 is a full QHD slot, 3 is the compact FHD slot.
+// Only the worker may opt into the latter, after the early QHD retry.
+static constexpr unsigned kNativePitch=2560u*4u,kFhdPitch=1920u*4u;
+static constexpr unsigned kNativeBytes=kNativePitch*1440u,kFhdBytes=kFhdPitch*1080u;
 static_assert(kNativeBytes==0x00e10000u && !(kNativeBytes&0x3fffu));
-static uint32_t gNativeState=0, gNativeAddress=0;
+static_assert(kFhdBytes==0x007e9000u && kFhdBytes<kNativeBytes);
+static uint32_t gNativeState=0, gNativeAddress=0, gNativeTries=0;
+static int gNativeError=0,gFullError=0;
 static IOBufferMemoryDescriptor *gNativeMem=nullptr;
 static uint8_t *gNativeCpu=nullptr;
-static bool nativeReady() {
-    return __atomic_load_n(&gNativeState,__ATOMIC_ACQUIRE)==2u;
+static unsigned nativeCapacity() {
+    const uint32_t state=__atomic_load_n(&gNativeState,__ATOMIC_ACQUIRE);
+    return state==2u?kNativeBytes:(state==3u?kFhdBytes:0u);
 }
-static int nativeAllocate() {
-    if (nativeReady()) return 0;
-    uint32_t state=0;
-    if (!__atomic_compare_exchange_n(&gNativeState,&state,1u,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)) return EBUSY;
+static bool nativeReady() { return nativeCapacity()==kNativeBytes; }
+static int nativeTrySlot(unsigned need) {
     const IOOptionBits opts=IOOptionBits(kIODirectionInOut)|IOOptionBits(kIOMemoryMapperNone)|
         IOOptionBits(kIOMemoryHostPhysicallyContiguous)|IOOptionBits(kIOMapWriteCombineCache);
-    auto *buf=IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,opts,kNativeBytes,0xffffc000ULL);
+    const unsigned rounded=(need+0x3fffu)&~0x3fffu;
+    auto *buf=IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,opts,rounded,0xffffc000ULL);
     IOByteCount bytes=0;
     uint64_t pa=buf?buf->getPhysicalSegment(0,&bytes,kIOMemoryMapperNone):0;
     auto *cpu=buf?static_cast<uint8_t *>(buf->getBytesNoCopy()):nullptr;
-    if (!cpu || (uintptr_t(cpu)&0x3fffu) || bytes<kNativeBytes || !pa || (pa&0x3fffu) ||
-        pa>0x100000000ULL-kNativeBytes || (pa<0xc8600000ULL && pa+kNativeBytes>0xc6200000ULL)) {
-        const bool failed=!buf;
+    // Mapping constraints apply to the physical segment. The compositor
+    // accesses its CPU alias only through naturally aligned 32/64-bit words.
+    if (!cpu || (uintptr_t(cpu)&7u) || bytes<need || !pa || (pa&0x3fffu) ||
+        pa>0x100000000ULL-rounded || (pa<0xc8600000ULL && pa+rounded>0xc6200000ULL)) {
+        const int rc=!buf ? ENOMEM : EINVAL;
         OSSafeReleaseNULL(buf);
-        __atomic_store_n(&gNativeState,0u,__ATOMIC_RELEASE);
-        return failed ? ENOMEM : EINVAL;
+        return rc;
     }
     gNativeMem=buf;gNativeCpu=cpu;gNativeAddress=uint32_t(pa);
-    __atomic_store_n(&gNativeState,2u,__ATOMIC_RELEASE);
     return 0;
+}
+static int nativeAllocate(bool compact=false) {
+    const unsigned cap=nativeCapacity();
+    if (cap) return (cap==kNativeBytes || compact) ? 0 : EBUSY;
+    uint32_t state=0;
+    if (!__atomic_compare_exchange_n(&gNativeState,&state,1u,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)) return EBUSY;
+    __atomic_add_fetch(&gNativeTries,1u,__ATOMIC_RELAXED);
+    int rc=nativeTrySlot(kNativeBytes);
+    __atomic_store_n(&gFullError,rc,__ATOMIC_RELAXED);
+    uint32_t ready=2u;
+    if (rc && compact) {ready=3u;rc=nativeTrySlot(kFhdBytes);}
+    __atomic_store_n(&gNativeError,rc,__ATOMIC_RELAXED);
+    __atomic_store_n(&gNativeState,rc?0u:ready,__ATOMIC_RELEASE);
+    return rc;
 }
 // R38 step 2: one small buffer forced below 3 GiB to test whether CB126's
 // stage-2 mapping is limited to a physical address range.
@@ -380,7 +398,7 @@ static void dpFinishThread(uint32_t route, bool completed) {
     if (__atomic_load_n(&gDpLatest,__ATOMIC_ACQUIRE) != route) dpSchedule();
 }
 static uint32_t dpRoute(const GaokunDp::GkDpEcState &ec, unsigned port) {
-    return ec.cc | (ec.mux << 2) | (ec.pin << 4) | (ec.hpd << 8) | 0x200u | (port ? kDpPortBit : 0u);
+    return unsigned(ec.cc) | (unsigned(ec.mux) << 2) | (unsigned(ec.pin) << 4) | (unsigned(ec.hpd) << 8) | 0x200u | (port ? kDpPortBit : 0u);
 }
 // Count transitions, not reports. A fast unplug/replug can have the same CC.
 // gDpEdgeSeq increments whenever CC, mux, or pin changes (or mux leaves DP-only)
@@ -845,13 +863,18 @@ static void dpProbeThread(void *, wait_result_t) {
                 if (modeBg==9u || modeBg==10u) {
                     auto path=dpProbeMdssSmmuRo();
                     if (modeBg==10u) {
+                        // A failed allocation must not modify the display route.
+                        if (!nativeCapacity()) {
+                            const int allocRc=nativeAllocate(true);
+                            appendFmt(reportBuf,reportCap,pos,"slot_retry=%d fb_cap=%u\n",allocRc,nativeCapacity());
+                            if (allocRc && !nativeCapacity()) return false;
+                        }
                         if (!gCb4S1Mem && path.trialRoute()) (void)cb4ArmStage1();
-                        if (!nativeReady()) (void)nativeAllocate();
                         path=dpProbeMdssSmmuRo();
                     }
                     appendFmt(reportBuf,reportCap,pos,"native_route=%u s1=%u fsr=%x/%x\n",
                               unsigned(path.trialRoute()),unsigned(path.stage1Route()),path.fsr,path.s2fsr);
-                    if (modeBg==10u && (!nativeReady() || !path.stage1Route())) return false;
+                    if (modeBg==10u && (!nativeCapacity() || !path.stage1Route())) return false;
                 }
                 if (early && modeBg==8u) {
                     const auto &id=res.edid.info;
@@ -894,7 +917,8 @@ static void dpProbeThread(void *, wait_result_t) {
 #if defined(GK3_DP_QHD_TPG) && GK3_DP_QHD_TPG
                 // Diagnostic only. Never change boot auto-arm, M3A, M3B or the scanout range.
                 if (modeBg == 2u || modeBg >= 5u) {
-                    if (res.dpcd.maxLinkRateKbps >= GaokunDp::kDpRateHbrKbps &&
+                    if ((modeBg!=10u || nativeReady()) &&
+                        res.dpcd.maxLinkRateKbps >= GaokunDp::kDpRateHbrKbps &&
                         GaokunDp::dpQhdTrialMode(res.edid,tpgMode) &&
                         (modeBg!=10u || GaokunDp::dpModeFitsLink(tpgMode,GaokunDp::kDpRateHbrKbps,4,24))) {
                         lcfg.desiredRateKbps = GaokunDp::kDpRateHbrKbps;
@@ -1200,9 +1224,11 @@ static void dpProbeThread(void *, wait_result_t) {
                         if (!dpUsbBusy()) hw.resetLink();
                         return false;
                     }
+                    const uint32_t scanStride=nativeSlot?(nativeReady()?kNativePitch:kFhdPitch):kStride;
+                    const uint32_t scanCap=nativeSlot?nativeCapacity():kSlotCap;
                     if (nativeSlot) {
-                        appendFmt(reportBuf,reportCap,pos,"native_slot=bgra8888 stride=10240 capacity=14745600 initial=%ux%u\n",
-                                  unsigned(mode.width),unsigned(mode.height));
+                        appendFmt(reportBuf,reportCap,pos,"native_slot=bgra8888 stride=%u capacity=%u initial=%ux%u\n",
+                                  scanStride,scanCap,unsigned(mode.width),unsigned(mode.height));
                         dpPhase(80,"native-qhd-map");
                         dpPublish(reportBuf);
                     } else if (preview) {
@@ -1236,15 +1262,16 @@ static void dpProbeThread(void *, wait_result_t) {
                     auto *frontMem = nativeSlot ? nullptr : IODeviceMemory::withRange(kFrontIova, kSlotCap);
                     IOMemoryMap *frontMap = frontMem ? frontMem->map(kIOMapAnywhere | kIOMapWriteCombineCache) : nullptr;
                     if (frontMem) frontMem->release();
-                    const uint32_t scanStride=nativeSlot?10240u:kStride;
-                    const uint32_t scanCap=nativeSlot?kNativeBytes:kSlotCap;
                     auto *cpu=nativeSlot?gNativeCpu:(frontMap?reinterpret_cast<uint8_t *>(frontMap->getVirtualAddress()):nullptr);
                     const uint32_t scanAddr=nativeSlot?gNativeAddress:kFrontIova;
-                    const bool mapsOk=cpu && (nativeSlot ? nativeReady() : frontMap && frontMap->getLength()>=scanCap);
+                    const bool mapsOk=cpu && (nativeSlot ?
+                        scanCap && scanStride>=uint32_t(mode.width)*4u &&
+                        uint64_t(scanStride)*mode.height<=scanCap :
+                        frontMap && frontMap->getLength()>=scanCap);
                     if (mapsOk) {
                         if (nativeSlot) {
                             auto *fcpu=reinterpret_cast<uint32_t *>(cpu);
-                            for (uint32_t i=0;i<2560u*1440u;++i) fcpu[i]=0xff101418u;
+                            for (uint32_t i=0;i<scanCap/4u;++i) fcpu[i]=0xff101418u;
                         } else {
                             auto *fcpu=reinterpret_cast<uint16_t *>(cpu);
                             for (uint32_t i=0;i<1920u*1080u;++i) fcpu[i]=0x10a3u;
@@ -1322,7 +1349,7 @@ static void dpProbeThread(void *, wait_result_t) {
                         vm.vBackPorch = mode.vBackPorch; vm.vTotal = mode.vTotal;
                         vm.refreshMilliHz = mode.refreshMilliHz; vm.refreshHz = 60u;
                         vm.hSyncPositive = mode.hSyncPositive; vm.vSyncPositive = mode.vSyncPositive;
-                        const bool liveTimings=nativeSlot && !nativeFhd &&
+                        const bool liveTimings=nativeSlot && nativeReady() && !nativeFhd &&
                             synthEdid.info.preferredModeIndex<synthEdid.info.modeCount;
                         const uint8_t initial=liveTimings ? synthEdid.info.preferredModeIndex : 0u;
                         synthEdid.info.modes[initial] = vm;
@@ -1417,9 +1444,9 @@ static void dpProbeThread(void *, wait_result_t) {
                                                   fc,vsyncOk,vsyncTicks,stats.submitted,stats.completed,stats.notifications,activeMode);
                                         if (nativeSlot) {
                                             appendFmt(reportBuf,reportCap,pos,
-                                                "qhd_native=%ux%u fmt=bgra8888 stride=10240 bytes=%u scaling=off\n"
+                                                "qhd_native=%ux%u fmt=bgra8888 stride=%u bytes=%u scaling=off\n"
                                                 "timing_id=%u switches=%u failures=%u cancelled=%u\n",
-                                                stats.width,stats.height,stats.height*10240u,
+                                                stats.width,stats.height,scanStride,stats.height*scanStride,
                                                 stats.timing,stats.switches,stats.failures,stats.cancelled);
                                         }
                                         dpPublish(reportBuf);
@@ -1751,7 +1778,7 @@ static int sysctlDpSwitch SYSCTL_HANDLER_ARGS {
     const auto lane=__atomic_load_n(&gDpPorts[dpIndex(r)].lane,__ATOMIC_ACQUIRE);
     const char *name=lane==kLaneUsb?"usb":lane==kLaneVideo?"dp":
         lane==kLaneUsbPreparing?"transition":lane==kLaneIdle?"idle":"fault";
-    snprintf(msg,sizeof(msg),"R42 step=%u mode=%u phase=%u mux=%u hpd=%u aux_ok=%u enabled=%u lane=%s parked=%u route=%u parks=%u resumes=%u errors=%u live_mode=%u first_dp_ms=%u wc=%u port=%u c0=0x%x c1=0x%x c1_ready=%u\n",
+    snprintf(msg,sizeof(msg),"R42b step=%u mode=%u phase=%u mux=%u hpd=%u aux_ok=%u enabled=%u lane=%s parked=%u route=%u parks=%u resumes=%u errors=%u live_mode=%u first_dp_ms=%u wc=%u port=%u c0=0x%x c1=0x%x c1_ready=%u fb_cap=%u fb_tries=%u full_rc=%d fb_rc=%d\n",
              __atomic_load_n(&gDpSubstep,__ATOMIC_ACQUIRE),dpMode(r),__atomic_load_n(&gDpPhase,__ATOMIC_ACQUIRE),(r>>2)&3u,(r>>8)&1u,
              unsigned(r && __atomic_load_n(&gDpAuxPassed,__ATOMIC_ACQUIRE)==r),
              __atomic_load_n(&gDpSwitchEnabled,__ATOMIC_ACQUIRE),name,
@@ -1763,7 +1790,10 @@ static int sysctlDpSwitch SYSCTL_HANDLER_ARGS {
              __atomic_load_n(&gDpLiveMode,__ATOMIC_ACQUIRE),__atomic_load_n(&gFirstDpMs,__ATOMIC_ACQUIRE),__atomic_load_n(&gNativeState,__ATOMIC_ACQUIRE),dpIndex(r),
              __atomic_load_n(&gDpPorts[0].wire,__ATOMIC_ACQUIRE),
              __atomic_load_n(&gDpPorts[1].wire,__ATOMIC_ACQUIRE),
-             __atomic_load_n(&gDp1Presented,__ATOMIC_ACQUIRE));
+             __atomic_load_n(&gDp1Presented,__ATOMIC_ACQUIRE),nativeCapacity(),
+             __atomic_load_n(&gNativeTries,__ATOMIC_RELAXED),
+             __atomic_load_n(&gFullError,__ATOMIC_RELAXED),
+             __atomic_load_n(&gNativeError,__ATOMIC_RELAXED));
     return SYSCTL_OUT(req,msg,strlen(msg)+1u);
 }
 SYSCTL_PROC(_kern, OID_AUTO, gaokun_dp_switch,
@@ -1789,7 +1819,7 @@ static void dpSchedule() {
     ec.mux = (route >> 2) & 3u;
     ec.pin = (route >> 4) & 15u;
     ec.hpd = (route >> 8) & 1u;
-    ec.irq = __atomic_load_n(&gDpIrq,__ATOMIC_ACQUIRE);
+    ec.irq = uint8_t(__atomic_load_n(&gDpIrq,__ATOMIC_ACQUIRE));
     // DP_ONLY programs all four lanes. A mixed USB/DP mux cannot use it.
     if (ec.mux != 2u || GaokunDp::gaokunDpProbeGate(1u, ec, dpUsbBusy()) !=
         GaokunDp::DpProbeStatus::Ok) return;
@@ -1814,6 +1844,13 @@ static void dpSchedule() {
 }
 
 } // namespace
+
+// Called once by the primary framebuffer startup, before the offline
+// display allocates its default surface. Allocation only, no MMIO or PHY.
+extern "C" void gaokun_dp_reserve_scanout(void) {
+    const int rc=nativeAllocate();
+    IOLog("GK3DP-R42b: early scanout rc=%d fb_cap=%u\n",rc,nativeCapacity());
+}
 
 // Only after Cover aborts a failed publication and verifies halt. Never on HPD.
 extern "C" bool gaokun_dp_usb_aborted(unsigned index, unsigned halted) {
