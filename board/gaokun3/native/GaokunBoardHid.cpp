@@ -41,6 +41,7 @@ void gaokun_hid_stats(char *,size_t);
 void gaokun_cover_input_stats(char *,size_t);
 void gaokun_trackpad_stats(char *,size_t);
 void gaokun_input_activity(void);
+void gaokun_pointer_activity(void);
 #if GK3_MAIN
 void gaokun_pen_report(const uint8_t *,unsigned);
 void gaokun_pen_disconnected(void);
@@ -413,8 +414,10 @@ class GaokunCoverIf final:public IOService {
                 bump(keys);
                 // A silent controller or an all-up startup packet must
                 // never hide the only usable login keyboard.
+                bool anyKey=r[1]!=0;
                 for(unsigned k=3;k<sizeof r;++k)
-                    if(r[k]>=4 && r[k]<=0x65){keyboardState(true);break;}
+                    if(r[k]>=4 && r[k]<=0x65){keyboardState(true);anyKey=true;break;}
+                if(anyKey) gaokun_input_activity();
             } else keyboardState(false);
             return;
         }
@@ -432,7 +435,10 @@ class GaokunCoverIf final:public IOService {
             const uint16_t usage=uint16_t(b[0])|(uint16_t(b[1])<<8);
             if(usage<=0x02ffu) {
                 uint8_t c[WN8030_CONSUMER_REPORT]={WN8030_CONSUMER_ID,b[0],b[1]};
-                if(hid->send(c,sizeof c)) bump(keys);
+                if(hid->send(c,sizeof c)) {
+                    bump(keys);
+                    if(usage) gaokun_input_activity();
+                }
             }
             return;
         }
@@ -440,7 +446,10 @@ class GaokunCoverIf final:public IOService {
             const uint16_t usage=uint16_t(b[1])|(uint16_t(b[2])<<8);
             if(usage<=0x02ffu) {
                 uint8_t c[WN8030_CONSUMER_REPORT]={WN8030_CONSUMER_ID,b[1],b[2]};
-                if(hid->send(c,sizeof c)) bump(keys);
+                if(hid->send(c,sizeof c)) {
+                    bump(keys);
+                    if(usage) gaokun_input_activity();
+                }
             }
             return;
         }
@@ -450,7 +459,12 @@ class GaokunCoverIf final:public IOService {
         uint64_t ns=0;
         absolutetime_to_nanoseconds(mach_absolute_time(),&ns);
         if(trackpad) {
-            gaokun_input_activity();
+            const bool physClick=(b[28]&1u)!=0u;
+            unsigned fingers=0u;
+            for(unsigned j=0;j<5;++j)
+                if((b[j*5]&3u)==3u) ++fingers;
+            if(physClick || fingers>=2u) gaokun_input_activity();
+            else if(fingers==1u) gaokun_pointer_activity();
             trackpad->frame(b,ns/1000000);
             return;
         }
@@ -560,6 +574,8 @@ class GaokunCoverIf final:public IOService {
             bump(pads);
             if(out[6] || out[7])bump(scrolls);
             if(previous!=out[1])bump(buttonEdges);
+            if(out[6] || out[7] || previous!=out[1] || physClick) gaokun_input_activity();
+            else gaokun_pointer_activity();
         }
         if(tapBtn && !pointer.buttons) {
             uint8_t dn[WN8030_POINTER_REPORT]={WN8030_POINTER_ID,tapBtn};
@@ -567,6 +583,7 @@ class GaokunCoverIf final:public IOService {
             if(hid->send(dn,sizeof dn) && hid->send(up,sizeof up)) {
                 bump(pads);
                 bump(buttonEdges);
+                gaokun_input_activity();
             }
         }
     }

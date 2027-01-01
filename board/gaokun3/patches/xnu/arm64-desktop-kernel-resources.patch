@@ -1,0 +1,29 @@
+Size BCM2837/gaokun3 kernel resources for the macOS desktop (medium + msgb_large)
+and enable CONFIG_SCHED_AUTO_JOIN in SCHED_BASE, matching MASTER.arm64.MacOSX.
+
+Previously config/MASTER.arm64.bcm2837 inherited iPhoneOS xsmall/msgb_small
+limits (CONFIG_VNODES=1024, CONFIG_TASK_MAX=512, CONFIG_THREAD_MAX=1536,
+NPTY=16, CONFIG_TCBHASHSIZE=128, CONFIG_IPC_KERNEL_MAP_SIZE=32M,
+CONFIG_IPC_TABLE_ENTRIES_SIZE_MAX=3M, CONFIG_MAX_CLUSTERS=4,
+CONFIG_MSG_BSIZE_REL=16K). Switching to medium + msgb_large restores desktop
+macOS sizing while keeping desiredvnodes dynamically scaled by sane_size
+(132,096 vnodes on 8 GB SKUs; 263,168 on 16 GB SKUs) and preserving
+config_embedded, config_pmap_ppl, and existing sleep/ABI boundaries.
+
+--- a/config/MASTER.arm64.bcm2837
++++ b/config/MASTER.arm64.bcm2837
+@@ -18,4 +18,4 @@
+ #
+ #  ARM_EXTRAS_BASE = [ config_pmap_ppl nos_arm_asm nos_arm_pmap ]
+-#  KERNEL_BASE =    [ arm64 xsmall msgb_small config_embedded config_code_signature_reconstitution config_requires_u32_munging config_darkboot ARM_EXTRAS_BASE ]
++#  KERNEL_BASE =    [ arm64 medium msgb_large config_embedded config_code_signature_reconstitution config_requires_u32_munging config_darkboot ARM_EXTRAS_BASE ]
+ #  KERNEL_RELEASE = [ KERNEL_BASE release ]
+@@ -73,7 +73,7 @@
+ #  MACH_RELEASE =   [ MACH_BASE config_skip_precise_user_kernel_time debugger_for_zone_info ]
+ #  MACH_DEV =       [ MACH_BASE config_skip_precise_user_kernel_time config_io_accounting config_task_suspend_stats ]
+ #  MACH_DEBUG =     [ MACH_BASE config_io_accounting importance_trace importance_debug config_task_suspend_stats ]
+-#  SCHED_BASE =     [ config_sched_timeshare_core config_sched_deferred_ast config_clutch config_sched_sfi config_taskwatch config_preadopt_tg ]
++#  SCHED_BASE =     [ config_sched_timeshare_core config_sched_deferred_ast config_clutch config_sched_sfi config_taskwatch config_preadopt_tg config_sched_auto_join ]
+ #  SCHED_RELEASE =  [ SCHED_BASE ]
+ #  SCHED_DEV =      [ SCHED_BASE ]
+ #  SCHED_DEBUG =    [ SCHED_BASE ]

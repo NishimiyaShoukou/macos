@@ -326,6 +326,153 @@ class MakeSharedApfsTests(unittest.TestCase):
             self.assertEqual(prior.read_bytes(), b"unrelated")
             self.assertFalse(list(root.glob(".gk3-seed-*")))
 
+    def test_preserved_data_flags_policy(self) -> None:
+        # Service-owned storage roots keep SF_RESTRICTED and drop UF_COMPRESSED.
+        self.assertEqual(
+            msa.compute_preserved_data_flags(
+                "System/Library/AssetsV2",
+                msa.SF_RESTRICTED | msa.UF_COMPRESSED | 0x4,
+                b"MobileAsset",
+            ),
+            msa.SF_RESTRICTED | 0x4,
+        )
+        # Library/GPUBundles stays unrestricted on the Data seed because PID 1
+        # mkdir() populates it before native_gpu_bundle_protect() locks down the bundle.
+        self.assertEqual(
+            msa.compute_preserved_data_flags(
+                "Library/GPUBundles",
+                msa.SF_RESTRICTED,
+                b"KernelExtensionManagement",
+            ),
+            0,
+        )
+        # Empty Apple-installer-only rootless xattrs (e.g. System, usr) and plain
+        # directories without a service storage class stay unrestricted.
+        self.assertEqual(msa.compute_preserved_data_flags("System", msa.SF_RESTRICTED, b""), 0)
+        self.assertEqual(msa.compute_preserved_data_flags("Users/gaokun", msa.SF_RESTRICTED, None), 0)
+
+    def test_parse_fsroot_rootless_xattrs_and_restricted_guard(self) -> None:
+        """Verify APFS_TYPE_XATTR parsing and fail-closed SF_RESTRICTED invariant."""
+        buf = bytearray()
+        records = []
+
+        def add_record(rtype: int, oid: int, xname: bytes | None, xflags: int, xdata: bytes) -> None:
+            ko = len(buf)
+            key = (rtype << 60) | oid
+            buf.extend(struct.pack("<Q", key))
+            if xname is not None:
+                buf.extend(struct.pack("<H", len(xname) + 1))
+                buf.extend(xname + b"\0")
+            kl = len(buf) - ko
+            vo = len(buf)
+            if xname is not None:
+                buf.extend(struct.pack("<HH", xflags, len(xdata)))
+                buf.extend(xdata)
+            else:
+                buf.extend(xdata)
+            vl = len(buf) - vo
+            records.append((ko, kl, vo, vl))
+
+        add_record(3, 100, None, 0, b"\0" * 16)
+        add_record(msa.APFS_TYPE_XATTR, 100, b"com.apple.rootless", msa.APFS_XATTR_DATA_EMBEDDED, b"MobileAsset")
+        add_record(msa.APFS_TYPE_XATTR, 101, b"com.apple.rootless", msa.APFS_XATTR_DATA_EMBEDDED, b"")
+        add_record(msa.APFS_TYPE_XATTR, 102, b"com.apple.decmpfs", msa.APFS_XATTR_DATA_EMBEDDED, b"ignored")
+        # Non-embedded (dstream) xattr must be ignored cleanly.
+        add_record(msa.APFS_TYPE_XATTR, 103, b"com.apple.rootless", 0x0001, b"dstream")
+
+        node = mock.Mock(level=0, data=bytes(buf), records=records)
+        index_node = mock.Mock(level=1, data=bytes(buf), records=records)
+        fake_lib = mock.Mock(TYPE_SHIFT=60, OBJ_ID_MASK=(1 << 60) - 1)
+        fake_lib.u64.side_effect = lambda b, at: struct.unpack_from("<Q", b, at)[0]
+
+        parsed = msa.parse_fsroot_rootless_xattrs([index_node, node], fake_lib)
+        self.assertEqual(parsed, {100: b"MobileAsset", 101: b""})
+
+        # Positive guard checks
+        msa.verify_restricted_rootless_invariant("System/Library/AssetsV2", msa.SF_RESTRICTED, b"MobileAsset", b"MobileAsset")
+        msa.verify_restricted_rootless_invariant("Library/GPUBundles", 0, b"KernelExtensionManagement", None)
+        # Negative fail-closed checks: never mark SF_RESTRICTED if xattr missing or mismatched
+        with self.assertRaisesRegex(RuntimeError, "without verified com.apple.rootless"):
+            msa.verify_restricted_rootless_invariant("System/Library/AssetsV2", msa.SF_RESTRICTED, b"MobileAsset", None)
+        with self.assertRaisesRegex(RuntimeError, "without verified com.apple.rootless"):
+            msa.verify_restricted_rootless_invariant("System/Library/AssetsV2", msa.SF_RESTRICTED, b"MobileAsset", b"Wrong")
+        with self.assertRaisesRegex(RuntimeError, "without verified com.apple.rootless"):
+            msa.verify_restricted_rootless_invariant("System", msa.SF_RESTRICTED, b"", b"")
+
+    def test_rootless_xattr_roundtrip_on_apfs_image(self) -> None:
+        """Verify zero-sudo com.apple.rootless xattr persistence across detach/remount and fsck_apfs -n."""
+        import plistlib
+
+        with tempfile.TemporaryDirectory(prefix="gk3-rootless-rt-") as td_str:
+            td = Path(td_str)
+            dmg = td / "data_seed.cdr"
+            mp = td / "mnt"
+            mp.mkdir()
+            subprocess.run(
+                [
+                    "hdiutil", "create", "-size", "16m", "-layout", "NONE",
+                    "-fs", "APFS", "-volname", "Data", "-type", "UDTO", str(dmg),
+                ],
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            if (td / "data_seed.cdr.cdr").is_file():
+                (td / "data_seed.cdr.cdr").rename(dmg)
+
+            att = plistlib.loads(
+                subprocess.check_output(
+                    ["hdiutil", "attach", "-nobrowse", "-mountpoint", str(mp), "-plist", str(dmg)],
+                    stderr=subprocess.DEVNULL,
+                )
+            )
+            dev = att["system-entities"][0]["dev-entry"]
+            try:
+                assets_v2 = mp / "System/Library/AssetsV2"
+                gpu_bundles = mp / "Library/GPUBundles"
+                assets_v2.mkdir(parents=True)
+                gpu_bundles.mkdir(parents=True)
+                msa.set_xattr_nofollow(assets_v2, msa.ROOTLESS_XATTR, b"MobileAsset")
+                msa.set_xattr_nofollow(gpu_bundles, msa.ROOTLESS_XATTR, b"KernelExtensionManagement")
+                self.assertEqual(msa.get_xattr_nofollow(assets_v2, msa.ROOTLESS_XATTR), b"MobileAsset")
+                self.assertEqual(
+                    msa.get_xattr_nofollow(gpu_bundles, msa.ROOTLESS_XATTR),
+                    b"KernelExtensionManagement",
+                )
+                self.assertIsNone(msa.get_xattr_nofollow(mp / "System", msa.ROOTLESS_XATTR))
+                link_dir = mp / "Library/Apple"
+                link_dir.symlink_to("/System/Library/Templates/Data/Library/Apple")
+                self.assertIsNone(msa.get_xattr_nofollow(link_dir, msa.ROOTLESS_XATTR))
+            finally:
+                subprocess.run(
+                    ["hdiutil", "detach", dev], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+                )
+
+            fsck = subprocess.run(["/sbin/fsck_apfs", "-n", str(dmg)], capture_output=True, text=True, check=True)
+            self.assertIn("appears to be OK", fsck.stdout)
+
+            att2 = plistlib.loads(
+                subprocess.check_output(
+                    ["hdiutil", "attach", "-readonly", "-nobrowse", "-mountpoint", str(mp), "-plist", str(dmg)],
+                    stderr=subprocess.DEVNULL,
+                )
+            )
+            dev2 = att2["system-entities"][0]["dev-entry"]
+            try:
+                self.assertEqual(
+                    msa.get_xattr_nofollow(mp / "System/Library/AssetsV2", msa.ROOTLESS_XATTR),
+                    b"MobileAsset",
+                )
+                self.assertEqual(
+                    msa.get_xattr_nofollow(mp / "Library/GPUBundles", msa.ROOTLESS_XATTR),
+                    b"KernelExtensionManagement",
+                )
+                self.assertIsNone(msa.get_xattr_nofollow(mp / "System", msa.ROOTLESS_XATTR))
+            finally:
+                subprocess.run(
+                    ["hdiutil", "detach", dev2], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

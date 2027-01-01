@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import ctypes
 import fcntl
 import getpass
 import hashlib
@@ -49,6 +50,17 @@ ROOT = Path(__file__).resolve().parents[1]
 PAGE = 4096
 UF_COMPRESSED = 0x00000020
 SF_RESTRICTED = 0x00080000
+APFS_TYPE_XATTR = 4
+APFS_XATTR_DATA_EMBEDDED = 0x0002
+ROOTLESS_XATTR = "com.apple.rootless"
+XATTR_NOFOLLOW = 0x0001
+
+# Library/GPUBundles is populated at PID 1 boot via mkdir(p, ...) in
+# native_gpu_addon_parents() before native_gpu_bundle_protect() applies
+# com.apple.rootless=KernelExtensionManagement + SF_RESTRICTED to the bundle
+# itself; keep its com.apple.rootless xattr while omitting SF_RESTRICTED on the
+# parent directory so first-boot plugin installation always succeeds.
+UNRESTRICTED_BOOTSTRAP_DIRS = frozenset({"Library/GPUBundles"})
 
 DEFAULT_GIB = 36
 DEFAULT_DATA_UUID = "E7B1C4A2-8280-4A01-9D3E-6A0C00160001"
@@ -375,11 +387,139 @@ def load_apfstools():
     return shared_apfs.reader()
 
 
-def prepare_readable_os_clone(os_dmg: Path, clone_dmg: Path, lib) -> dict[str, tuple[int, int, int, int]]:
+def compute_preserved_data_flags(rel: str, bflags: int, rootless_val: bytes | None) -> int:
+    """Return APFS bsd_flags to persist on a Data volume template entry.
+
+    Preserves SF_RESTRICTED on service-owned com.apple.rootless storage roots
+    (such as MobileAsset on System/Library/AssetsV2) so SIP recognizes the
+    storage class and allows daemons like mobileassetd to commit and unlink
+    restricted staging directories instead of leaking duplicates. Excludes
+    UNRESTRICTED_BOOTSTRAP_DIRS written via PID 1 mkdir() during early boot.
+    """
+    keep_restricted = bool(
+        (bflags & SF_RESTRICTED)
+        and rootless_val
+        and rel not in UNRESTRICTED_BOOTSTRAP_DIRS
+    )
+    return (bflags & ~(SF_RESTRICTED | UF_COMPRESSED)) | (SF_RESTRICTED if keep_restricted else 0)
+
+
+_LIBSYSTEM = None
+
+
+def set_xattr_nofollow(path: Path, name: str, value: bytes) -> None:
+    """Write an extended attribute directly on path without following symlinks."""
+    global _LIBSYSTEM
+    if _LIBSYSTEM is None:
+        lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+        lib.setxattr.argtypes = [
+            ctypes.c_char_p,
+            ctypes.c_char_p,
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+            ctypes.c_uint32,
+            ctypes.c_int,
+        ]
+        lib.setxattr.restype = ctypes.c_int
+        _LIBSYSTEM = lib
+    raw_path = os.fsencode(path)
+    raw_name = name.encode("utf-8")
+    buf = ctypes.create_string_buffer(value, len(value)) if value else None
+    rc = _LIBSYSTEM.setxattr(raw_path, raw_name, buf, len(value), 0, XATTR_NOFOLLOW)
+    if rc != 0:
+        err = ctypes.get_errno()
+        raise OSError(err, os.strerror(err), str(path))
+
+
+def get_xattr_nofollow(path: Path, name: str) -> bytes | None:
+    """Read an extended attribute on path without following symlinks, or None if absent."""
+    global _LIBSYSTEM
+    if _LIBSYSTEM is None:
+        lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+        lib.setxattr.argtypes = [
+            ctypes.c_char_p,
+            ctypes.c_char_p,
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+            ctypes.c_uint32,
+            ctypes.c_int,
+        ]
+        lib.setxattr.restype = ctypes.c_int
+        _LIBSYSTEM = lib
+    if not hasattr(_LIBSYSTEM, "_getxattr_configured"):
+        _LIBSYSTEM.getxattr.argtypes = [
+            ctypes.c_char_p,
+            ctypes.c_char_p,
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+            ctypes.c_uint32,
+            ctypes.c_int,
+        ]
+        _LIBSYSTEM.getxattr.restype = ctypes.c_ssize_t
+        _LIBSYSTEM._getxattr_configured = True
+    raw_path = os.fsencode(path)
+    raw_name = name.encode("utf-8")
+    size = _LIBSYSTEM.getxattr(raw_path, raw_name, None, 0, 0, XATTR_NOFOLLOW)
+    if size < 0:
+        err = ctypes.get_errno()
+        if err == 93:  # ENOATTR on Darwin
+            return None
+        raise OSError(err, os.strerror(err), str(path))
+    if size == 0:
+        return b""
+    buf = ctypes.create_string_buffer(size)
+    got = _LIBSYSTEM.getxattr(raw_path, raw_name, buf, size, 0, XATTR_NOFOLLOW)
+    if got < 0:
+        err = ctypes.get_errno()
+        raise OSError(err, os.strerror(err), str(path))
+    return buf.raw[:got]
+
+
+def parse_fsroot_rootless_xattrs(fs_nodes, lib) -> dict[int, bytes]:
+    """Extract inline com.apple.rootless xattr values keyed by APFS inode ID."""
+    rootless_by_ino: dict[int, bytes] = {}
+    for node in fs_nodes:
+        if node.level:
+            continue
+        for ko, _, vo, _ in node.records:
+            k = lib.u64(node.data, ko)
+            if (k >> lib.TYPE_SHIFT) != APFS_TYPE_XATTR:
+                continue
+            oid = k & lib.OBJ_ID_MASK
+            nlen = struct.unpack_from("<H", node.data, ko + 8)[0]
+            xname = bytes(node.data[ko + 10 : ko + 10 + nlen]).rstrip(b"\0").decode("utf-8", "replace")
+            if xname != ROOTLESS_XATTR:
+                continue
+            xflags, xdlen = struct.unpack_from("<HH", node.data, vo)
+            if xflags & APFS_XATTR_DATA_EMBEDDED:
+                rootless_by_ino[oid] = bytes(node.data[vo + 4 : vo + 4 + xdlen])
+    return rootless_by_ino
+
+
+def verify_restricted_rootless_invariant(
+    rel_path: str,
+    want_flags: int,
+    want_rootless: bytes | None,
+    got_rootless: bytes | None,
+) -> None:
+    """Refuse to persist SF_RESTRICTED unless the matching com.apple.rootless xattr is on disk."""
+    if not (want_flags & SF_RESTRICTED):
+        return
+    if not want_rootless or got_rootless != want_rootless:
+        raise RuntimeError(
+            f"refusing to set SF_RESTRICTED without verified {ROOTLESS_XATTR} on {rel_path}: "
+            f"want={want_rootless!r} got={got_rootless!r}"
+        )
+
+
+def prepare_readable_os_clone(
+    os_dmg: Path, clone_dmg: Path, lib
+) -> tuple[dict[str, tuple[int, int, int, int]], dict[str, bytes]]:
     """Create an instant APFS CoW clone of os_dmg, capture exact Apple (uid, gid, imode, flags)
-    for every inode under /System/Library/Templates/Data from the raw fsroot B-tree, and relax
-    permissions in the throwaway clone so non-root VFS mounts can read 0700/0440 entries and
-    transparently decompress UF_COMPRESSED (decmpfs) files without sudo."""
+    and service com.apple.rootless xattrs for every inode under /System/Library/Templates/Data
+    from the raw fsroot B-tree, and relax permissions in the throwaway clone so non-root VFS
+    mounts can read 0700/0440 entries and transparently decompress UF_COMPRESSED (decmpfs) files
+    without sudo."""
     if subprocess.run(["/bin/cp", "-c", str(os_dmg), str(clone_dmg)]).returncode != 0:
         shutil.copyfile(os_dmg, clone_dmg)
 
@@ -398,6 +538,7 @@ def prepare_readable_os_clone(os_dmg: Path, clone_dmg: Path, lib) -> dict[str, t
     fs_nodes = lib.read_tree(bs, lib.u64(apsb, lib.APSB_ROOT_TREE), omap)
     inodes: dict[int, tuple[object, int]] = {}
     children: dict[int, list[tuple[str, int]]] = {}
+    rootless_by_ino = parse_fsroot_rootless_xattrs(fs_nodes, lib)
     for n in fs_nodes:
         if n.level:
             continue
@@ -424,12 +565,21 @@ def prepare_readable_os_clone(os_dmg: Path, clone_dmg: Path, lib) -> dict[str, t
         cur = dict(children[cur])[part]
 
     orig_meta: dict[str, tuple[int, int, int, int]] = {}
+    orig_rootless: dict[str, bytes] = {}
     stack = [("", cur)]
     while stack:
         rel, ino = stack.pop()
         n, vo = inodes[ino]
         bflags, uid, gid, cm = struct.unpack_from("<IIIH", n.data, vo + 68)
-        orig_meta[rel] = (uid, gid, stat.S_IMODE(cm), bflags & ~(SF_RESTRICTED | UF_COMPRESSED))
+        rval = rootless_by_ino.get(ino)
+        if rval:
+            orig_rootless[rel] = rval
+        orig_meta[rel] = (
+            uid,
+            gid,
+            stat.S_IMODE(cm),
+            compute_preserved_data_flags(rel, bflags, rval),
+        )
         struct.pack_into("<IIH", n.data, vo + 72, my_uid, my_gid, (cm & 0o170000) | 0o755)
         dirty.add(n)
         if stat.S_ISDIR(cm):
@@ -441,7 +591,7 @@ def prepare_readable_os_clone(os_dmg: Path, clone_dmg: Path, lib) -> dict[str, t
     img.map.flush()
     img.map.close()
     img.handle.close()
-    return orig_meta
+    return orig_meta, orig_rootless
 
 
 def remove_volume_logs(mount: Path) -> None:
@@ -470,7 +620,7 @@ def build_rootless_data_cdr(
     with tempfile.TemporaryDirectory(prefix="gk3-data-", dir=out_cdr.parent) as td_str:
         td = Path(td_str)
         clone_dmg = td / "os_readable.dmg"
-        orig_meta = prepare_readable_os_clone(os_dmg, clone_dmg, lib)
+        orig_meta, orig_rootless = prepare_readable_os_clone(os_dmg, clone_dmg, lib)
         os_mnt = td / "os"
         os_mnt.mkdir()
         att_os = plistlib.loads(
@@ -480,6 +630,7 @@ def build_rootless_data_cdr(
         )
         os_dev = att_os["system-entities"][0]["dev-entry"]
         desired_meta: dict[str, tuple[int, int, int, int]] = {"": orig_meta[""]}
+        applied_rootless: dict[str, bytes] = {}
         try:
             template = os_mnt / TEMPLATE_REL
             if not (os_mnt / "sbin/launchd").is_file() or not template.is_dir():
@@ -530,6 +681,10 @@ def build_rootless_data_cdr(
                             desired_meta[rel_d] = (o_uid, o_gid, o_mode, 0)
                         else:
                             dst_d.mkdir(exist_ok=True)
+                            if rel_d in orig_rootless:
+                                rval = orig_rootless[rel_d]
+                                set_xattr_nofollow(dst_d, ROOTLESS_XATTR, rval)
+                                applied_rootless[rel_d] = rval
                             desired_meta[rel_d] = (o_uid, o_gid, o_mode, o_flags)
                             kept_subdirs.append(d)
                     dirs[:] = kept_subdirs
@@ -548,6 +703,10 @@ def build_rootless_data_cdr(
                         elif stat.S_ISREG(st.st_mode):
                             if rel_f.startswith(KEEP_PREFIXES):
                                 shutil.copyfile(src_f, dst_f)
+                                if rel_f in orig_rootless:
+                                    rval = orig_rootless[rel_f]
+                                    set_xattr_nofollow(dst_f, ROOTLESS_XATTR, rval)
+                                    applied_rootless[rel_f] = rval
                                 desired_meta[rel_f] = (o_uid, o_gid, o_mode, o_flags)
                             else:
                                 os.symlink(f"/{TEMPLATE_REL}/{rel_f}", dst_f)
@@ -651,7 +810,7 @@ def build_rootless_data_cdr(
                         for part in ("English.lproj", "Non_localized"):
                             key = f"{USER_TEMPLATE_REL}/{part}/{sub_rel}"
                             if key in orig_meta:
-                                return (orig_meta[key][2], orig_meta[key][3])
+                                return (orig_meta[key][2], orig_meta[key][3] & ~SF_RESTRICTED)
                         return (fallback_mode, 0)
 
                     for cur_h, h_dirs, h_files in os.walk(home_dir, followlinks=False):
@@ -710,6 +869,7 @@ def build_rootless_data_cdr(
         vol = lib.Volume(bs, blk, apsb, files=True)
         inodes: dict[int, tuple[object, int]] = {}
         parent_map: dict[int, list[tuple[str, int]]] = {}
+        data_rootless_by_ino = parse_fsroot_rootless_xattrs(vol.fs_nodes, lib)
         for node in vol.fs_nodes:
             if node.level:
                 continue
@@ -738,10 +898,19 @@ def build_rootless_data_cdr(
 
         dirty_nodes = set()
         rewritten = 0
+        restricted_rewritten = 0
         for rel_path, (want_uid, want_gid, want_imode, want_flags) in desired_meta.items():
             ino = path_to_ino.get(rel_path)
             if ino is None or ino not in inodes:
                 continue
+            verify_restricted_rootless_invariant(
+                rel_path,
+                want_flags,
+                applied_rootless.get(rel_path),
+                data_rootless_by_ino.get(ino),
+            )
+            if want_flags & SF_RESTRICTED:
+                restricted_rewritten += 1
             node, vo = inodes[ino]
             cur_mode = struct.unpack_from("<H", node.data, vo + 80)[0]
             new_mode = (cur_mode & 0o170000) | (want_imode & 0o7777)
@@ -756,7 +925,11 @@ def build_rootless_data_cdr(
         img.map.flush()
         img.map.close()
         img.handle.close()
-        log(f"rewrote {rewritten} APFS Data inodes across {len(dirty_nodes)} B-tree leaf blocks; running fsck_apfs...")
+        log(
+            f"rewrote {rewritten} APFS Data inodes ({len(applied_rootless)} {ROOTLESS_XATTR} xattrs, "
+            f"{restricted_rewritten} SF_RESTRICTED service roots) across {len(dirty_nodes)} B-tree leaf blocks; "
+            "running fsck_apfs..."
+        )
         subprocess.run(["/sbin/fsck_apfs", "-n", str(scratch_cdr)], check=True)
         scratch_cdr.replace(out_cdr)
 

@@ -463,6 +463,48 @@ class TestGpuMenu(unittest.TestCase):
             kernel.read_bytes.return_value = b"gk-dcvs-video\0vcalm=%u"
             package.validate_gpu_options(package.effective(f"gk-dcvs-video={value}"), kernel)
 
+    def test_hw_cursor_option_and_kernel_support(self):
+        daily = (ROOT / "board/gaokun3/configs/rework-daily.args").read_text().strip()
+        profile = (ROOT / "board/gaokun3/native/GaokunProfile.def").read_text()
+        self.assertEqual(package.HW_CURSOR, "gk-hw-cursor")
+        self.assertIn(package.HW_CURSOR, package.EXPERIMENTS)
+        self.assertNotIn("gk-hw-cursor", self.arguments(daily))
+        self.assertNotIn("gk-hw-cursor", profile)
+        self.assertNotIn("gk-hw-cursor", self.arguments(UBWC))
+        for value in ("0", "1", "2"):
+            self.assertEqual(self.arguments(f"{UBWC} gk-hw-cursor={value}")["gk-hw-cursor"], value)
+            self.assertEqual(package.options(f"gk-hw-cursor={value}")["gk-hw-cursor"], value)
+        for bad in ("gk-hw-cursor=3", "gk-hw-cursor=02", "gk-hw-cursor=yes", "gk-hw-cursor=", "gk-hw-cursor=0 gk-hw-cursor=1"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                package.options(bad)
+
+        kernel = mock.Mock()
+        # Omitting gk-hw-cursor keeps old kernels valid without reading bytes.
+        package.validate_gpu_options({}, kernel)
+        kernel.read_bytes.assert_not_called()
+
+        # gk-hw-cursor=0 and gk-hw-cursor=1 require base markers; gk-hw-cursor=2
+        # additionally requires read-only diagnostic mode markers so an older kernel
+        # cannot accidentally treat =2 as active mode.
+        for value in ("0", "1"):
+            for stale in (b"", b"gk-hw-cursor\0", b"GaokunDpuCursor\0"):
+                kernel.read_bytes.return_value = stale
+                with self.subTest(value=value, stale=stale), self.assertRaises(ValueError):
+                    package.validate_gpu_options(package.effective(f"gk-hw-cursor={value}"), kernel)
+            kernel.read_bytes.return_value = b"gk-hw-cursor\0GaokunDpuCursor\0"
+            package.validate_gpu_options(package.effective(f"gk-hw-cursor={value}"), kernel)
+
+        for stale in (
+            b"",
+            b"gk-hw-cursor\0GaokunDpuCursor\0",
+            b"gk-hw-cursor\0GaokunDpuCursor\0mode=diag",
+            b"gk-hw-cursor\0GaokunDpuCursor\0VBIF ok=%u",
+        ):
+            kernel.read_bytes.return_value = stale
+            with self.subTest(value="2", stale=stale), self.assertRaises(ValueError):
+                package.validate_gpu_options(package.effective("gk-hw-cursor=2"), kernel)
+        kernel.read_bytes.return_value = b"gk-hw-cursor\0GaokunDpuCursor\0mode=diag\0VBIF ok=%u"
+        package.validate_gpu_options(package.effective("gk-hw-cursor=2"), kernel)
 
 if __name__ == "__main__":
     unittest.main()

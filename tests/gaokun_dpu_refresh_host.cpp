@@ -11,6 +11,7 @@
 //     with all ordered DSI writes wrapped inside ops.critical (gShortenLock) in
 //     active lines [87, kVactiveEnd], and fail-closed on bus faults or scan stall.
 #include "../board/gaokun3/display/GaokunDpuRefresh.h"
+#include "../board/gaokun3/native/GaokunTouchStats.h"
 
 #include <assert.h>
 #include <stdint.h>
@@ -58,6 +59,7 @@ struct PanelSim {
     bool failDsi1Write        = false;
     bool slipVfpOnFirstCrit   = false;
     bool vfpSlippedOnce       = false;
+    bool stallOnNext25ms      = false;
     unsigned extraFlushDelayFrames = 0U; // hold CTL_FLUSH BIT(31) pending N extra VSyncs
     bool requireCriticalOnDsi = true;
 
@@ -68,6 +70,8 @@ struct PanelSim {
     unsigned gateReleases      = 0U;
     bool gateHeld              = false;
     bool gateHeldDuring25ms    = false;
+    unsigned delay25msCalls    = 0U;
+    unsigned delay50msCalls    = 0U;
     unsigned dsiWrites         = 0U;
     unsigned dsiWritesOutsideCrit = 0U;
     unsigned dsiWritesOutsideActive = 0U;
@@ -80,7 +84,16 @@ struct PanelSim {
     uint32_t dsi1Vt() const { return (dsi1Total >> 16) + 1U; }
 
     void advanceUs(uint32_t us) {
-        if (us == 25000U && gateHeld) gateHeldDuring25ms = true;
+        if (us == kWarmVerifyUs) {
+            ++delay25msCalls;
+            if (gateHeld) gateHeldDuring25ms = true;
+            if (stallOnNext25ms) {
+                stallOnNext25ms = false;
+                stallScan = true;
+            }
+        } else if (us == kColdVerifyUs) {
+            ++delay50msCalls;
+        }
         if (stallScan) return;
         // SC8280XP dual-DSI DSC line period is ~3.046 us/line (2736 lines = 8333 us).
         // Use 3 us/line (exact enough and deterministic for all windows).
@@ -248,6 +261,12 @@ bool simAdopt(void *ctx) {
     auto &sim = *static_cast<PanelSim *>(ctx);
     ++sim.adoptCalls;
     return true;
+}
+
+bool simAdoptFail(void *ctx) {
+    auto &sim = *static_cast<PanelSim *>(ctx);
+    ++sim.adoptCalls;
+    return false;
 }
 
 void simCritical(void *ctx, bool enter) {
@@ -692,6 +711,171 @@ void testUnretiredIntfFlushFailsClosedAcrossDelaySweep() {
     }
 }
 
+void testRuntimeRateWarmStateMachine() {
+    GaokunRuntimeRate rr{};
+    rr.enable();
+    assert(rr.isWarmAllowed());
+    assert(!rr.isWarmProven());
+    assert(!rr.canWarmUpshift(false, 0U, 0U));
+
+    // Must NOT latch warmProven without panel adoption, or on any error/reprobe/arm.
+    rr.noteUpshift(false, false, 120U, 0U, 0U, 0U);
+    assert(!rr.isWarmProven() && rr.coldUps == 0U && rr.warmUps == 0U);
+
+    rr.noteUpshift(true, false, 120U, 0U, 1U, 0U); // reprobeScan120 ran
+    assert(!rr.isWarmProven() && rr.coldUps == 0U);
+
+    rr.noteUpshift(true, false, 120U, 0U, 0U, 1U); // armRawScan120 ran
+    assert(!rr.isWarmProven() && rr.coldUps == 0U);
+
+    rr.noteUpshift(true, false, 60U, 2U, 0U, 0U);  // touch rollback
+    assert(!rr.isWarmProven() && rr.coldUps == 0U);
+
+    rr.noteUpshift(true, false, 120U, 5U, 0U, 0U); // rollbackBlocked
+    assert(!rr.isWarmProven() && rr.coldUps == 0U);
+
+    // First clean cold proof latches warmProven and increments coldUps.
+    rr.noteUpshift(true, false, 120U, 0U, 0U, 0U);
+    assert(rr.isWarmProven() && rr.coldUps == 1U && rr.warmUps == 0U);
+    assert(rr.canWarmUpshift(false, 0U, 0U));
+    assert(!rr.canWarmUpshift(true, 0U, 0U));  // loss=true never uses warm
+    assert(!rr.canWarmUpshift(false, 1U, 0U)); // prior reprobe disqualifies warm
+    assert(!rr.canWarmUpshift(false, 0U, 1U)); // prior raw arm disqualifies warm
+
+    // Clean warm upshift preserves warmProven and increments warmUps.
+    rr.noteUpshift(true, true, 120U, 0U, 0U, 0U);
+    assert(rr.isWarmProven() && rr.coldUps == 1U && rr.warmUps == 1U);
+
+    // gk-warm-rate=0 rollback immediately clears warmProven and blocks re-latching.
+    rr.setWarmAllowed(false);
+    assert(!rr.isWarmAllowed() && !rr.isWarmProven());
+    assert(!rr.canWarmUpshift(false, 0U, 0U));
+    rr.noteUpshift(true, false, 120U, 0U, 0U, 0U);
+    assert(!rr.isWarmProven() && rr.coldUps == 2U && rr.warmUps == 1U);
+
+    // Re-enabling allows cold proof again; invalidateWarm() clears fail-closed.
+    rr.setWarmAllowed(true);
+    rr.noteUpshift(true, false, 120U, 0U, 0U, 0U);
+    assert(rr.isWarmProven() && rr.coldUps == 3U);
+    rr.invalidateWarm();
+    assert(!rr.isWarmProven() && !rr.canWarmUpshift(false, 0U, 0U));
+}
+
+void testWarmUpshift25msVerifyAndFiveRoundTrips() {
+    PanelSim sim{};
+    MdssBus mdss{&sim};
+    SimRwBus dpu{&sim}, dsi0{&sim}, dsi1{&sim};
+    GateCtx gate{&sim};
+    Retiming ops{&sim, simAdopt, simCritical, false};
+    TimingReceipt receipt{};
+
+    // Cold proof uses 50 ms verify and postScan callback.
+    {
+        Survey s{};
+        SwitchReport up{}, down{};
+        const char *rUp = switchTo120Hz(mdss, dpu, dsi0, dsi1, s, up,
+                                        postScanOk, nullptr, &receipt,
+                                        simGate, &gate, &ops);
+        assert(strcmp(rUp, "latched") == 0);
+        assert(sim.delay50msCalls == 1U && sim.delay25msCalls == 0U);
+        assert(up.fcDelta >= 5U);
+        const char *rDown = restoreOnTouchLoss(mdss, dpu, dsi0, dsi1, receipt, down,
+                                               simGate, &gate, &ops);
+        assert(strcmp(rDown, "restored") == 0);
+        assert(sim.delay25msCalls == 1U);
+    }
+
+    // Five warm round trips: postScan==nullptr, 25 ms warm verify, zero 50 ms waits,
+    // zero mismatched frames, zero gate held during 25 ms verify.
+    ops.warm = true;
+    for (unsigned round = 0U; round < 5U; ++round) {
+        Survey s{};
+        SwitchReport up{}, down{};
+        const unsigned d25Before = sim.delay25msCalls;
+        const char *rUp = switchTo120Hz(mdss, dpu, dsi0, dsi1, s, up,
+                                        nullptr, nullptr, &receipt,
+                                        simGate, &gate, &ops);
+        assert(strcmp(rUp, "latched") == 0);
+        assert(receipt.armed && receipt.ordered);
+        assert(up.writesMask == 0x3fU);
+        assert(up.activeLine >= 87U && up.activeLine <= kVactiveEnd);
+        assert(up.fcDelta >= 2U);
+        assert(sim.delay50msCalls == 1U);
+        assert(sim.delay25msCalls == d25Before + 1U);
+        assert(sim.activeIntf1Vt == kVtotal120Hz && sim.dsi0Total == kDsi120Total);
+
+        const char *rDown = restoreOnTouchLoss(mdss, dpu, dsi0, dsi1, receipt, down,
+                                               simGate, &gate, &ops);
+        assert(strcmp(rDown, "restored") == 0);
+        assert(!receipt.armed && down.rollbackVerified && !down.lengthenFallback);
+        assert(sim.delay25msCalls == d25Before + 2U);
+    }
+    assert(sim.mismatchedFrames == 0U);
+    assert(sim.dsiWritesOutsideCrit == 0U);
+    assert(sim.dsiWritesOutsideActive == 0U);
+    assert(sim.dsiWritesWhileFlushPending == 0U);
+    assert(!sim.gateHeld && !sim.gateHeldDuring25ms && sim.criticalDepth == 0);
+}
+
+void testColdOpsRejectsNullPostScanFailClosed() {
+    PanelSim sim{};
+    MdssBus mdss{&sim};
+    SimRwBus dpu{&sim}, dsi0{&sim}, dsi1{&sim};
+    GateCtx gate{&sim};
+    Retiming ops{&sim, simAdopt, simCritical, false}; // warm == false!
+    Survey s{};
+    SwitchReport rep{};
+    TimingReceipt receipt{};
+
+    const char *res = switchTo120Hz(mdss, dpu, dsi0, dsi1, s, rep,
+                                    nullptr, nullptr, &receipt,
+                                    simGate, &gate, &ops);
+    assert(strcmp(res, "panel-geometry") == 0);
+    assert(!receipt.armed && rep.writesMask == 0U && sim.dsiWrites == 0U);
+    assert(sim.adoptCalls == 0U && !sim.gateHeld && sim.criticalDepth == 0);
+}
+
+void testWarmUpshiftStallRollsBackFailClosed() {
+    PanelSim sim{};
+    MdssBus mdss{&sim};
+    SimRwBus dpu{&sim}, dsi0{&sim}, dsi1{&sim};
+    GateCtx gate{&sim};
+    Retiming ops{&sim, simAdopt, simCritical, true};
+    Survey s{};
+    SwitchReport rep{};
+    TimingReceipt receipt{};
+
+    // Freeze scan progression right as the 25 ms warm verify window begins.
+    sim.stallOnNext25ms = true;
+    const char *res = switchTo120Hz(mdss, dpu, dsi0, dsi1, s, rep,
+                                    nullptr, nullptr, &receipt,
+                                    simGate, &gate, &ops);
+    assert(strcmp(res, "stalled-rollback") == 0);
+    assert(!receipt.armed && rep.rolledBack && !rep.rollbackVerified);
+    assert(sim.delay25msCalls >= 1U && sim.delay50msCalls == 0U);
+    assert(sim.shadowIntf1Vs == kHt * kVtotal60Hz && sim.shadowIntf2Vs == kHt * kVtotal60Hz);
+    assert(sim.dsi0Total == kDsi60Total && sim.dsi1Total == kDsi60Total);
+    assert(!sim.gateHeld && sim.criticalDepth == 0);
+}
+
+void testWarmUpshiftAdoptFailureRejectsBeforeWrites() {
+    PanelSim sim{};
+    MdssBus mdss{&sim};
+    SimRwBus dpu{&sim}, dsi0{&sim}, dsi1{&sim};
+    GateCtx gate{&sim};
+    Retiming ops{&sim, simAdoptFail, simCritical, true};
+    Survey s{};
+    SwitchReport rep{};
+    TimingReceipt receipt{};
+
+    const char *res = switchTo120Hz(mdss, dpu, dsi0, dsi1, s, rep,
+                                    nullptr, nullptr, &receipt,
+                                    simGate, &gate, &ops);
+    assert(strcmp(res, "panel-dcs") == 0);
+    assert(!receipt.armed && rep.writesMask == 0U && sim.dsiWrites == 0U);
+    assert(sim.adoptCalls == 1U && !sim.gateHeld && sim.criticalDepth == 0);
+}
+
 } // namespace
 
 int main() {
@@ -706,6 +890,11 @@ int main() {
     testLegacyNonOrderedAndErrorGuards();
     testDirectRestoreCausesMismatchDiscriminatingControl();
     testUnretiredIntfFlushFailsClosedAcrossDelaySweep();
-    printf("PASS gaokun_dpu_refresh_host (11 scenarios, 0 ordered INTF/DSI mismatches)\n");
+    testRuntimeRateWarmStateMachine();
+    testWarmUpshift25msVerifyAndFiveRoundTrips();
+    testColdOpsRejectsNullPostScanFailClosed();
+    testWarmUpshiftStallRollsBackFailClosed();
+    testWarmUpshiftAdoptFailureRejectsBeforeWrites();
+    printf("PASS gaokun_dpu_refresh_host (16 scenarios, 0 ordered INTF/DSI mismatches)\n");
     return 0;
 }

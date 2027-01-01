@@ -722,6 +722,53 @@ def adapt_ath11k_ps(src):
     return src.replace(old, new, 1)
 
 
+def adapt_mainline_scan(src):
+    """Expose nw_wifi_scan_frequencies_queued(..., int *out_queued) so callers
+    can distinguish an actually queued scan (ui.operation = NW_CONTROL_SCAN_REQUEST,
+    scan_waiting = true -> *out_queued = 1) from coalesced (scan_waiting == true)
+    and ACK-only (ui.operation busy -> scan_ack_pending = true) returns that both
+    return 0 without queuing a new scan."""
+    old = (
+        "int nw_wifi_scan_frequencies(const u8 *ssid, size_t length, const u32 *mhz, size_t count) {\n"
+        "  if (length > 32 || (length && !ssid) || count > NW_WIFI_SCAN_FREQUENCIES_MAX || (count && !mhz)) return -EINVAL;\n"
+        "  for (size_t i = 0; i < count; i++) if (mhz[i] < 2400 || mhz[i] > 7125) return -EINVAL;\n"
+        "  lx_shared_spin_lock(&boundary_lock);\n"
+        "  if (stopping || !radio.enabled) { lx_shared_spin_unlock(&boundary_lock); return -ENETDOWN; }\n"
+        "  if (scan_waiting) { lx_shared_spin_unlock(&boundary_lock); return 0; } /* Coalesce duplicate UI scan requests. */\n"
+        "  if (!ui.operation || ui.operation == NW_CONTROL_SCAN_REQUEST) {\n"
+        "    memzero_explicit(&ui, sizeof(ui)); ui.operation = NW_CONTROL_SCAN_REQUEST;\n"
+        "    ui.ssid_length = length; if (length) memcpy(ui.ssid, ssid, length);\n"
+        "    ui.scan_frequency_count = count; for (size_t i = 0; i < count; i++) ui.scan_frequencies[i] = mhz[i];\n"
+        "    scan_waiting = true; scan_deadline = lx_now_ms() + 12000;\n"
+        "  } else scan_ack_pending = true;\n"
+        "  lx_shared_spin_unlock(&boundary_lock); return 0;\n"
+        "}\n"
+    )
+    new = (
+        "int nw_wifi_scan_frequencies_queued(const u8 *ssid, size_t length, const u32 *mhz, size_t count, int *out_queued) {\n"
+        "  if (out_queued) *out_queued = 0;\n"
+        "  if (length > 32 || (length && !ssid) || count > NW_WIFI_SCAN_FREQUENCIES_MAX || (count && !mhz)) return -EINVAL;\n"
+        "  for (size_t i = 0; i < count; i++) if (mhz[i] < 2400 || mhz[i] > 7125) return -EINVAL;\n"
+        "  lx_shared_spin_lock(&boundary_lock);\n"
+        "  if (stopping || !radio.enabled) { lx_shared_spin_unlock(&boundary_lock); return -ENETDOWN; }\n"
+        "  if (scan_waiting) { lx_shared_spin_unlock(&boundary_lock); return 0; } /* Coalesce duplicate UI scan requests. */\n"
+        "  if (!ui.operation || ui.operation == NW_CONTROL_SCAN_REQUEST) {\n"
+        "    memzero_explicit(&ui, sizeof(ui)); ui.operation = NW_CONTROL_SCAN_REQUEST;\n"
+        "    ui.ssid_length = length; if (length) memcpy(ui.ssid, ssid, length);\n"
+        "    ui.scan_frequency_count = count; for (size_t i = 0; i < count; i++) ui.scan_frequencies[i] = mhz[i];\n"
+        "    scan_waiting = true; scan_deadline = lx_now_ms() + 12000;\n"
+        "    if (out_queued) *out_queued = 1;\n"
+        "  } else scan_ack_pending = true;\n"
+        "  lx_shared_spin_unlock(&boundary_lock); return 0;\n"
+        "}\n"
+        "int nw_wifi_scan_frequencies(const u8 *ssid, size_t length, const u32 *mhz, size_t count) {\n"
+        "  return nw_wifi_scan_frequencies_queued(ssid, length, mhz, count, NULL);\n"
+        "}\n"
+    )
+    require(src.count(old) == 1, "Ath12kWifi nw_mainline.c scan drift")
+    return src.replace(old, new, 1)
+
+
 def adapt_digest():
     import inspect
     h = hashlib.sha256()
@@ -731,6 +778,7 @@ def adapt_digest():
         adapt_control_ps,
         adapt_mainline,
         adapt_mainline_ps,
+        adapt_mainline_scan,
         adapt_netdev,
         adapt_mac80211_ps,
         adapt_ath11k_ps,
@@ -746,6 +794,7 @@ def adapt_core(mod):
         ("src/nw_cfg80211_control.c", adapt_control_ps),
         ("src/nw_mainline.c", adapt_mainline),
         ("src/nw_mainline.c", adapt_mainline_ps),
+        ("src/nw_mainline.c", adapt_mainline_scan),
         ("src/nw_netdev.c", adapt_netdev),
         ("out/mac80211/cfg.c", adapt_mac80211_ps),
         ("out/ath11k-src/mac.c", adapt_ath11k_ps),

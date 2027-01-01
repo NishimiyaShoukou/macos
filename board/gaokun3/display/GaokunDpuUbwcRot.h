@@ -374,7 +374,7 @@ class Scanout {
     }
 
     bool checkCtlTopology() const {
-        return dpu.read(kCtlBase + kCtlFetchPipeOff) == 0x30000U &&
+        return (dpu.read(kCtlBase + kCtlFetchPipeOff) & ~0x8U) == 0x30000U &&
                dpu.read(kCtlBase + kCtlIntfActiveOff) == 0x6U &&
                dpu.read(kCtlBase + kCtlDscActiveOff) == 0x3U;
     }

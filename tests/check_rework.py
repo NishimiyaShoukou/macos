@@ -122,12 +122,14 @@ def hosts(work):
     print("PASS npu_m2_e2e_bridge_host", flush=True)
     for name in ("gaokun_isa_emu_host", "gaokun_trackpad_host", "gaokun_usb_store_host", "gaokun_usb_media_host",
                  "dcvs_host", "gaokun_dcvs_host", "gaokun_gpu_perf_stats_host", "gaokun_gpu_appusage_host", "gaokun_gpu_ifpc_host", "gaokun_gmu_bw_host", "gaokun_scan_fence_host", "gaokun_present_proof_host", "gaokun_perproc_pace_host",
-                 "gaokun_wifi_msi_host", "gaokun_wifi_ps_host", "gaokun_wc_frame_host", "gaokun_ro_cache_skip_host", "gaokun_vm_fastpath_host", "gaokun_presenter_publish_host", "gaokun_alias_isolation_host", "gaokun_lid_standby_host", "gaokun_ec_bus_host", "gaokun_ec_smart_charge_host", "gaokun_epss_host", "gaokun_nvme_probe_host", "gaokun_nvme_apst_host", "gaokun_nvme_smart_host", "slbounce_host", "gaokun_apple_smc_host", "gaokun_pm_policy_host", "gaokun_thermal_map_host", "gaokun_dpu_pcc_host", "gaokun_dpu_refresh_host", "gaokun_hid_sensors_host", "gaokun_ipcc_host", "gaokun_slpi_codec_host", "gaokun_touch_irq_host", "gaokun_slpi_als_host", "gaokun_parallel_host", "gaokun_display_report_host", "gaokun_cdsprpc_host", "gaokun_bo_import_unlock_host", "cdsp_iova_host", "gaokun_power_p0_host", "gaokun_rsc_voter_host", "gaokun_llcc_host"):
+                 "gaokun_wifi_msi_host", "gaokun_wifi_ps_host", "gaokun_wc_frame_host", "gaokun_ro_cache_skip_host", "gaokun_vm_fastpath_host", "gaokun_presenter_publish_host", "gaokun_alias_isolation_host", "gaokun_lid_standby_host", "gaokun_ec_bus_host", "gaokun_ec_smart_charge_host", "gaokun_epss_host", "gaokun_nvme_probe_host", "gaokun_nvme_apst_host", "gaokun_nvme_smart_host", "slbounce_host", "gaokun_apple_smc_host", "gaokun_pm_policy_host", "gaokun_thermal_map_host", "gaokun_dpu_pcc_host", "gaokun_dpu_refresh_host", "gaokun_dpu_cursor_host", "gaokun_auto_drr_host", "gaokun_hid_sensors_host", "gaokun_ipcc_host", "gaokun_slpi_codec_host", "gaokun_touch_irq_host", "gaokun_slpi_als_host", "gaokun_parallel_host", "gaokun_display_report_host", "gaokun_cdsprpc_host", "gaokun_bo_import_unlock_host", "cdsp_iova_host", "gaokun_power_p0_host", "gaokun_rsc_voter_host", "gaokun_llcc_host"):
         c = name in ("slbounce_host", "gaokun_cdsprpc_host")
         source = ROOT / "tests" / (name + (".c" if c else ".cpp"))
         compiler = ["clang", "-std=c11"] if c else ["clang++", "-std=c++17"]
         fixture = ["-I", work] if name in ("gaokun_nvme_probe_host", "gaokun_nvme_apst_host", "gaokun_nvme_smart_host", "gaokun_usb_media_host") else (
-            ["-I", ROOT / "gpu/native"] if name in ("gaokun_gpu_appusage_host", "gaokun_gmu_bw_host") else []
+            ["-I", ROOT / "gpu/native"] if name in ("gaokun_gpu_appusage_host", "gaokun_gmu_bw_host") else (
+                ["-I", ROOT / "board/gaokun3/display", "-I", ROOT / "gpu/display"] if name == "gaokun_dpu_cursor_host" else []
+            )
         )
         sp.run([*compiler, *flags, *fixture, source, "-o", work/name], check=True)
         sp.run([work/name], check=True)

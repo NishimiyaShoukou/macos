@@ -165,6 +165,9 @@ def main() -> None:
                     help="SlpiTrial.efi from build_adsp_efi.py --slpi-only for an internal RW2 SLPI-only boot")
     ap.add_argument("--nsp0-efi", type=Path,
                     help="Nsp0Trial.efi from build_adsp_efi.py --nsp0-only for an internal RW2 NSP0-only boot")
+    ap.add_argument("--flat-panel", action=argparse.BooleanOptionalAction,
+                    help="use the full menu bar on Gaokun3 (default for 26C62). "
+                         "--no-flat-panel keeps the original package artwork.")
     ap.add_argument("--microphone", action="store_true",
                     help="enable the separate GaokunMic HAL endpoint on the internal speaker entry")
     args = ap.parse_args()
@@ -276,6 +279,17 @@ def main() -> None:
                 "gk-slpi-pre=".encode("utf-16-le") not in preload_app, "unexpected NSP0 EFI app")
         body = nsp0_menu(body)
         preload_name = "EFI/UniXNU/Payloads/Nsp0Trial.efi"
+    # Validate before creating output. Keep the original package available for rollback.
+    panel_adt = None
+    adt_path = Path(device_package.D31 + ".adt")
+    flat_panel = args.flat_panel
+    if flat_panel is None:
+        flat_panel = device_package.flat_panel_default(device_package.OUT / name)
+    if flat_panel:
+        try:
+            panel_adt = device_package.flat_panel_adt((root / adt_path).read_bytes())
+        except (OSError, ValueError) as error:
+            ap.error(f"--flat-panel: {error}")
     out.mkdir(parents=True, exist_ok=True)
     # 1. Validated kernel payloads and menu from make kernel / make package.
     for path in sorted(p for p in root.rglob("*") if p.is_file() and p.name != "sha256.json"):
@@ -286,7 +300,10 @@ def main() -> None:
             continue  # Never propagate a saved join profile or a stale firmware directory.
         dst = out / rel
         dst.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(path, dst)
+        if rel == adt_path and panel_adt is not None:
+            dst.write_bytes(panel_adt)
+        else:
+            shutil.copyfile(path, dst)
     if args.boot_args:
         (out / menu_path).write_bytes(body)
     if trust is not None:

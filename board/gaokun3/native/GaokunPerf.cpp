@@ -23,6 +23,11 @@
 extern "C" {
 void gaokun_perf_start(void);
 void gaokun_input_activity(void);
+void gaokun_pointer_activity(void);
+void gaokun_pen_activity(void);
+__attribute__((weak)) void gaokun_drr_note_input(void) {}
+__attribute__((weak)) void gaokun_drr_note_cursor(void) {}
+__attribute__((weak)) void gaokun_drr_note_pen(void) {}
 void gaokun_perf_set_panel_off(bool);
 void gaokun_perf_set_low_power(bool);
 void gaokun_perf_notify_media_burst(unsigned);
@@ -680,6 +685,29 @@ extern "C" void gaokun_input_activity(void) {
     if (!load(panelOffState) && load(activeGear)<gkepss::kForegroundGear) wakeEpss();
 #if GK3_MAIN
     gaokun_dcvs_notify_input();
+    gaokun_drr_note_input();
+#endif
+}
+extern "C" void gaokun_pointer_activity(void) {
+    uint64_t now=mach_absolute_time(),none=0;
+    store(lastInput,now);
+    __atomic_fetch_add(&inputSeq,1u,__ATOMIC_RELEASE);
+    __atomic_compare_exchange_n(&pendingInput,&none,now,false,__ATOMIC_RELEASE,__ATOMIC_RELAXED);
+    if (!load(panelOffState) && load(activeGear)<gkepss::kForegroundGear) wakeEpss();
+#if GK3_MAIN
+    gaokun_dcvs_notify_input();
+    gaokun_drr_note_cursor();
+#endif
+}
+extern "C" void gaokun_pen_activity(void) {
+    uint64_t now=mach_absolute_time(),none=0;
+    store(lastInput,now);
+    __atomic_fetch_add(&inputSeq,1u,__ATOMIC_RELEASE);
+    __atomic_compare_exchange_n(&pendingInput,&none,now,false,__ATOMIC_RELEASE,__ATOMIC_RELAXED);
+    if (!load(panelOffState) && load(activeGear)<gkepss::kForegroundGear) wakeEpss();
+#if GK3_MAIN
+    gaokun_dcvs_notify_input();
+    gaokun_drr_note_pen();
 #endif
 }
 extern "C" void gaokun_frame_timing(uint64_t start,uint64_t before,uint64_t done) {

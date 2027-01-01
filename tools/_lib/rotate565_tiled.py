@@ -62,6 +62,7 @@ def check_bgra(out):
 
 
 def build(bgra=False):
+    air.ensure_mesa_ir3_patches(air.ROOT / ".build/.cache/mesa-work", (air.ROOT / ".build/build/mesa-tu",))
     out = OUT.with_name("rotate565_bgra") if bgra else OUT
     out.mkdir(parents=True, exist_ok=True)
     src = LL_SRC

@@ -29,13 +29,16 @@ SYSCTL_PROC(_kern, OID_AUTO, gaokun_bright, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_L
 // Same root-only interface as brightness. Hardware stays on the SPI worker.
 extern unsigned gaokun_runtime_hz(void);
 extern int gaokun_request_hz(unsigned);
+__attribute__((weak)) void gaokun_drr_set_manual_lock(unsigned hz) { (void)hz; }
 static int gaokun_hz_sysctl SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)
     int value=(int)gaokun_runtime_hz(), changed=0;
     const int error=sysctl_io_number(req,value,sizeof value,&value,&changed);
     if (error || !changed) return error;
     if (value!=60 && value!=120) return EINVAL;
-    return gaokun_request_hz((unsigned)value)?0:EBUSY;
+    if (!gaokun_request_hz((unsigned)value)) return EBUSY;
+    gaokun_drr_set_manual_lock((unsigned)value);
+    return 0;
 }
 SYSCTL_PROC(_kern, OID_AUTO, gaokun_hz, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             NULL, 0, gaokun_hz_sysctl, "I",

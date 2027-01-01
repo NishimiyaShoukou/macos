@@ -1,6 +1,6 @@
 --- a/NativeLegacyDisplay.cpp
 +++ b/NativeLegacyDisplay.cpp
-@@ -59,4 +59,17 @@
+@@ -59,4 +59,19 @@
  extern "C" bool gaokun_display_query(uint32_t,uint32_t *,uint32_t *,uint32_t *);
  extern "C" void gaokun_frame_trace_copy(bool,bool,uint32_t,uint64_t);
 +extern "C" bool gaokun_defer_surface_flush(void);
@@ -10,6 +10,8 @@
 +extern "C" unsigned gaokun_runtime_hz(void);
 +extern "C" int gaokun_request_hz(unsigned);
 +extern "C" void gaokun_display_rate_changed(void);
++extern "C" __attribute__((weak)) void gaokun_drr_note_frame(bool) {}
++extern "C" __attribute__((weak)) void gaokun_drr_set_user_cap(unsigned) {}
 +extern "C" void gaokun_release_scan(uint32_t);
 +extern "C" bool gaokun_bgra_source(void);
 +extern "C" bool gaokun_scan_gate(bool,bool);
@@ -209,7 +211,7 @@
 +            } else if(gaokun_live_return(false))copied=half ?
                  gkpanel::reduce<uint64_t>(dst,bootMapping->getLength(),video.v_rowBytes,src,
                      allocation,sourceStride,width,height,halfTable(),lit) :
-@@ -1929,5 +2037,6 @@
+@@ -1929,5 +2039,6 @@
          unsigned retire=0,cpuPresent=0;
          PE_parse_boot_argn("offline-legacy-retire",&retire,sizeof(retire));
 -        PE_parse_boot_argn("offline-legacy-cpu-present",&cpuPresent,sizeof(cpuPresent));
@@ -217,7 +219,17 @@
 +            PE_parse_boot_argn("gkcp",&cpuPresent,sizeof(cpuPresent));
          if(!(retire==1 || cpuPresent==1 || force))return false;
          if(!activateOnlyPendingSwap(request))return false;
-@@ -2315,4 +2424,10 @@
+@@ -1961,7 +2072,8 @@
+     // Separately gated retirement after a real scanout store, shared by copied and blank frames.
+-    void finishTransfer(const OriginalLegacySwapRequest *request,bool force=false,uint64_t confirmedTime=0) {
++    void finishTransfer(const OriginalLegacySwapRequest *request,bool force=false,uint64_t confirmedTime=0,unsigned drrKind=0u) {
+         // Only after the real copy and store barrier: select the actual pending head and let the unchanged family release it and wake
+         // waiters. This reports memory scanout completion, not a panel vblank or hardware fence.
+         if(!retireSwap(request,force,confirmedTime))return;
++        if(primary && drrKind!=2u)gaokun_drr_note_frame(drrKind==1u);
+         // The unchanged family has retired this generation and released its current reference. Permit the next independently validated
+         // single pending frame. Keep the latch set while completion can reenter this method, and whenever retirement remains disabled.
+@@ -2315,4 +2427,10 @@
          word(68,(uint32_t)((uint64_t)hTotal*vTotal*hz));
          OSObject *timing=native_legacy_ioav_timing(timingData,2,4);
 +        OSObject *timing120=nullptr;
@@ -248,7 +260,7 @@
 +        OSSafeReleaseNULL(timings);OSSafeReleaseNULL(timingColors);OSSafeReleaseNULL(color);OSSafeReleaseNULL(timing);OSSafeReleaseNULL(timing120);
          return done;
      }
-@@ -2469,7 +2592,13 @@
+@@ -2469,7 +2595,14 @@
      uint32_t colorRemapMode=6;   // what the family's get_color_remap_mode answers before any change
      IOReturn setDigitalOutMode(uint32_t colorID,uint32_t timingID) override {
 -        if(colorID!=kDisplayColorID || timingID!=kDisplayTimingID)return kIOReturnBadArgument;
@@ -259,6 +271,7 @@
 +        setProperty("DisplayWidth",width,32);setProperty("DisplayHeight",height,32);
 +        if(dualPanelRate) {
 +            const unsigned hz=timingID==kDisplayTimingID ? 60u : 120u;
++            gaokun_drr_set_user_cap(hz);
 +            __atomic_store_n(&requestedPanelHz,hz,__ATOMIC_RELEASE);
 +            gaokun_display_rate_changed();
 +        } else setProperty("DPTimingModeId",timingID,32);

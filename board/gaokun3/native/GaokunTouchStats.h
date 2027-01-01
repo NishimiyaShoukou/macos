@@ -33,9 +33,32 @@ struct GaokunPanelHandoff {
 struct GaokunRuntimeRate {
     enum : unsigned { Pending=256, Switching=512, Unknown=1024 };
     unsigned state=0, epoch=0, last=0;
+    unsigned warmProven=0, warmDisabled=0, warmUps=0, coldUps=0;
     unsigned load() const {return __atomic_load_n(&state,__ATOMIC_ACQUIRE);}
     unsigned hz() const {return load()&255u;}
     unsigned changes() const {return __atomic_load_n(&epoch,__ATOMIC_ACQUIRE);}
+    void setWarmAllowed(bool allowed) {
+        __atomic_store_n(&warmDisabled, allowed ? 0u : 1u, __ATOMIC_RELEASE);
+        if (!allowed) invalidateWarm();
+    }
+    bool isWarmAllowed() const {return __atomic_load_n(&warmDisabled,__ATOMIC_ACQUIRE)==0u;}
+    bool isWarmProven() const {return __atomic_load_n(&warmProven,__ATOMIC_ACQUIRE)!=0u;}
+    bool canWarmUpshift(bool loss, uint32_t rateAttempts, uint32_t rateArm) const {
+        return !loss && isWarmAllowed() && isWarmProven() && rateAttempts==0u && rateArm==0u;
+    }
+    void noteUpshift(bool adoptPanel, bool usedWarm, unsigned applied, unsigned code,
+                     uint32_t rateAttempts, uint32_t rateArm) {
+        if (adoptPanel && applied==120u && code==0u && rateAttempts==0u && rateArm==0u) {
+            __atomic_store_n(&warmProven, isWarmAllowed() ? 1u : 0u, __ATOMIC_RELEASE);
+            if (usedWarm) __atomic_fetch_add(&warmUps, 1u, __ATOMIC_RELAXED);
+            else __atomic_fetch_add(&coldUps, 1u, __ATOMIC_RELAXED);
+        } else {
+            __atomic_store_n(&warmProven, 0u, __ATOMIC_RELEASE);
+        }
+    }
+    void invalidateWarm() {
+        __atomic_store_n(&warmProven, 0u, __ATOMIC_RELEASE);
+    }
     void enable() {
         unsigned from=0;
         __atomic_compare_exchange_n(&state,&from,60u,false,__ATOMIC_RELEASE,__ATOMIC_RELAXED);

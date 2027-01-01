@@ -171,6 +171,7 @@ class TestEspExportTrustcache(unittest.TestCase):
             (base / "Wifi.trustcache").write_bytes(b"stale")
             pkg = mock.Mock(OUT=base, MENU="unixnu.toml", D31="kernel-d31.macho")
             pkg.package.return_value = root, {}
+            pkg.flat_panel_default.return_value = False  # This Wi-Fi routing fixture has no ADT.
             pkg.menu.return_value = menu
             opts = {"gaokun-wifi": "5"}
             pkg.effective.return_value = opts

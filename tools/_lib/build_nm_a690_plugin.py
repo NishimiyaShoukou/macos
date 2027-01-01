@@ -572,6 +572,8 @@ def stage_full_a690_tree(work_root: Path, *, ws_compute_blur: bool = False) -> t
     )
     # A690 supports CP_INDIRECT_BUFFER (IB2) per-tile GMEM replay; keep upstream
     # NM_V2_DISABLE_GMEM_IB2=1 kill switch without disabling IB2 on A690.
+    import nm_smallbuf_a690
+    ffi_txt = nm_smallbuf_a690.stage_ffi(ffi_txt)
 
     # Append `constant_fill_width` and `nm_v2_a690_ensure_event_scratch_va` C ABI helper.
     width_rs = (gen6_dir / "fill_width.rs").read_text(encoding="utf-8").removeprefix("#![no_std]\n")
@@ -600,6 +602,7 @@ pub extern "C" fn nm_v2_a690_ensure_event_scratch_va(dev: *mut NmV2Device) -> u6
     mm_txt = mm_path.read_text(encoding="utf-8")
     shutil.copyfile(ROOT / "gpu/native/GaokunAirCache.h", mm_path.parent / "GaokunAirCache.h")
     mm_txt = stage_air_cache(mm_txt)
+    mm_txt = nm_smallbuf_a690.stage_mm(mm_txt, mm_path.parent)
     import nm_archive_a690
     mm_txt = nm_archive_a690.stage(mm_txt, air_cpp)
     mm_txt = stage_memoryless(mm_txt)
@@ -1081,21 +1084,12 @@ def build_signed_arm64e_bundle(work_root: Path, src: Path) -> Path:
     )
     script.write_text(txt, encoding="utf-8")
 
-    # Ensure Mesa ir3_spill.c OOM fix (patches/mesa-ir3-spill-oom.patch) is applied
-    # and libfreedreno_ir3.a is up to date before linking NativeAdrenoMetal.bundle.
-    mesa_patch = ROOT / "patches/mesa-ir3-spill-oom.patch"
-    mesa_src = BUILD / ".cache/mesa-work"
-    mesa_build = BUILD / "build/mesa-tu-macos27"
-    if mesa_patch.is_file() and (mesa_src / "src/freedreno/ir3/ir3_spill.c").is_file():
-        rev = subprocess.run(
-            ["git", "-C", str(mesa_src), "apply", "--reverse", "--check", str(mesa_patch)],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-        )
-        if rev.returncode != 0:
-            subprocess.run(["git", "-C", str(mesa_src), "apply", str(mesa_patch)], check=True)
-        if (mesa_build / "build.ninja").is_file():
-            ninja_bin = shutil.which("ninja") or "/opt/homebrew/bin/ninja"
-            subprocess.run([ninja_bin, "-C", str(mesa_build), "src/freedreno/ir3/libfreedreno_ir3.a"], check=True)
+    # Ensure Mesa IR3 patches (ir3_spill.c OOM fix + ir3_sched.c blur spill reduction)
+    # are applied and libfreedreno_ir3.a is up to date before linking NativeAdrenoMetal.bundle.
+    air_a690.ensure_mesa_ir3_patches(
+        BUILD / ".cache/mesa-work",
+        (BUILD / "build/mesa-tu-macos27", BUILD / "build/mesa-tu"),
+    )
 
     out_bundle = work_root / "NativeAdrenoMetal.bundle"
     build_log = work_root / "bundle_build.log"

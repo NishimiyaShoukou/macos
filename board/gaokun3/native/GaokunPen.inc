@@ -860,7 +860,7 @@ void worker(void *, wait_result_t) {
                         int8_t(lastTx), int8_t(lastTy)
                     };
                     if (penHid->emit(r)) {
-                        gaokun_input_activity();
+                        gaokun_pen_activity();
                         IOLockLock(gLock);
                         ++gDiag.hidReports;
                         IOLockUnlock(gLock);

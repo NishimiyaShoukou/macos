@@ -210,7 +210,16 @@ def scaled_gop():
         live = Z / "display/live-rotate.patch"
         dispatch = Z / "display/swap-dispatch.patch"
         dispatch_header = Z / "display/GaokunSwapDispatch.h"
-        suffix += "-" + digest(live)[:10] + digest(dispatch)[:10] + digest(dispatch_header)[:10]
+        cursor = Z / "display/hw-cursor.patch"
+        cursor_header = Z / "display/GaokunDpuCursor.h"
+        suffix += (
+            "-"
+            + digest(live)[:10]
+            + digest(dispatch)[:10]
+            + digest(dispatch_header)[:10]
+            + digest(cursor)[:10]
+            + digest(cursor_header)[:10]
+        )
     path = C / (
         "GopFramebuffer-"
         + rev[:9]
@@ -243,6 +252,9 @@ def scaled_gop():
                 run("git", "apply", "--no-index", dispatch, cwd=stage)
                 shutil.copyfile(dispatch_header,stage / dispatch_header.name)
             run("git", "apply", "--no-index", dcvs_fence, cwd=stage)
+            if color:
+                run("git", "apply", "--no-index", cursor, cwd=stage)
+                shutil.copyfile(cursor_header, stage / cursor_header.name)
             shutil.copyfile(extra, stage / extra.name)
         if not path.exists():
             stage.rename(path)
@@ -303,7 +315,11 @@ XNU_MACH_ASSERT_HEADERS = (
 )
 XNU_IOKIT_CFLAGS = "iokit/DEVELOPMENT/.CFLAGS"
 XNU_BSD_CFLAGS = "bsd/DEVELOPMENT/.CFLAGS"
+XNU_OSFMK_CFLAGS = "osfmk/DEVELOPMENT/.CFLAGS"
+XNU_PTY_HEADER = "bsd/DEVELOPMENT/pty.h"
+XNU_DESKTOP_RESOURCES_STAMP = ".xnu-desktop-resources-mode"
 _MACH_ASSERT_LINE_RE = re.compile(r"^#define\s+MACH_ASSERT\s+([01])\s*$", re.MULTILINE)
+_NPTY_LINE_RE = re.compile(r"^#define\s+NPTY\s+(\d+)\s*$", re.MULTILINE)
 
 
 def series_entries(series_path):
@@ -318,6 +334,114 @@ def series_entries(series_path):
 
 def assertions_enabled_for_series(series_path):
     return "dev-no-assertions.patch" not in series_entries(series_path)
+
+
+def desktop_resources_enabled_for_series(series_path):
+    return "arm64-desktop-kernel-resources.patch" in series_entries(series_path)
+
+
+def _desktop_resource_mode_from_cflags(text):
+    tokens = set(text.split())
+    desktop_tokens = {
+        "-DCONFIG_VNODES=263168",
+        "-DCONFIG_TASK_MAX=1024",
+        "-DCONFIG_THREAD_MAX=2560",
+        "-DCONFIG_TCBHASHSIZE=4096",
+        "-DCONFIG_SCHED_AUTO_JOIN",
+    }
+    xsmall_tokens = {
+        "-DCONFIG_VNODES=1024",
+        "-DCONFIG_TASK_MAX=512",
+        "-DCONFIG_THREAD_MAX=1536",
+        "-DCONFIG_TCBHASHSIZE=128",
+    }
+    if desktop_tokens.issubset(tokens) and not (xsmall_tokens & tokens):
+        return "1"
+    if xsmall_tokens.issubset(tokens) and "-DCONFIG_SCHED_AUTO_JOIN" not in tokens and not (desktop_tokens & tokens):
+        return "0"
+    return None
+
+
+def detected_xnu_desktop_resource_mode(obj_dir):
+    """Return '1' (medium + SCHED_AUTO_JOIN), '0' (legacy xsmall), or None if absent/mixed."""
+    if not obj_dir.is_dir():
+        return None
+    stamp = obj_dir / XNU_DESKTOP_RESOURCES_STAMP
+    if not stamp.is_file():
+        return None
+    val = stamp.read_text().strip()
+    if val not in ("0", "1"):
+        return None
+    modes = {val}
+    for rel in (XNU_BSD_CFLAGS, XNU_OSFMK_CFLAGS):
+        cf = obj_dir / rel
+        if not cf.is_file():
+            return None
+        mode = _desktop_resource_mode_from_cflags(cf.read_text(errors="replace"))
+        if mode is None:
+            return None
+        modes.add(mode)
+    pty_hdr = obj_dir / XNU_PTY_HEADER
+    if not pty_hdr.is_file():
+        return None
+    m = _NPTY_LINE_RE.search(pty_hdr.read_text(errors="replace"))
+    if not m or m.group(1) not in ("16", "128"):
+        return None
+    modes.add("1" if m.group(1) == "128" else "0")
+    return next(iter(modes)) if len(modes) == 1 else None
+
+
+def sync_xnu_desktop_resource_mode(xnu_build_dir, *, desktop_resources):
+    """Purge cached XNU objects/headers when switching desktop resource sizing."""
+    expected = "1" if desktop_resources else "0"
+    ios_obj = xnu_build_dir / "ios-obj/DEVELOPMENT_ARM64_BCM2837"
+    host_obj = xnu_build_dir / "obj/DEVELOPMENT_ARM64_BCM2837"
+    if not ios_obj.exists():
+        return False
+    if detected_xnu_desktop_resource_mode(ios_obj) == expected:
+        return False
+    shutil.rmtree(ios_obj)
+    if host_obj.exists():
+        shutil.rmtree(host_obj)
+    for stale in (
+        xnu_build_dir / "ios-obj/.mach_kernel.timestamp",
+        xnu_build_dir / "ios-obj/.symbolset.timestamp",
+    ):
+        stale.unlink(missing_ok=True)
+    return True
+
+
+def verify_xnu_desktop_resource_artifacts(obj_dir, *, desktop_resources):
+    """Verify generated XNU resource-sizing CFLAGS and pty.h match the selected series."""
+    expected = "1" if desktop_resources else "0"
+    for rel in (XNU_BSD_CFLAGS, XNU_OSFMK_CFLAGS):
+        cf = obj_dir / rel
+        require(cf.is_file(), f"missing {rel}")
+        mode = _desktop_resource_mode_from_cflags(cf.read_text(errors="replace"))
+        require(
+            mode == expected,
+            f"{rel} has unexpected desktop resource flags (expected mode={expected})",
+        )
+    pty_hdr = obj_dir / XNU_PTY_HEADER
+    require(pty_hdr.is_file(), f"missing generated {XNU_PTY_HEADER}")
+    m = _NPTY_LINE_RE.search(pty_hdr.read_text(errors="replace"))
+    want_pty = 128 if desktop_resources else 16
+    require(
+        m is not None and int(m.group(1)) == want_pty,
+        f"{XNU_PTY_HEADER} has unexpected NPTY (expected {want_pty})",
+    )
+    (obj_dir / XNU_DESKTOP_RESOURCES_STAMP).write_text(f"{expected}\n")
+    return {
+        "xnu_desktop_resources": bool(desktop_resources),
+        "xnu_desktop_resource_flags": {
+            "vnodes_cap": 263168 if desktop_resources else 1024,
+            "task_max": 1024 if desktop_resources else 512,
+            "thread_max": 2560 if desktop_resources else 1536,
+            "tcbhashsize": 4096 if desktop_resources else 128,
+            "npty": want_pty,
+            "sched_auto_join": bool(desktop_resources),
+        },
+    }
 
 
 def detected_xnu_assertion_mode(obj_dir):
@@ -425,6 +549,7 @@ def kernel(*, prepared=False, assertions=None):
     )
     series = Z / "patches/xnu/series"
     series_assertions = assertions_enabled_for_series(series)
+    desktop_resources = desktop_resources_enabled_for_series(series)
     if assertions is None:
         assertions = series_assertions
     else:
@@ -437,6 +562,12 @@ def kernel(*, prepared=False, assertions=None):
     if sync_xnu_assertion_mode(xnu_build, assertions=assertions):
         print(
             f"[rebuild] switched XNU assertion mode to {'enabled' if assertions else 'disabled'}; "
+            "purged cached DEVELOPMENT_ARM64_BCM2837 objects/headers for clean regeneration",
+            flush=True,
+        )
+    if sync_xnu_desktop_resource_mode(xnu_build, desktop_resources=desktop_resources):
+        print(
+            f"[rebuild] switched XNU desktop resource mode to {'enabled' if desktop_resources else 'disabled'}; "
             "purged cached DEVELOPMENT_ARM64_BCM2837 objects/headers for clean regeneration",
             flush=True,
         )
@@ -468,6 +599,7 @@ def kernel(*, prepared=False, assertions=None):
         (T / "drivers/ArmCpu").resolve() == cpu.resolve(), "incorrect ArmCpu selected"
     )
     verify_xnu_assertion_artifacts(ios_obj, assertions=assertions)
+    verify_xnu_desktop_resource_artifacts(ios_obj, desktop_resources=desktop_resources)
     print(json.dumps(inspect_kernel(assertions=assertions), indent=2))
 
 
@@ -658,6 +790,10 @@ def inspect_kernel(*, assertions=None):
             else (detected == "1")
         )
     assertion_meta = verify_xnu_assertion_artifacts(obj_dir, assertions=assertions)
+    desktop_resources = desktop_resources_enabled_for_series(Z / "patches/xnu/series")
+    desktop_meta = verify_xnu_desktop_resource_artifacts(
+        obj_dir, desktop_resources=desktop_resources
+    )
     asm = (obj_dir / "osfmk/DEVELOPMENT/assym.s").read_text()
     for name, value in [("PGBYTES", 16384), ("PGSHIFT", 14)]:
         require(re.search(rf"^#define\s+{name}\s+{value}$", asm, re.MULTILINE), name)
@@ -697,6 +833,7 @@ def inspect_kernel(*, assertions=None):
         "runtime_qualified": report["runtime_qualified"],
         "prelink_loadable": report["loadable"],
         **assertion_meta,
+        **desktop_meta,
         "symbols": {n: symbols[n] for n in needed},
         "board_adt": check_adt(),
     }

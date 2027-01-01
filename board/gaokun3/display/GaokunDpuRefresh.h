@@ -67,6 +67,8 @@ constexpr uint32_t kIntfCfgOff              = 0x004U;
 constexpr uint32_t kIntfProgFetchOff        = 0x170U;
 constexpr uint32_t kIntfCfgProgFetchBit     = (1U << 31);
 constexpr uint32_t kLinuxProgFetchVfpLines  = 2U;
+constexpr uint32_t kColdVerifyUs            = 50000U; // cold first 60->120 (~6 frames)
+constexpr uint32_t kWarmVerifyUs            = 25000U; // warm proven 60->120 (~3 frames, matches verifyRestore)
 
 using GateFn = bool (*)(bool acquire, void *gateCtx);
 
@@ -167,6 +169,7 @@ struct Retiming {
     void *ctx;
     bool (*adopt)(void *);
     void (*critical)(void *,bool);
+    bool warm = false; // warm 60->120 after cold E2+touch proof: allow postScan==nullptr + 25 ms verify
 };
 
 template<class Bus>
@@ -501,7 +504,7 @@ inline const char *switchTo120Hz(RoBus &mdss, RwBus &dpu, RwBus &dsi0, RwBus &ds
             return (d.ctrl&0x1f3U)==0x1f3U && d.ctrl!=UINT32_MAX && d.htotal==427U &&
                    d.activeV==((kVactiveEnd<<16)|22U);
         };
-        if(!gate || !receipt || !postScan || !ops->critical || !ops->adopt ||
+        if(!gate || !receipt || (!postScan && !ops->warm) || !ops->critical || !ops->adopt ||
            !bonded(out.dsi0) || !bonded(out.dsi1) || out.dsi0.hwVer!=out.dsi1.hwVer ||
            s.intf1.htotal!=427 || origIntf1!=427U*kVtotal60Hz || origIntf2!=origIntf1 ||
            fetchMask!=3 || fetch1_120!=1167419U)return "panel-geometry";
@@ -570,11 +573,19 @@ inline const char *switchTo120Hz(RoBus &mdss, RwBus &dpu, RwBus &dsi0, RwBus &ds
         restoreTiming(dpu,dsi0,dsi1,original,out,gate,gateCtx);
         return "dsi-rollback";
     }
+    // Snapshot post-shorten frame count so verify proves live 120 Hz frames
+    // actually complete AFTER DSI0/1 shortening, symmetric with verifyRestore.
+    Scan verifyStart = before;
+    const bool startOk = !ops || dual(verifyStart);
+    if (startOk) out.fcBefore = verifyStart.master;
     if (gate) (void)gate(false, gateCtx);
 
-    // Measure live frame counter progression over 50 ms (60Hz ~= 3, 120Hz ~= 6).
-    dpu.delayUs(50000U);
-    const bool running = dual(after) && progressed(before, after);
+    // Measure live frame counter progression (cold 50 ms ~= 6 frames;
+    // warm proven 60->120 uses 25 ms ~= 3 frames, symmetric with verifyRestore).
+    dpu.delayUs((ops && ops->warm) ? kWarmVerifyUs : kColdVerifyUs);
+    const bool running = startOk && dual(after) &&
+                         !(after.flush & kCtlFlushIntfBit) &&
+                         progressed(verifyStart, after);
     out.fcAfter = after.master;
     out.fcDelta = out.fcAfter - out.fcBefore;
 

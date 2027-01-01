@@ -683,6 +683,9 @@ enum class Scenario {
     IrqStormMidIdleFallback,
     IrqPanelTrialCompleteNoSpin,
     IrqActiveAndDuplicatePendingRateNoSpin,
+    IrqWarmUpshiftInIdle,
+    WarmUpshiftLateZeroPrefixRecovery,
+    IrqWarmBackToBackCyclesInIdle,
 };
 
 struct HarnessState {
@@ -729,6 +732,10 @@ struct HarnessState {
     unsigned refreshIdleCalls = 0;
     bool cascadeIdleInsideRefresh = true;
     bool switchDown = false, silentSwitch = false, failExitIdle = false;
+    bool usedWarmInRefresh = false;
+    bool warmProvenBeforeStop = false;
+    uint32_t idleStateBeforeHeartbeat = 0;
+    unsigned warmZeroRemaining = 0;
     unsigned afterSwitchWait = 0;
     unsigned waitingScans = 0;
     bool stylusNoiseInsideRefresh = true;
@@ -770,9 +777,20 @@ void gaokun_refresh_idle(bool (*fn)(void *), void *arg) {
     gH.stylusNoiseInsideRefresh = ego_pen::stylusNoiseHigh;
     if (gH.exitIdleCalls > 0u) gH.exitIdleBeforeRefresh = true;
     const unsigned target = gRuntimeRate.claim();
-    // The real restoreOnTouchLoss path never calls postScan at 60 Hz.
-    const bool ok = target==60u || !fn || fn(arg);
-    gRuntimeRate.complete(ok && target ? target : 60u, ok ? 0u : 1u);
+    const bool usedWarm = target==120u && gRuntimeRate.canWarmUpshift(
+        false, GaokunTouchStats::get(gTouch.rateAttempts), GaokunTouchStats::get(gTouch.rateArm));
+    gH.usedWarmInRefresh = usedWarm;
+    // The real restoreOnTouchLoss path never calls postScan at 60 Hz;
+    // warm proven 60 -> 120 Hz also skips synchronous postScan.
+    const bool ok = target==60u || usedWarm || !fn || fn(arg);
+    const unsigned applied = ok && target ? target : 60u;
+    const unsigned code = ok ? 0u : 1u;
+    if (target == 120u) {
+        gRuntimeRate.noteUpshift(true, usedWarm, applied, code,
+                                 GaokunTouchStats::get(gTouch.rateAttempts),
+                                 GaokunTouchStats::get(gTouch.rateArm));
+    }
+    gRuntimeRate.complete(applied, code);
 }
 
 void gaokun_test_on_set_property(const char *key) {
@@ -1006,6 +1024,79 @@ bool waitForGeniIrq(unsigned limitMs, bool (*externalWake)(void *), void *ctx, b
         }
         return true;
     }
+    if (gH.scenario == Scenario::IrqWarmBackToBackCyclesInIdle) {
+        if (gH.enterIdleCalls == 0u && gH.sampleCalls == 1u) {
+            gH.nowNs += 3000ULL * 1000000ULL;
+            return true;
+        }
+        if (gH.enterIdleCalls == 1u && gH.refreshIdleCalls == 0u &&
+            limitMs == gaokun::HxIdleController::kIcIdleGuardMs) {
+            // Switch #1: warm 60 -> 120 Hz while IC is in Asked (pre-heartbeat IDLE).
+            assert(gRuntimeRate.request(120u));
+            externalWoke = externalWake && externalWake(ctx);
+            return false;
+        }
+        if (gH.refreshIdleCalls == 1u && !gH.stopped) {
+            // Switch #2: 120 -> 60 Hz arriving inside waitIcIdle BEFORE any heartbeat!
+            assert(limitMs == gaokun::HxIdleController::kIcIdleGuardMs);
+            assert(GaokunTouchStats::get(gTouch.idleState) == uint32_t(gaokun::HxIdleController::Asked));
+            assert(gRuntimeRate.hz() == 120u);
+            assert(gRuntimeRate.request(60u));
+            externalWoke = externalWake && externalWake(ctx);
+            return false;
+        }
+        if (gH.refreshIdleCalls == 2u && !gH.stopped) {
+            // Switch #3: warm 60 -> 120 Hz arriving inside waitIcIdle BEFORE any heartbeat!
+            assert(limitMs == gaokun::HxIdleController::kIcIdleGuardMs);
+            assert(GaokunTouchStats::get(gTouch.idleState) == uint32_t(gaokun::HxIdleController::Asked));
+            assert(gRuntimeRate.hz() == 60u);
+            assert(gRuntimeRate.request(120u));
+            externalWoke = externalWake && externalWake(ctx);
+            return false;
+        }
+        if (gH.refreshIdleCalls == 3u && !gH.stopped) {
+            if (gH.waitingScans == 0u) {
+                assert(limitMs == gaokun::HxIdleController::kIcIdleGuardMs);
+                gH.idleStateBeforeHeartbeat = GaokunTouchStats::get(gTouch.idleState);
+                gH.afterSwitchWait += 3000u;
+                gH.nowNs += 3000ULL * 1000000ULL;
+                gH.mockPendingEdge = true;
+                return true;
+            }
+            gH.warmProvenBeforeStop = gRuntimeRate.isWarmProven();
+            triggerStop();
+            externalWoke = externalWake && externalWake(ctx);
+            return false;
+        }
+        return true;
+    }
+    if (gH.scenario == Scenario::IrqWarmUpshiftInIdle) {
+        if (gH.enterIdleCalls == 0u && gH.sampleCalls == 1u) {
+            gH.nowNs += 3000ULL * 1000000ULL;
+            return true;
+        }
+        if (gH.enterIdleCalls == 1u && gH.refreshIdleCalls == 0u &&
+            limitMs == gaokun::HxIdleController::kIcIdleGuardMs) {
+            assert(gRuntimeRate.request(120u));
+            externalWoke = externalWake && externalWake(ctx);
+            return false;
+        }
+        if (gH.refreshIdleCalls >= 1u && !gH.stopped) {
+            if (gH.waitingScans == 0u) {
+                // Warm upshift kept hxIdle in Asked -> post-rateWake waitIcIdle sleeps cleanly!
+                assert(limitMs == gaokun::HxIdleController::kIcIdleGuardMs);
+                gH.afterSwitchWait += 3000u;
+                gH.nowNs += 3000ULL * 1000000ULL;
+                gH.mockPendingEdge = true;
+                return true;
+            }
+            gH.warmProvenBeforeStop = gRuntimeRate.isWarmProven();
+            triggerStop();
+            externalWoke = externalWake && externalWake(ctx);
+            return false;
+        }
+        return true;
+    }
     if (gH.scenario == Scenario::IdleRateSwitchEarlyWake) {
         // IRQ-armed bidirectional rate switch: tests both 60->120 Hz wasSlow
         // (normal & silentSwitch) AND 120->60 Hz post-rateWake waitIcIdle!
@@ -1164,6 +1255,26 @@ bool armRawScan120() { return true; }
 bool restoreRawScan60() { return true; }
 int sampleScan120(GkContact contacts[10], bool) {
     if(gH.switchDown) return sampleSpi(contacts,false);
+    if (gH.scenario == Scenario::IrqWarmUpshiftInIdle ||
+        gH.scenario == Scenario::IrqWarmBackToBackCyclesInIdle) {
+        assert(gH.mockPendingEdge && gH.afterSwitchWait >= 3000u);
+        gH.mockPendingEdge = false;
+        ++gH.waitingScans;
+        gH.mockFrameIdle = true;
+        return 0;
+    }
+    if (gH.scenario == Scenario::WarmUpshiftLateZeroPrefixRecovery) {
+        if (gH.warmZeroRemaining > 0u) {
+            --gH.warmZeroRemaining;
+            GaokunTouchStats::bump(gTouch.rateZero);
+            return -1;
+        }
+        if (gH.didReprobe && !gH.stopped) {
+            gH.warmProvenBeforeStop = gRuntimeRate.isWarmProven();
+            triggerStop();
+        }
+        return 0;
+    }
     // First probe fails once inside resumeScan120 so reprobeScan120() executes!
     if (gH.scenario == Scenario::IdleRateSwitchEarlyWake && !gH.didReprobe && !gH.switchDown) {
         assert(gH.mockPendingEdge);
@@ -1187,7 +1298,10 @@ int sampleSpiFirst(GkContact contacts[10], uint16_t hdr[2]) {
         gH.scenario == Scenario::FreqHopDisabledRollback ||
         gH.scenario == Scenario::IrqArmedIdleAndStopWake ||
         gH.scenario == Scenario::IrqStormMidIdleFallback ||
-        gH.scenario == Scenario::IrqPanelTrialCompleteNoSpin) {
+        gH.scenario == Scenario::IrqPanelTrialCompleteNoSpin ||
+        gH.scenario == Scenario::IrqWarmUpshiftInIdle ||
+        gH.scenario == Scenario::WarmUpshiftLateZeroPrefixRecovery ||
+        gH.scenario == Scenario::IrqWarmBackToBackCyclesInIdle) {
         return 0; // boot idle with zero contacts
     }
     if (gH.offlineRecoverNext) {
@@ -1657,6 +1771,78 @@ int main() {
     assert(gH.irqWaitDupChecked == 1u);    // kSpiDuplicate checked with externalWake==false!
     assert(gH.refreshIdleCalls == 1u && gRuntimeRate.hz() == 120u);
     assert(!GaokunTouchStats::get(gTouch.recoveries));
+    assert(!gH.spiOpen && gH.closeCalls == 1u);
+
+    // Scenario O: Warm proven 60 -> 120 Hz upshift while touch IC is in 0.33 Hz IDLE
+    // skips 0x0b ForceExitIdle and synchronous postScan, preserves post-rateWake Asked
+    // waitIcIdle (ZERO spurious SPI reads / ZERO 4 ms polls), keeps warmProven=1 until
+    // closeSpi(), and invalidates warmProven on closeSpi()!
+    resetAll(Scenario::IrqWarmUpshiftInIdle);
+    gH.mockIrqArmed = true;
+    gH.bootLiveRate = true;
+    GaokunTouchStats::set(gTouch.irqMode, 1u);
+    gRuntimeRate.enable();
+    gRuntimeRate.noteUpshift(true, false, 120u, 0u, 0u, 0u); // simulate prior clean cold proof
+    gRuntimeRate.complete(60u, 0u);                           // simulate clean 120 -> 60 downshift
+    assert(gRuntimeRate.isWarmProven());
+    assert(runSpi());
+    assert(gH.enterIdleCalls == 1u);
+    assert(gH.exitIdleCalls == 0u); // 0x0b SKIPPED on warm upshift!
+    assert(GaokunTouchStats::get(gTouch.idleExitCmds) == 0u);
+    assert(gH.usedWarmInRefresh && gH.refreshIdleCalls == 1u);
+    assert(!gH.cascadeIdleInsideRefresh && !gH.stylusNoiseInsideRefresh);
+    assert(gH.sleep4Calls == 0u && gH.waitingScans == 1u && !gH.didReprobe);
+    assert(gRuntimeRate.hz() == 120u && gRuntimeRate.warmUps == 1u && gRuntimeRate.coldUps == 1u);
+    assert(gH.warmProvenBeforeStop);
+    assert(!gRuntimeRate.isWarmProven()); // closeSpi() invalidated warmProven fail-closed!
+    assert(!GaokunTouchStats::get(gTouch.recoveries));
+    assert(!gH.spiOpen && gH.closeCalls == 1u);
+
+    // Scenario P: Warm proven 60 -> 120 Hz upshift arms ScanRecovery even with next.read==false;
+    // five subsequent zero-prefix frames trigger ScanRecovery::recover() -> reprobeScan120(),
+    // invalidate warmProven back to 0 immediately, and recover touch with 0 resyncs!
+    resetAll(Scenario::WarmUpshiftLateZeroPrefixRecovery);
+    gH.bootLiveRate = true;
+    gH.bootTouchIdleDisable = true;
+    gH.warmZeroRemaining = 6u; // 5 main-loop zero-prefix failures + 1 post-300ms sample in recover()
+    gRuntimeRate.enable();
+    gRuntimeRate.noteUpshift(true, false, 120u, 0u, 0u, 0u);
+    gRuntimeRate.complete(60u, 0u);
+    assert(gRuntimeRate.request(120u));
+    assert(runSpi());
+    assert(gH.usedWarmInRefresh && gH.refreshIdleCalls == 1u);
+    assert(gH.exitIdleCalls == 0u);
+    assert(gH.didReprobe);
+    assert(GaokunTouchStats::get(gTouch.rateRecovery) == 5u);
+    assert(!gH.warmProvenBeforeStop);     // ScanRecovery cleared warmProven BEFORE closeSpi()!
+    assert(!gRuntimeRate.isWarmProven());
+    assert(!GaokunTouchStats::get(gTouch.recoveries));
+    assert(!gH.spiOpen && gH.closeCalls == 1u);
+
+    // Scenario Q: Back-to-back warm 60 -> 120 -> 60 -> 120 Hz arriving inside waitIcIdle
+    // BEFORE any 0.33 Hz heartbeat (pre-heartbeat Asked state, geniFrameIdle()==false)
+    // stays inside the rateWake handoff loop without re-entering observeFrame() on stale
+    // count==0: ZERO spurious sample() calls, ZERO 0x0b cmds, ZERO recoveries,
+    // hxIdle.state preserved at Asked across all 3 switches, warmProven=1, warmUps=2!
+    resetAll(Scenario::IrqWarmBackToBackCyclesInIdle);
+    gH.mockIrqArmed = true;
+    gH.bootLiveRate = true;
+    GaokunTouchStats::set(gTouch.irqMode, 1u);
+    gRuntimeRate.enable();
+    gRuntimeRate.noteUpshift(true, false, 120u, 0u, 0u, 0u);
+    gRuntimeRate.complete(60u, 0u);
+    assert(gRuntimeRate.isWarmProven());
+    assert(runSpi());
+    assert(gH.enterIdleCalls == 1u);
+    assert(gH.refreshIdleCalls == 3u);
+    assert(gH.exitIdleCalls == 0u && GaokunTouchStats::get(gTouch.idleExitCmds) == 0u);
+    assert(gH.sampleCalls == 2u); // ONLY the 2 pre-0x0a quiet frames (startWait + enterIdle); ZERO polls across all 3 switches!
+    assert(gH.waitingScans == 1u && !gH.didReprobe && gH.sleep4Calls == 0u);
+    assert(gH.idleStateBeforeHeartbeat == uint32_t(gaokun::HxIdleController::Asked));
+    assert(gRuntimeRate.hz() == 120u && gRuntimeRate.warmUps == 2u && gRuntimeRate.coldUps == 1u);
+    assert(gH.warmProvenBeforeStop);
+    assert(!gRuntimeRate.isWarmProven()); // closeSpi() invalidated fail-closed
+    assert(GaokunTouchStats::get(gTouch.recoveries) == 0u);
     assert(!gH.spiOpen && gH.closeCalls == 1u);
 
     puts("PASS real GaokunTouch.cpp runSpi() stop/fault/resync/pen + HX83121A 6s-IDLE + GPIO175 IRQ, onGap, wasSlow, no-spin & storm fallback (ASan/UBSan)");

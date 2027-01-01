@@ -49,7 +49,7 @@ class StagedSources(unittest.TestCase):
             for k in air.IR3_POLICY:
                 self.assertNotIn(f'"{k}"', c + p)
             self.assertIn('const std::string revision = "gk3-ir3-a690-' +
-                          ('cp-' if direct else '') + '" + sRev;', c)
+                          ('cp-' if direct else '') + 's2-" + sRev;', c)
             self.assertIn('if (true) tag += "-nolowocc";', c)
             self.assertIn('const char *w128_env = "0";', c)
             self.assertIn('const char *no_w8occ_env = "1";', c)

@@ -1,0 +1,261 @@
+diff --git a/src/freedreno/ir3/ir3.h b/src/freedreno/ir3/ir3.h
+index 8d6170f..b871562 100644
+--- a/src/freedreno/ir3/ir3.h
++++ b/src/freedreno/ir3/ir3.h
+@@ -2286,7 +2286,7 @@ bool ir3_imm_const_to_preamble(struct ir3 *ir, struct ir3_shader_variant *so);
+ 
+ /* scheduling: */
+ bool ir3_sched_add_deps(struct ir3 *ir);
+-int ir3_sched(struct ir3 *ir);
++int ir3_sched(struct ir3 *ir, struct ir3_shader_variant *v);
+ 
+ struct ir3_context;
+ bool ir3_postsched(struct ir3 *ir, struct ir3_shader_variant *v);
+diff --git a/src/freedreno/ir3/ir3_compiler_nir.c b/src/freedreno/ir3/ir3_compiler_nir.c
+index a06d6f8..02999ee 100644
+--- a/src/freedreno/ir3/ir3_compiler_nir.c
++++ b/src/freedreno/ir3/ir3_compiler_nir.c
+@@ -6066,7 +6066,7 @@ ir3_compile_shader_nir(struct ir3_compiler *compiler,
+    /* At this point, all the dead code should be long gone: */
+    assert(!IR3_PASS(ir, ir3_dce, so));
+ 
+-   ret = ir3_sched(ir);
++   ret = ir3_sched(ir, so);
+    if (ret) {
+       DBG("SCHED failed!");
+       goto out;
+diff --git a/src/freedreno/ir3/ir3_sched.c b/src/freedreno/ir3/ir3_sched.c
+index 1fb88bf..e99f801 100644
+--- a/src/freedreno/ir3/ir3_sched.c
++++ b/src/freedreno/ir3/ir3_sched.c
+@@ -11,6 +11,9 @@
+ 
+ #include "ir3.h"
+ #include "ir3_compiler.h"
++#include "ir3_ra.h"
++#undef d
++#undef di
+ 
+ #if MESA_DEBUG
+ #define SCHED_DEBUG (ir3_shader_debug & IR3_DBG_SCHEDMSGS)
+@@ -88,6 +91,14 @@ struct ir3_sched_ctx {
+    int remaining_kills;
+    int remaining_tex;
+ 
++   /* Second-pass register-pressure scheduler state, enabled only when the
++    * stock schedule exceeds ir3_ra_get_reg_file_limits() and would spill.
++    * live and live_limit are measured in half-register units matching
++    * ir3_pressure.full.
++    */
++   bool reduce_pressure;
++   int live, live_limit;
++
+    bool error;
+ 
+    unsigned ip;
+@@ -246,11 +257,16 @@ cycle_count(struct ir3_instruction *instr)
+    }
+ }
+ 
++static int live_effect(struct ir3_sched_ctx *ctx, struct ir3_instruction *instr);
++
+ static void
+ schedule(struct ir3_sched_ctx *ctx, struct ir3_instruction *instr)
+ {
+    assert(ctx->block == instr->block);
+ 
++   if (ctx->reduce_pressure)
++      ctx->live += live_effect(ctx, instr);
++
+    /* remove from depth list:
+     */
+    list_delinit(&instr->node);
+@@ -545,6 +561,29 @@ nearest_use(struct ir3_instruction *instr)
+    return nearest;
+ }
+ 
++/* Like nearest_use(), but follow splits, collects, and one texture fetch to
++ * the instruction that consumes the texel so wide blurs consume earlier
++ * fetches instead of hoisting every fetch ahead of accumulation.
++ */
++static unsigned
++nearest_end(struct ir3_instruction *instr, bool past_fetch)
++{
++   unsigned nearest = ~0;
++   foreach_ssa_use (use, instr) {
++      if (is_scheduled(use))
++         continue;
++
++      unsigned ip = ~0;
++      if (use->opc == OPC_META_SPLIT || use->opc == OPC_META_COLLECT)
++         ip = nearest_end(use, past_fetch);
++      else if (past_fetch && is_tex(use))
++         ip = nearest_end(use, false);
++      nearest = MIN2(nearest, ip == ~0u ? use->ip : ip);
++   }
++
++   return nearest;
++}
++
+ static bool
+ is_only_nonscheduled_use(struct ir3_instruction *instr,
+                          struct ir3_instruction *use)
+@@ -558,14 +597,17 @@ is_only_nonscheduled_use(struct ir3_instruction *instr,
+ }
+ 
+ static unsigned
+-new_regs(struct ir3_instruction *instr)
++new_regs(struct ir3_sched_ctx *ctx, struct ir3_instruction *instr)
+ {
+    unsigned regs = 0;
+ 
+    foreach_dst (dst, instr) {
+       if (!is_dest_gpr(dst))
+          continue;
+-      regs += reg_elems(dst);
++      unsigned elems = reg_elems(dst);
++      if (ctx->reduce_pressure)
++         elems *= (dst->flags & IR3_REG_HALF) ? 1u : 2u;
++      regs += elems;
+    }
+ 
+    return regs;
+@@ -573,13 +615,13 @@ new_regs(struct ir3_instruction *instr)
+ 
+ /* find net change to live values if instruction were scheduled: */
+ static int
+-live_effect(struct ir3_instruction *instr)
++live_effect(struct ir3_sched_ctx *ctx, struct ir3_instruction *instr)
+ {
+    struct ir3_sched_node *n = instr->data;
+    int new_live =
+       (n->partially_live || !instr->uses || instr->uses->entries == 0)
+          ? 0
+-         : new_regs(instr);
++         : new_regs(ctx, instr);
+    int freed_live = 0;
+ 
+    /* if we schedule something that causes a vecN to be live,
+@@ -596,7 +638,7 @@ live_effect(struct ir3_instruction *instr)
+          continue;
+ 
+       if (is_only_nonscheduled_use(src, instr))
+-         freed_live += new_regs(src);
++         freed_live += new_regs(ctx, src);
+    }
+ 
+    return new_live - freed_live;
+@@ -696,7 +738,7 @@ choose_instr_dec(struct ir3_sched_ctx *ctx, struct ir3_sched_notes *notes,
+ 
+       unsigned d = node_delay(ctx, n);
+ 
+-      int live = live_effect(n->instr);
++      int live = live_effect(ctx, n->instr);
+       if (live > 0)
+          continue;
+ 
+@@ -800,7 +842,10 @@ choose_instr_inc(struct ir3_sched_ctx *ctx, struct ir3_sched_notes *notes,
+       else
+          rank = INC_DISTANCE;
+ 
+-      unsigned distance = nearest_use(n->instr);
++      unsigned distance =
++         (!ctx->reduce_pressure || ctx->live < ctx->live_limit)
++            ? (unsigned)nearest_use(n->instr)
++            : nearest_end(n->instr, true);
+ 
+       if (!chosen || rank > chosen_rank ||
+           (rank == chosen_rank && distance < chosen_distance)) {
+@@ -859,7 +904,7 @@ dump_state(struct ir3_sched_ctx *ctx)
+ 
+    foreach_sched_node (n, &ctx->dag->heads) {
+       di(n->instr, "maxdel=%3d le=%d del=%u ", n->max_delay,
+-         live_effect(n->instr), node_delay(ctx, n));
++         live_effect(ctx, n->instr), node_delay(ctx, n));
+ 
+       util_dynarray_foreach (&n->dag.edges, struct dag_edge, edge) {
+          struct ir3_sched_node *child = (struct ir3_sched_node *)edge->child;
+@@ -881,9 +926,14 @@ choose_instr(struct ir3_sched_ctx *ctx, struct ir3_sched_notes *notes)
+    if (chosen)
+       return chosen->instr;
+ 
+-   chosen = choose_instr_dec(ctx, notes, true);
+-   if (chosen)
+-      return chosen->instr;
++   /* Above live_limit in pressure-reduction mode, draining live values takes
++    * priority over deferring (ss)/(sy) syncs so ir3_ra() avoids spilling.
++    */
++   if (!ctx->reduce_pressure || ctx->live < ctx->live_limit) {
++      chosen = choose_instr_dec(ctx, notes, true);
++      if (chosen)
++         return chosen->instr;
++   }
+ 
+    chosen = choose_instr_dec(ctx, notes, false);
+    if (chosen)
+@@ -1134,6 +1184,7 @@ sched_block(struct ir3_sched_ctx *ctx, struct ir3_block *block)
+    /* addr/pred writes are per-block: */
+    ctx->addr0 = NULL;
+    ctx->addr1 = NULL;
++   ctx->live = 0;
+    ctx->sy_delay = 0;
+    ctx->ss_delay = 0;
+    ctx->sy_index = ctx->first_outstanding_sy_index = 0;
+@@ -1245,12 +1296,14 @@ sched_block(struct ir3_sched_ctx *ctx, struct ir3_block *block)
+       list_addtail(&terminator->node, &block->instr_list);
+ }
+ 
+-int
+-ir3_sched(struct ir3 *ir)
++static int
++ir3_sched_pass(struct ir3 *ir, bool reduce_pressure, int live_limit)
+ {
+    struct ir3_sched_ctx *ctx = rzalloc(NULL, struct ir3_sched_ctx);
+ 
+    ctx->compiler = ir->compiler;
++   ctx->reduce_pressure = reduce_pressure;
++   ctx->live_limit = live_limit;
+ 
+    foreach_block (block, &ir->block_list) {
+       foreach_instr (instr, &block->instr_list) {
+@@ -1273,6 +1326,40 @@ ir3_sched(struct ir3 *ir)
+    return ret;
+ }
+ 
++static bool
++ir3_exceeds_reg_limits(struct ir3 *ir, struct ir3_shader_variant *v,
++                       struct ir3_pressure *limit_out)
++{
++   struct ir3_pressure max_pressure;
++   struct ir3_pressure limit_pressure = ir3_ra_get_reg_file_limits(v);
++   *limit_out = limit_pressure;
++
++   struct ir3_liveness *live = ir3_calc_liveness(NULL, ir);
++   ir3_calc_pressure(v, live, &max_pressure);
++   ralloc_free(live);
++
++   return max_pressure.full > limit_pressure.full ||
++          max_pressure.half > limit_pressure.half;
++}
++
++int
++ir3_sched(struct ir3 *ir, struct ir3_shader_variant *v)
++{
++   int ret = ir3_sched_pass(ir, false, 0);
++   if (ret)
++      return ret;
++
++   struct ir3_pressure limit_pressure;
++   if (ir3_exceeds_reg_limits(ir, v, &limit_pressure)) {
++      /* Only re-schedule shaders whose stock schedule would spill in ir3_ra(),
++       * keeping all non-spilling fragment and compute shaders bit-identical.
++       */
++      ret = ir3_sched_pass(ir, true, limit_pressure.full / 2);
++   }
++
++   return ret;
++}
++
+ static unsigned
+ get_array_id(struct ir3_instruction *instr)
+ {

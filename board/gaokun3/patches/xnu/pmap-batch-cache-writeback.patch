@@ -1,0 +1,172 @@
+From: LordCasser <35390821+LordCasser@users.noreply.github.com>
+Subject: [PATCH] gaokun3: write back and invalidate D-cache when batched pages drop cacheability
+
+Single-page pmap_set_cache_attributes() calls pmap_sync_wimg() to clean and
+invalidate D-cache lines to Point of Coherency (pmap_sync_page_attributes_phys
+-> flush_dcache(ptoa(pp), PAGE_SIZE, TRUE) -> DC CIVAC + DSB SY) whenever a
+page transitions away from cacheable attributes (e.g. VM_WIMG_COPYBACK ->
+VM_WIMG_WCOMB or VM_WIMG_IO).
+
+The batched form pmap_batch_set_cache_attributes_internal() (taken via
+PMAP_BATCH_SET_CACHE_ATTR / UNIFIED_PAGE_LIST_TYPE_UPL_ARRAY whenever IOKit
+wires multi-page write-combining or cache-inhibited buffers for GPU, Iris
+video, DPU, or CDSP) previously entered Pass 3 only for VM_WIMG_RT because
+Apple silicon keeps caches coherent with non-cacheable accesses. On SC8280XP
+(non-APPLE_ARM64_ARCH_FAMILY), a dirty cache line left behind from a page's
+prior COPYBACK use can later evict over non-cacheable CPU or device writes,
+and a stale clean line can resurface when the page returns to COPYBACK.
+
+Share pmap_wimg_needs_sync() between pmap_sync_wimg() and
+pmap_batch_set_cache_attributes_internal(), trigger Pass 3 whenever any page
+in the batch drops cacheability or enters VM_WIMG_RT, and call
+pmap_sync_page_attributes_phys() (64-bit PA safe via zzx-pmap-sync-64bit-pa)
+for each page in Pass 3 after Pass 2's TLB flush completes. Keep preemption
+enabled on non-Apple ARM64 platforms that do not touch HID registers for DC
+by VA operations.
+
+Adapted from onepluspad-2pro-macos
+(vm-write-the-cache-back-when-many-pages-stop-being-cacheable.patch).
+
+diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
+index 97b5786..38886b3 100644
+--- a/osfmk/arm/pmap/pmap.c
++++ b/osfmk/arm/pmap/pmap.c
+@@ -977,7 +977,7 @@ typedef struct {
+ 	uint64_t page_index : 32,           /* The page index to be operated on */
+ 	    state : 8,                      /* The current state of the update machine */
+ 	    tlb_flush_pass_needed : 1,      /* Tracking whether the tlb flush pass is necessary */
+-	    rt_cache_flush_pass_needed : 1, /* Tracking whether the cache flush pass is necessary */
++	    cache_flush_pass_needed : 1,    /* Tracking whether the cache flush pass is necessary */
+ 	:0;
+ } batch_set_cache_attr_state_t;
+ 
+@@ -10814,15 +10814,22 @@ pmap_cache_attributes(
+ 	return result;
+ }
+ 
++/* Whether the cache may hold lines of a page that its new attributes bypass. */
++MARK_AS_PMAP_TEXT static bool
++pmap_wimg_needs_sync(unsigned int wimg_bits_prev, unsigned int wimg_bits_new)
++{
++	return (wimg_bits_prev != wimg_bits_new)
++	       && ((wimg_bits_prev == VM_WIMG_COPYBACK)
++	       || ((wimg_bits_prev == VM_WIMG_INNERWBACK)
++	       && (wimg_bits_new != VM_WIMG_COPYBACK))
++	       || ((wimg_bits_prev == VM_WIMG_WTHRU)
++	       && ((wimg_bits_new != VM_WIMG_COPYBACK) || (wimg_bits_new != VM_WIMG_INNERWBACK))));
++}
++
+ MARK_AS_PMAP_TEXT static void
+ pmap_sync_wimg(ppnum_t pn, unsigned int wimg_bits_prev, unsigned int wimg_bits_new)
+ {
+-	if ((wimg_bits_prev != wimg_bits_new)
+-	    && ((wimg_bits_prev == VM_WIMG_COPYBACK)
+-	    || ((wimg_bits_prev == VM_WIMG_INNERWBACK)
+-	    && (wimg_bits_new != VM_WIMG_COPYBACK))
+-	    || ((wimg_bits_prev == VM_WIMG_WTHRU)
+-	    && ((wimg_bits_new != VM_WIMG_COPYBACK) || (wimg_bits_new != VM_WIMG_INNERWBACK))))) {
++	if (pmap_wimg_needs_sync(wimg_bits_prev, wimg_bits_new)) {
+ 		pmap_sync_page_attributes_phys(pn);
+ 	}
+ 
+@@ -10938,7 +10945,7 @@ pmap_batch_set_cache_attributes(
+ 	states.page_index = 0;
+ 	states.state = PMAP_BATCH_SET_CACHE_ATTRIBUTES_UPDATE_PASS;
+ 	states.tlb_flush_pass_needed = false;
+-	states.rt_cache_flush_pass_needed = false;
++	states.cache_flush_pass_needed = false;
+ 
+ 	/* Verify we are being called from a preemptible context. */
+ 	pmap_verify_preemptible();
+@@ -11070,7 +11077,7 @@ pmap_batch_set_cache_attributes_internal(
+ 	uint64_t page_index = states.page_index;
+ 	uint64_t state = states.state;
+ 	bool tlb_flush_pass_needed = !!(states.tlb_flush_pass_needed);
+-	bool rt_cache_flush_pass_needed = !!(states.rt_cache_flush_pass_needed);
++	bool cache_flush_pass_needed = !!(states.cache_flush_pass_needed);
+ 
+ 	/* For verifying progress. */
+ 	__assert_only const uint64_t page_index_old = page_index;
+@@ -11122,8 +11129,9 @@ pmap_batch_set_cache_attributes_internal(
+ 				pmap_update_pp_attr_wimg_bits_locked(pai, cacheattr);
+ 			}
+ 
+-			if (wimg_bits_new == VM_WIMG_RT && wimg_bits_prev != VM_WIMG_RT) {
+-				rt_cache_flush_pass_needed = true;
++			if (pmap_wimg_needs_sync(wimg_bits_prev, wimg_bits_new) ||
++			    (wimg_bits_new == VM_WIMG_RT && wimg_bits_prev != VM_WIMG_RT)) {
++				cache_flush_pass_needed = true;
+ 			}
+ 
+ 			pvh_unlock(pai);
+@@ -11144,7 +11152,7 @@ pmap_batch_set_cache_attributes_internal(
+ 		/* page_index == page_cnt && !pmap_pending_preemption() */
+ 		if (tlb_flush_pass_needed) {
+ 			state = PMAP_BATCH_SET_CACHE_ATTRIBUTES_TLBFLUSH_PASS;
+-		} else if (rt_cache_flush_pass_needed) {
++		} else if (cache_flush_pass_needed) {
+ 			state = PMAP_BATCH_SET_CACHE_ATTRIBUTES_CACHEFLUSH_PASS;
+ 		} else {
+ 			state = PMAP_BATCH_SET_CACHE_ATTRIBUTES_DONE;
+@@ -11207,7 +11215,7 @@ pmap_batch_set_cache_attributes_internal(
+ 		arm64_sync_tlb((cacheattr & VM_WIMG_MASK) == VM_WIMG_RT);
+ #endif
+ 
+-		if (rt_cache_flush_pass_needed) {
++		if (cache_flush_pass_needed) {
+ 			state = PMAP_BATCH_SET_CACHE_ATTRIBUTES_CACHEFLUSH_PASS;
+ 		} else {
+ 			state = PMAP_BATCH_SET_CACHE_ATTRIBUTES_DONE;
+@@ -11222,8 +11230,9 @@ pmap_batch_set_cache_attributes_internal(
+ 	}
+ 
+ 	if (state == PMAP_BATCH_SET_CACHE_ATTRIBUTES_CACHEFLUSH_PASS) {
+-		/* Pass 3: Flush the cache if the page is recently set to RT */
++		/* Pass 3: Flush the cache, as pmap_sync_wimg() does for one page. */
+ 		PMAP_TRACE(2, PMAP_CODE(PMAP__BATCH_UPDATE_CACHING), page_cnt, cacheattr, 0xCECC0DE3, page_index);
++#if defined(APPLE_ARM64_ARCH_FAMILY) && !APPLEVIRTUALPLATFORM
+ #if !XNU_MONITOR
+ 		/**
+ 		 * On non-PPL platforms, we disable preemption to ensure we are not preempted
+@@ -11234,7 +11243,6 @@ pmap_batch_set_cache_attributes_internal(
+ 
+ 		assert(get_preemption_level() > 0);
+ 
+-#if defined(APPLE_ARM64_ARCH_FAMILY) && !APPLEVIRTUALPLATFORM
+ 		/**
+ 		 * On APPLEVIRTUALPLATFORM, HID register accesses cause a synchronous exception
+ 		 * and the host will handle cache maintenance for it. So we don't need to
+@@ -11250,7 +11258,10 @@ pmap_batch_set_cache_attributes_internal(
+ 				panic("%s: page is not managed; addr: 0x%016llx", __func__, paddr);
+ 			}
+ 
+-			CleanPoC_DcacheRegion_Force_nopreempt_nohid(phystokv(paddr), PAGE_SIZE);
++			pmap_sync_page_attributes_phys(user_page_list[page_index].phys_addr);
++			if ((cacheattr & VM_WIMG_MASK) == VM_WIMG_RT) {
++				CleanPoC_DcacheRegion_Force_nopreempt_nohid(phystokv(paddr), PAGE_SIZE);
++			}
+ 
+ 			page_index++;
+ 
+@@ -11266,11 +11277,10 @@ pmap_batch_set_cache_attributes_internal(
+ 
+ #if defined(APPLE_ARM64_ARCH_FAMILY) && !APPLEVIRTUALPLATFORM
+ 		disable_dc_mva_ops();
+-#endif /* defined(APPLE_ARM64_ARCH_FAMILY) && !APPLEVIRTUALPLATFORM */
+-
+ #if !XNU_MONITOR
+ 		enable_preemption();
+ #endif /* !XNU_MONITOR */
++#endif /* defined(APPLE_ARM64_ARCH_FAMILY) && !APPLEVIRTUALPLATFORM */
+ 
+ 		state = PMAP_BATCH_SET_CACHE_ATTRIBUTES_DONE;
+ 		page_index = 0;
+@@ -11289,7 +11299,7 @@ pbscai_exit:
+ 	states_new.page_index = page_index;
+ 	states_new.state = state;
+ 	states_new.tlb_flush_pass_needed = tlb_flush_pass_needed ? 1 : 0;
+-	states_new.rt_cache_flush_pass_needed = rt_cache_flush_pass_needed ? 1 : 0;
++	states_new.cache_flush_pass_needed = cache_flush_pass_needed ? 1 : 0;
+ 	return states_new;
+ }
+ 

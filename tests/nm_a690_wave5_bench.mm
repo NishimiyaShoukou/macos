@@ -70,8 +70,15 @@ static void finish(id<MTLCommandBuffer> cb) {
     require(cb.status == MTLCommandBufferStatusCompleted && !cb.error, "GPU execution", cb.error);
 }
 
-static bool largeBuffer() {
+static bool largeBuffer(bool required) {
     constexpr NSUInteger bytes = 512 * MiB, page = 16384;
+    // The default suite can still exercise textures and dispatch on smaller devices.
+    const NSUInteger limit = dev.maxBufferLength;
+    if (limit < bytes) {
+        fprintf(required ? stderr : stdout, "%s 512 MiB buffer requires maxBufferLength >= 512 MiB (device: %lu MiB)\n",
+                required ? "FAIL" : "SKIP", limit / MiB);
+        return !required;
+    }
     auto p = pipeline(@"probe");
     auto b = [dev newBufferWithLength:bytes options:MTLResourceStorageModeShared];
     if (!b.contents || b.length != bytes) {
@@ -79,7 +86,7 @@ static bool largeBuffer() {
         return false;
     }
     auto *v = static_cast<uint32_t *>(b.contents);
-    bool ok = dev.maxBufferLength >= bytes;
+    bool ok = true;
     for (NSUInteger chunk : {64 * MiB, bytes}) {
         for (NSUInteger i = 0; i < bytes / page; ++i)
             v[i * 4096 + 4095] = 0xc0010000u + uint32_t(i);
@@ -226,7 +233,7 @@ int main(int argc, char **argv) {
         library = [dev newLibraryWithSource:[NSString stringWithUTF8String:source] options:nil error:&err];
         require(library != nil, "MSL compile", err);
         bool ok = true;
-        if (argc == 1 || !strcmp(argv[1], "buffer")) @autoreleasepool { ok &= largeBuffer(); }
+        if (argc == 1 || !strcmp(argv[1], "buffer")) @autoreleasepool { ok &= largeBuffer(argc == 2); }
         if (argc == 1 || !strcmp(argv[1], "perf")) @autoreleasepool { performance(); }
         if (argc == 1 || !strcmp(argv[1], "textures")) {
             auto p = pipeline(@"decodeBlocks");

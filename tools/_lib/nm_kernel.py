@@ -10,6 +10,7 @@ def build_rotate565():
     """Generate the packed RGB565 sister of the pinned A690 rotation shader."""
     import nm_air_a690 as air
 
+    air.ensure_mesa_ir3_patches(air.ROOT / ".build/.cache/mesa-work", (air.ROOT / ".build/build/mesa-tu",))
     out = air.ROOT / ".build/native/rotate565"
     out.mkdir(parents=True, exist_ok=True)
     directory, digest = ROTATE_INPUTS["GaokunRotate.ll"]
@@ -75,6 +76,7 @@ def build_ubwc4():
     """Compile the Gaokun3 A690 UBWC4 packer against the pinned Mesa build."""
     import nm_air_a690 as air
 
+    air.ensure_mesa_ir3_patches(air.ROOT / ".build/.cache/mesa-work", (air.ROOT / ".build/build/mesa-tu",))
     out = air.ROOT / ".build/native/ubwc4"
     source = air.ROOT / "gpu/display/GaokunUbwc4Pack.ll"
     header = out / "GaokunUbwc4IR3.inc"
@@ -142,15 +144,22 @@ def stage(source: Path, gen: Path):
     if files:
         raise ValueError(f"missing NM14 sources {sorted(files)}")
     from paths import ROOT as root
-    rotate = root / ".build/native/rotate"
-    if not (rotate / "GaokunRotateIR3.inc").is_file():
+    import nm_air_a690 as air
+    air.ensure_mesa_ir3_patches(root / ".build/.cache/mesa-work", (root / ".build/build/mesa-tu",))
+
+    def _stale(name: str) -> bool:
+        rel, expected = ROTATE_INPUTS[name]
+        path = root / rel / name
+        return not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != expected
+
+    if _stale("GaokunRotateIR3.inc"):
         subprocess.run(["make", "local-nm-rotate"], cwd=root, check=True)
-    if not (root / ".build/native/rotate565/GaokunPackedIR3.inc").is_file():
+    if _stale("GaokunPackedIR3.inc"):
         build_rotate565()
-    if not (root / ".build/native/rotate565_tiled/GaokunPackedTiledIR3.inc").is_file():
+    if _stale("GaokunPackedTiledIR3.inc"):
         from rotate565_tiled import build as build_tiled
         build_tiled()
-    if not (root / ".build/native/rotate565_bgra/GaokunPackedBgraIR3.inc").is_file():
+    if _stale("GaokunPackedBgraIR3.inc"):
         from rotate565_tiled import build as build_tiled
         build_tiled(bgra=True)
     # This also runs both DPU and packer tests against the current headers.

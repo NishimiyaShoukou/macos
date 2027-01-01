@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Like the 60/120 switch, scoped to DPU0, never the SMMU or timing registers.
 extern "C" bool gaokun_can_await_flush(void);
+extern "C" __attribute__((weak)) uint32_t gaokun_hw_cursor_take_pending_flush(void) {return 0U;}
+// Orthogonal SSPP_DMA3 + LM_0/1 + CTL cursor flush mask (SSoT static_asserted in GaokunDpuCursor.cpp).
+static constexpr uint32_t kCursorCoalesceFlushMask = 0x020200c0U;
 struct PackedBus {
     IOMemoryMap *window=nullptr;
     static bool console() {
@@ -39,7 +42,11 @@ struct PackedBus {
                 (off==b+kSsppSrcFmtOff && (v==packed::format || v==0x237ff)) ||
                 (off==b+kSsppUnpackOff && (v==packed::unpack || v==0x03020001));
         }
-        if(ok && window)reinterpret_cast<volatile uint32_t *>(window->getVirtualAddress())[off/4]=v;
+        if(ok && window) {
+            if(off==kCtlBase+kCtlFlushRegOff && v==3)
+                v |= (gaokun_hw_cursor_take_pending_flush() & kCursorCoalesceFlushMask);
+            reinterpret_cast<volatile uint32_t *>(window->getVirtualAddress())[off/4]=v;
+        }
     }
 };
 
@@ -68,6 +75,8 @@ struct TrialBus {
             if(off==base+kSsppSrc2AddrOff && value!=oldMeta[i] &&
                value!=trialSurface(slot).flagIova)return;
         }
+        if(off==kCtlBase+kCtlFlushRegOff && value==3)
+            value |= (gaokun_hw_cursor_take_pending_flush() & kCursorCoalesceFlushMask);
         reinterpret_cast<volatile uint32_t *>(bus.window->getVirtualAddress())[off/4]=value;
     }
 };
@@ -99,6 +108,8 @@ struct FullUbwcBus {
             if(off==base+kSsppSrc2AddrOff && value!=oldMeta[i] &&
                value!=fullUbwcSurface(0).flagIova && value!=fullUbwcSurface(1).flagIova)return;
         }
+        if(off==kCtlBase+kCtlFlushRegOff && value==3)
+            value |= (gaokun_hw_cursor_take_pending_flush() & kCursorCoalesceFlushMask);
         reinterpret_cast<volatile uint32_t *>(bus.window->getVirtualAddress())[off/4]=value;
     }
 };

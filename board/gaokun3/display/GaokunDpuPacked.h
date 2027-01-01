@@ -87,7 +87,7 @@ template<class Io> class Scanout {
     bool owned=false, blocked=false;
     static void add(unsigned &v) {__atomic_add_fetch(&v,1u,__ATOMIC_RELAXED);}
     bool geometry() const {
-        if (io.read(kCtlBase+kCtlFetchPipeOff)!=0x30000 ||
+        if ((io.read(kCtlBase+kCtlFetchPipeOff) & ~0x8U)!=0x30000U ||
             io.read(kCtlBase+kCtlIntfActiveOff)!=6 ||
             io.read(kCtlBase+kCtlDscActiveOff)!=3) return false;
         for(unsigned i=0;i<2;++i) {

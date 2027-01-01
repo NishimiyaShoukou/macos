@@ -50,6 +50,7 @@ constexpr uint32_t kDsppFlushPccBit  = 1U << 4;  // DPU_DSPP_PCC
 constexpr uint32_t kExpectedIntfActive = 0x6U;
 constexpr uint32_t kExpectedDscActive  = 0x3U;
 constexpr uint32_t kExpectedFetchPipe  = 0x30000U;
+constexpr uint32_t kCursorFetchMask    = 0x8U; // optional SSPP_DMA3 cursor
 
 // SC8280XP DSPP_0 & DSPP_1 PCC v4 sub-blocks (relative to kDpu0Base)
 constexpr unsigned kDsppCount   = 2U;
@@ -365,7 +366,7 @@ inline bool probeHardware(const MdssBus &mdss, const DpuBus &dpu, ProbeSnapshot 
     out.topologyOk = pccReadable &&
                      out.ctlIntfActive == kExpectedIntfActive &&
                      out.ctlDscActive == kExpectedDscActive &&
-                     out.ctlFetchPipe == kExpectedFetchPipe;
+                     (out.ctlFetchPipe & ~kCursorFetchMask) == kExpectedFetchPipe;
     return out.topologyOk;
 }
 
@@ -429,7 +430,7 @@ struct Controller {
     static bool topologyMatches(const DpuBus &dpu) {
         return dpu.read(kCtl0Base + kCtlIntfActiveOff) == kExpectedIntfActive &&
                dpu.read(kCtl0Base + kCtlDscActiveOff) == kExpectedDscActive &&
-               dpu.read(kCtl0Base + kCtlFetchPipeOff) == kExpectedFetchPipe;
+               (dpu.read(kCtl0Base + kCtlFetchPipeOff) & ~kCursorFetchMask) == kExpectedFetchPipe;
     }
 
     // Check per-pipe CTL_DSPP_0/1_FLUSH PCC bits (BIT(4)). On real gaokun3 UEFI,

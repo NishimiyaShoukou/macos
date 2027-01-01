@@ -26,9 +26,9 @@
 //       REG_A6XX_GBIF_SCACHE_CNTL1   = 0x3c02 (GBIF CX; rmw mask 0x01ffffff val 0x00c6318c,
 //                                              preserving [29:25] for SMMU-500/XBL)
 //
-// Staged opt-in boot-arg `gk-llcc=<0|1|2|3>` (default 0 = 0 B daily boot-args delta):
-//   - 0: off (zero MMIO maps, zero reads, zero writes; read-only sysctl status only).
-//   - 1: CPU/MMU `activate_on_init` slices only (CPUSS=1 6M, CPUHWT=5 512K,
+// Boot-arg `gk-llcc=<0|1|2|3>` (default 1 = CPU/MMU slices, 0 B daily args delta):
+//   - 0: explicit kill-switch (zero MMIO maps, zero reads, zero writes; read-only sysctl).
+//   - 1: default-ON CPU/MMU `activate_on_init` slices only (CPUSS=1 6M, CPUHWT=5 512K,
 //        MMUHWT=13 1M, WRCACHE=31 1M); GPU GBIF read-only.
 //   - 2: + GPU slices (GPUHTW=11 1M, GPU=12 4M wrsc=1) + A690 GBIF CX routing
 //        (0x3c01/0x3c02 RMW, strictly gated on GPU slice active) + post-IFPC readback.
@@ -57,10 +57,47 @@ inline constexpr uint8_t kModeOff      = 0u;
 inline constexpr uint8_t kModeCpuMmu   = 1u;
 inline constexpr uint8_t kModeGpuGbif  = 2u;
 inline constexpr uint8_t kModeDispCmpt = 3u;
+inline constexpr uint8_t kDefaultMode  = kModeCpuMmu;
 
 inline constexpr uint8_t sanitizeMode(uint32_t raw) {
     return raw <= kModeDispCmpt ? uint8_t(raw) : kModeOff;
 }
+
+struct ModeConfig {
+    uint8_t mode;
+    bool    explicitArg;
+};
+
+inline constexpr ModeConfig resolveMode(bool hasBootArg, uint32_t raw) {
+    return hasBootArg ? ModeConfig{sanitizeMode(raw), true}
+                      : ModeConfig{kDefaultMode, false};
+}
+
+inline constexpr const char *modeLogLabel(const ModeConfig &cfg) {
+    if (cfg.mode == kModeOff)
+        return "disabled (gk-llcc=0)";
+    if (!cfg.explicitArg)
+        return "default-on (CPU/MMU)";
+    switch (cfg.mode) {
+    case kModeCpuMmu:   return "explicit (gk-llcc=1)";
+    case kModeGpuGbif:  return "explicit (gk-llcc=2)";
+    case kModeDispCmpt: return "explicit (gk-llcc=3)";
+    default:            return "disabled (gk-llcc=0)";
+    }
+}
+
+static_assert(resolveMode(false, 0u).mode == kModeCpuMmu && !resolveMode(false, 0u).explicitArg,
+              "omitted gk-llcc defaults to CPU/MMU mode 1");
+static_assert(resolveMode(true, 0u).mode == kModeOff && resolveMode(true, 0u).explicitArg,
+              "explicit gk-llcc=0 disables LLCC");
+static_assert(resolveMode(true, 1u).mode == kModeCpuMmu && resolveMode(true, 1u).explicitArg,
+              "explicit gk-llcc=1 selects CPU/MMU");
+static_assert(resolveMode(true, 2u).mode == kModeGpuGbif && resolveMode(true, 2u).explicitArg,
+              "explicit gk-llcc=2 selects GPU/GBIF");
+static_assert(resolveMode(true, 3u).mode == kModeDispCmpt && resolveMode(true, 3u).explicitArg,
+              "explicit gk-llcc=3 selects DISP/CMPT");
+static_assert(resolveMode(true, 4u).mode == kModeOff && resolveMode(true, 4u).explicitArg,
+              "invalid gk-llcc fails closed to mode 0");
 
 // Adreno 690 GPU dword register indices in the 0x03d00000 window.
 inline constexpr uint32_t kRegUcheGbifGxConfig = 0x0e3au;
@@ -857,7 +894,7 @@ inline int formatStatus(char *out, size_t cap, const Snapshot &s) {
     if (!out || cap < 64u) return 0;
     if (s.mode == kModeOff) {
         const int n = snprintf(out, cap,
-                               "mode=0 (off; set gk-llcc=1 for CPU/MMU, =2 +GPU/GBIF, =3 +DISP/CMPT)");
+                               "mode=0 (off; default gk-llcc=1 CPU/MMU, =2 +GPU/GBIF, =3 +DISP/CMPT)");
         return (n > 0 && size_t(n) < cap) ? (n + 1) : 0;
     }
 

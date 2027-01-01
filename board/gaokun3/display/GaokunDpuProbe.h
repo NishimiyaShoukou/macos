@@ -246,7 +246,8 @@ const char *survey(MdssBus &mdss, DpuBus &dpu, Survey &out) {
     }
 
     // Check DPU8 dual-VIG split scanout contract (matches GaokunDpuFlip::inspectSplit).
-    if (out.activeCtl == 0 && out.ctlFetchPipe == 0x30000U &&
+    // Mask optional SSPP_DMA3 hardware cursor fetch bit (0x8 = BIT(3)).
+    if (out.activeCtl == 0 && (out.ctlFetchPipe & ~0x8U) == 0x30000U &&
         out.ctlIntfActive == 0x6U && out.ctlDscActive == 0x3U &&
         out.primaryPipe.index == 0 && out.secondaryPipe.index == 1) {
         constexpr uint32_t kStride = 1600U * 4U;

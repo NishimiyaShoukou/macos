@@ -22,7 +22,7 @@ from device_package import (
     validate_gpu_options,
     validate_video_options,
     BACKUP,
-    CA_PACE, APP_METAL, DISP_REP, NVME_APST, WIFI_PS, GMU_BW, DCVS_VIDEO, UNCORE_POWER, LLCC, GK_PT, PRESENT_KEEP, PROFILE, PROFILE_BASE, PROFILE_KEY, compact, effective, expand, SWAP_DISPATCH, FLEX_MODES, CPU8, CPUFREQ, WIFI_EARLY,
+    CA_PACE, APP_METAL, DISP_REP, NVME_APST, WIFI_PS, WIFI_CSCAN, GMU_BW, DCVS_VIDEO, UNCORE_POWER, LLCC, HW_CURSOR, GK_PT, PRESENT_KEEP, PROFILE, PROFILE_BASE, PROFILE_KEY, compact, effective, expand, SWAP_DISPATCH, FLEX_MODES, CPU8, CPUFREQ, WIFI_EARLY,
     D31,
     DISPLAY_IRQ,
     GPU_FENCE,
@@ -44,6 +44,8 @@ from device_package import (
     TOUCH_FHOP,
     TOUCH_IRQ,
     PAR_PERPROC,
+    WARM_RATE,
+    AUTO_DRR,
     EC_INFO,
     ESP_RW,
     SE6_PROBE,
@@ -949,9 +951,19 @@ def macos_plan(nm_test=None, *, controls=None, identity_hash=None):
     if WIFI_PS in effective(flags):
         require(all(m in paths[newslot].read_bytes() for m in (b"gk-wifi-ps\0", b"GaokunWifiPs\0")),
                 "kernel lacks Wi-Fi WMI STA BMPS support")
+    if WIFI_CSCAN in effective(flags):
+        require(all(m in paths[newslot].read_bytes() for m in (b"gk-wifi-cscan\0", b"gaokun_wifi_scan\0")),
+                "kernel lacks Wi-Fi connected-scan suppression support")
     if LLCC in effective(flags):
         require(all(m in paths[newslot].read_bytes() for m in (b"gk-llcc\0", b"gaokun_llcc\0")),
                 "kernel lacks SC8280XP LLCC/GBIF activation support")
+    if HW_CURSOR in effective(flags):
+        image = paths[newslot].read_bytes()
+        require(all(m in image for m in (b"gk-hw-cursor\0", b"GaokunDpuCursor\0")),
+                "kernel lacks DPU hardware cursor overlay support")
+        if effective(flags).get(HW_CURSOR) == "2":
+            require(b"mode=diag" in image and b"VBIF ok=%u" in image,
+                    "kernel lacks DPU hardware cursor read-only diagnostic mode")
     if PRESENT_KEEP in effective(flags):
         require(all(m in paths[newslot].read_bytes() for m in (b"gkp\0", b" keep=%u parks=%u")),
                 "kernel lacks the persistent post-submit handoff")
@@ -1262,7 +1274,9 @@ def deployment(slot, *, installed, reference=None, flags="", identity_hash=None)
                         (IMPORT_UNLOCK,b"impOff=%u/%u"),
                         (TOUCH_FHOP,b"GaokunTouchFhopEnabled"),
                         (TOUCH_IRQ,b"GaokunTouchIrqMode"),
-                        (PAR_PERPROC,b"busy=%u pp=%u")):
+                        (PAR_PERPROC,b"busy=%u pp=%u"),
+                        (WARM_RATE,b"warm=%u"),
+                        (AUTO_DRR,b"GaokunAutoDrr\0")):
         if key in effective(flags):
             image = (root / D31).read_bytes()
             require(key.encode()+b"\0" in image and marker in image, "selected image lacks " + key)

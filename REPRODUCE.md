@@ -247,6 +247,14 @@ gk3=1 gaokun-bl=1 gaokun-ec=1 gaokun-buttons=1 ca-triple-buffer=1 ca-free-wakeup
 - **7 核回退**：`--boot-args gk8=0`（`menu()` 保留模板的 `cpus=7` 并生成不含 `gk8`/`gkfq` 的参数；手工编辑 `unixnu.toml` 时等价的设备端写法是 `gk8=0 cpus=7`）。
 - **外置 USB-C 试启动**已用同一份 64 GiB 镜像从左右两个接口分别启动，两次都成功连接 Wi-Fi。用 `python3 tools/build_efi.py --usb` 构建外置引导器，把 `Shared.raw` 放在外置 exFAT 根目录。内外盘共存时仅在外置 EFI 使用 `gaokun-usb-store=2`，内置菜单保持原样。详见[制作及验证步骤](docs/USB-TRIAL-BOOT.md)。
 
+#### 内屏菜单栏（26C62）
+
+`tools/esp_export.py` 为 Gaokun3 的 26C62 内置盘和 USB 启动包默认导出无挖孔菜单栏。原版菜单可以横跨屏幕中央，系统不再显示灵动岛活动胶囊。已有启动分区需要重新导出并更新才能生效。
+
+导出时只调整设备树中的 `/device-tree/product/artwork-device-subtype`（1986 → 1600）。机型、序列号、苹果原版菜单栏程序和启动检查保持原样。源包和旧版启动文件不会被改写。
+
+要保留苹果模板的预留区域，在导出命令中加 `--no-flat-panel`。原来的 `--flat-panel` 仍可使用。两者都是导出选项，请勿写入 `--boot-args` 或 `unixnu.toml`。旧版 26C5035r 包默认保留原设置。
+
 ### 作者环境专用的在线更新命令（仅历史发行版 / 维护者）
 
 以下命令仅适用于与历史安装包完全匹配的设备。`device_install.py` 会检查 GPT 分区号、标识、大小、APFS 卷和候选摘要。其他布局请用上一节的 `esp_export.py`。这里的 `UBUNTU_IP` 和 `MACOS_IP` 分别填写平板在两个系统下的地址。

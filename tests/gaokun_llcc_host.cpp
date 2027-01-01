@@ -786,10 +786,64 @@ void testGbifIncompleteWrites() {
 }
 
 
+void testDefaultCpuMmuAndKillSwitch() {
+    // Omitted boot-arg defaults to Stage 1 CPU/MMU with distinct default-on log label.
+    const ModeConfig def = resolveMode(false, 0u);
+    assert(def.mode == kModeCpuMmu && !def.explicitArg);
+    const char *defLabel = modeLogLabel(def);
+    assert(strcmp(defLabel, "default-on (CPU/MMU)") == 0);
+
+    // Explicit gk-llcc=1 selects Stage 1 CPU/MMU with a distinct explicit log label.
+    const ModeConfig exp1 = resolveMode(true, 1u);
+    assert(exp1.mode == kModeCpuMmu && exp1.explicitArg);
+    const char *exp1Label = modeLogLabel(exp1);
+    assert(strcmp(exp1Label, "explicit (gk-llcc=1)") == 0);
+
+    // Explicit gk-llcc=0 disables LLCC completely (zero reads/writes) with distinct label.
+    const ModeConfig off = resolveMode(true, 0u);
+    assert(off.mode == kModeOff && off.explicitArg);
+    const char *offLabel = modeLogLabel(off);
+    assert(strcmp(offLabel, "disabled (gk-llcc=0)") == 0);
+
+    // Distinct log messages across default-ON, explicit gk-llcc=1, and gk-llcc=0.
+    assert(strcmp(defLabel, exp1Label) != 0);
+    assert(strcmp(defLabel, offLabel) != 0);
+    assert(strcmp(exp1Label, offLabel) != 0);
+
+    // Explicit gk-llcc=2/3 and invalid values remain intact (invalid fails closed to mode 0).
+    assert(resolveMode(true, 2u).mode == kModeGpuGbif);
+    assert(strcmp(modeLogLabel(resolveMode(true, 2u)), "explicit (gk-llcc=2)") == 0);
+    assert(resolveMode(true, 3u).mode == kModeDispCmpt);
+    assert(strcmp(modeLogLabel(resolveMode(true, 3u)), "explicit (gk-llcc=3)") == 0);
+    const ModeConfig bad = resolveMode(true, 4u);
+    assert(bad.mode == kModeOff && bad.explicitArg);
+    assert(strcmp(modeLogLabel(bad), "disabled (gk-llcc=0)") == 0);
+
+    // Default-ON activates only CPU/MMU slices and performs zero GPU GBIF writes.
+    MockLlccHw defHw;
+    MockGpuHw defGpu;
+    Snapshot defSnap{};
+    defSnap.mode = def.mode;
+    assert(activateLlcc(def.mode, defHw.io(), defSnap.llcc));
+    assert(defSnap.llcc.activeMask == ((1u << 1) | (1u << 5) | (1u << 13) | (1u << 31)));
+    assert(configureGpuGbif(def.mode, false, defGpu.io(), defSnap.gpu));
+    assert(defGpu.writeCount == 0u && !defSnap.gpu.written && defSnap.gpu.verifyOk);
+
+    // Explicit gk-llcc=0 kill-switch performs zero LLCC or GPU MMIO accesses.
+    MockLlccHw offHw;
+    MockGpuHw offGpu;
+    Snapshot offSnap{};
+    offSnap.mode = off.mode;
+    assert(activateLlcc(off.mode, offHw.io(), offSnap.llcc));
+    assert(configureGpuGbif(off.mode, false, offGpu.io(), offSnap.gpu));
+    assert(offHw.readCount == 0u && offHw.writeCount == 0u && offGpu.writeCount == 0u);
+}
+
 } // namespace
 
 int main() {
     testLinuxBitEncodingsAndWhitelists();
+    testDefaultCpuMmuAndKillSwitch();
     testMode0ZeroTouch();
     testStage1CpuMmuOnly();
     testStage2GpuGbifAndBitPreservation();

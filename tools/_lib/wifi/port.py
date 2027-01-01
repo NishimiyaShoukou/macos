@@ -606,6 +606,385 @@ def adapt_net_ps(src):
     )
 
 
+def adapt_net_scan(src):
+    """Wire default-ON connected-state background scan suppression (emergency
+    kill-switch gk-wifi-cscan=0, runtime rollback kern.gaokun_wifi_scan_suppress=0)
+    into the already-adapted Gts8WifiNet.cpp:
+    1. Suppress unsolicited periodic off-channel passive/background scans while
+       strongly associated (NW_STA_UP, settled >= 15 s, RSSI > -75 dBm) via
+       GaokunWifiScanPolicy.h, while preserving unassociated auto-join, weak-RSSI
+       roaming, directed SSID probes, kScanCacheClear refreshes, explicit active
+       UI/CoreWLAN scans (including channel-list scans such as System Settings),
+       and home-channel scans.
+    2. Use a dedicated leaf mutex (gScanLock) to avoid any lock-order inversion
+       with gLock (e.g. kPower -> disconnect_user -> post_link), pre-allocate
+       gCachedScan in sheng_wifi_net_start(), and track gHwScanning/gCachedPending
+       under gScanLock so a delayed cached-scan timer can never prematurely end
+       an active hardware scan or mask sheng_wifi_air_mark().
+    3. Export live telemetry and root-only runtime controls via sysctls:
+       kern.gaokun_wifi_scan, kern.gaokun_wifi_scan_suppress,
+       kern.gaokun_wifi_scan_rssi_dbm, and kern.gaokun_wifi_scan_interval_s.
+    """
+    hdr_old = '#include "GaokunWifiPs.h"\n'
+    hdr_new = (
+        '#include "GaokunWifiPs.h"\n'
+        '#include "GaokunWifiScanPolicy.h"\n'
+    )
+    require(src.count(hdr_old) == 1, "Tab S8 wifi-net scan header drift")
+
+    glob_old = 'uint32_t gPsReady = 0;\n'
+    glob_new = (
+        'uint32_t gPsReady = 0;\n'
+        'uint32_t gScanPolicyReady = 0;\n'
+        'lck_mtx_t *gScanLock = nullptr;\n'
+        'bool gHwScanning = false, gCachedPending = false;\n'
+        'gaokun_wifi_scan::Policy gScanPolicy{};\n'
+    )
+    require(src.count(glob_old) == 1, "Tab S8 wifi-net scan globals drift")
+
+    scan_done_old = (
+        'void on_scan_done() { __atomic_store_n(&gScanning, 0u, __ATOMIC_RELEASE); gScanCursor = 0; gScanDelivered = false; ++gScanCacheGen; post_event(kEvScanDone, nullptr, 0); }\n'
+        '// A scan answered from the cache finishes after the time a short scan takes: answered at once, the daemon asks again straight away.\n'
+        'thread_call_t gCachedScan;\n'
+        'void cached_scan_done(thread_call_param_t, thread_call_param_t) { on_scan_done(); }'
+    )
+    scan_done_new = (
+        'void finish_scan_done() {\n'
+        '  gScanCursor = 0; gScanDelivered = false; ++gScanCacheGen;\n'
+        '  post_event(kEvScanDone, nullptr, 0);\n'
+        '}\n'
+        'void on_scan_done() {\n'
+        '  if (gScanLock) {\n'
+        '    lck_mtx_lock(gScanLock);\n'
+        '    gHwScanning = false; gCachedPending = false;\n'
+        '    __atomic_store_n(&gScanning, 0u, __ATOMIC_RELEASE);\n'
+        '    lck_mtx_unlock(gScanLock);\n'
+        '  } else {\n'
+        '    gHwScanning = false; gCachedPending = false;\n'
+        '    __atomic_store_n(&gScanning, 0u, __ATOMIC_RELEASE);\n'
+        '  }\n'
+        '  finish_scan_done();\n'
+        '}\n'
+        '// A scan answered from the cache finishes after the time a short scan takes: answered at once, the daemon asks again straight away.\n'
+        'thread_call_t gCachedScan;\n'
+        'void cached_scan_done(thread_call_param_t, thread_call_param_t) {\n'
+        '  bool fire = false;\n'
+        '  if (gScanLock) {\n'
+        '    lck_mtx_lock(gScanLock);\n'
+        '    fire = gCachedPending && !gHwScanning;\n'
+        '    if (fire) { gCachedPending = false; __atomic_store_n(&gScanning, 0u, __ATOMIC_RELEASE); }\n'
+        '    lck_mtx_unlock(gScanLock);\n'
+        '  }\n'
+        '  if (fire) finish_scan_done();\n'
+        '}'
+    )
+    require(src.count(scan_done_old) == 1, "Tab S8 wifi-net scan done drift")
+
+    link_old = (
+        'void post_link(bool up) {\n'
+        '  gLinkUpMs = up ? continuous_ms() : 0;\n'
+        '  sheng_ethernet_wifi_link(up);   // the family posts the link events and sets the interface\'s flags\n'
+        '  if (!up) update_link_quality(false, 0);\n'
+        '}'
+    )
+    link_new = (
+        'void post_link(bool up) {\n'
+        '  const uint64_t now = up ? continuous_ms() : 0;\n'
+        '  if (gScanLock) {\n'
+        '    lck_mtx_lock(gScanLock);\n'
+        '    gLinkUpMs = now;\n'
+        '    if (!up) gScanPolicy.onLinkDown();\n'
+        '    lck_mtx_unlock(gScanLock);\n'
+        '  } else {\n'
+        '    gLinkUpMs = now;\n'
+        '  }\n'
+        '  sheng_ethernet_wifi_link(up);   // the family posts the link events and sets the interface\'s flags\n'
+        '  if (!up) update_link_quality(false, 0);\n'
+        '}'
+    )
+    require(src.count(link_old) == 1, "Tab S8 wifi-net scan post_link drift")
+
+    conn_old = '    update_link_quality(true, st.signal_dbm);\n  }\n  mark_ps_ui_dirty();\n}'
+    conn_new = (
+        '    update_link_quality(true, st.signal_dbm);\n'
+        '    if (gScanLock) {\n'
+        '      lck_mtx_lock(gScanLock);\n'
+        '      gScanPolicy.onLinkUp(continuous_ms(), st.signal_dbm);\n'
+        '      lck_mtx_unlock(gScanLock);\n'
+        '    }\n'
+        '  }\n'
+        '  mark_ps_ui_dirty();\n'
+        '}'
+    )
+    require(src.count(conn_old) == 1, "Tab S8 wifi-net scan on_connect_done drift")
+
+    upd_old = '  update_link_quality(true, status->signal_dbm);\n}'
+    upd_new = (
+        '  update_link_quality(true, status->signal_dbm);\n'
+        '  if (gScanLock) {\n'
+        '    lck_mtx_lock(gScanLock);\n'
+        '    gScanPolicy.onRssiUpdate(status->signal_dbm);\n'
+        '    lck_mtx_unlock(gScanLock);\n'
+        '  }\n'
+        '}'
+    )
+    require(src.count(upd_old) == 1, "Tab S8 wifi-net scan on_link_update drift")
+
+    clear_old = '    case kScanCacheClear: gScanCursor = 0; gScanDelivered = false; gScanNotifiedGen = gScanCacheGen; return 0;'
+    clear_new = (
+        '    case kScanCacheClear:\n'
+        '      gScanCursor = 0; gScanDelivered = false; gScanNotifiedGen = gScanCacheGen;\n'
+        '      if (gScanLock) { lck_mtx_lock(gScanLock); gScanPolicy.onCacheClear(continuous_ms()); lck_mtx_unlock(gScanLock); }\n'
+        '      return 0;'
+    )
+    require(src.count(clear_old) == 1, "Tab S8 wifi-net scan kScanCacheClear drift")
+
+    scan_req_old = (
+        '      uint32_t ssidLength = 0, scanType = 0, frequencies = 0, mhz[SHENG_WIFI_SCAN_FREQUENCIES]; const uint8_t *ssid = nullptr;\n'
+        '      if (type == kScanReq) {\n'
+        '        const uint32_t copied = SHENG_WIFI_SCAN_ONE_CHANNELS + SHENG_WIFI_SCAN_CHANNELS_READ * SHENG_WIFI_SCAN_CHANNEL_ENTRY;\n'
+        '        if (copy_in(rq, out.raw, copied)) return EFAULT;\n'
+        '        memcpy(&ssidLength, out.raw + 16, 4); ssid = out.raw + 20; memcpy(&scanType, out.raw + 0x34, 4);\n'
+        '        frequencies = sheng_wifi_scan_frequencies(out.raw, rq.req_len < copied ? rq.req_len : copied, SHENG_WIFI_SCAN_ONE_CHANNEL_COUNT,\n'
+        '                                                  SHENG_WIFI_SCAN_ONE_CHANNELS, mhz);\n'
+        '      } else {\n'
+        '        // Names the networks (WifiScan.h): what airportd sends for a saved network it counts as hidden. The names stay in out.raw,\n'
+        '        // behind the channels read.\n'
+        '        const uint32_t copied = SHENG_WIFI_SCAN_MULTIPLE_CHANNELS + SHENG_WIFI_SCAN_CHANNELS_READ * SHENG_WIFI_SCAN_CHANNEL_ENTRY;\n'
+        '        static_assert(0x600 >= SHENG_WIFI_SCAN_MULTIPLE_CHANNELS + SHENG_WIFI_SCAN_CHANNELS_READ * SHENG_WIFI_SCAN_CHANNEL_ENTRY &&\n'
+        '                      0x600 + sizeof(sheng_wifi_scan_multiple) <= sizeof(Out), "parsed names fit behind the request");\n'
+        '        if (copy_in(rq, out.raw, copied)) return EFAULT;\n'
+        '        sheng_wifi_scan_multiple *names = reinterpret_cast<sheng_wifi_scan_multiple *>(out.raw + 0x600);\n'
+        '        const uint32_t held = rq.req_len < copied ? rq.req_len : copied;\n'
+        '        const int bad = sheng_wifi_scan_multiple_parse(out.raw, held, names);\n'
+        '        if (!bad) frequencies = sheng_wifi_scan_frequencies(out.raw, held, SHENG_WIFI_SCAN_MULTIPLE_CHANNEL_COUNT, SHENG_WIFI_SCAN_MULTIPLE_CHANNELS, mhz);\n'
+        '        if (bad) return EINVAL;\n'
+        '        scanType = names->scan_type; sheng_wifi_scan_multiple_target(names, &ssid, &ssidLength);\n'
+        '      }\n'
+        '      { static unsigned said; if (said++ < 16) log(6, "wifi-net: scan request: scan type %u, ssid length %u, %d networks held", scanType, ssidLength, nw_wifi_bss_count()); }\n'
+        '      // The held results are asked for: the list is read from its start and no scan runs (none held yet: a scan, as for the other types).\n'
+        '      if (scanType == kScanTypeCached && nw_wifi_bss_count() > 0) { gScanCursor = 0; gScanDelivered = false; gResultsShown = 24; return 0; }\n'
+        '      // A join under way or a new link keeps the channel: off it the access point\'s handshake frames and the DHCP answers are missed. On\n'
+        '      // a settled link the scan goes on the air unless its channels were just there (WifiScanPolicy.h). Otherwise the daemon gets the\n'
+        '      // held results.\n'
+        '      const uint64_t now = continuous_ms();\n'
+        '      if (st.state != NW_STA_UP) gLinkUpMs = 0; else if (!gLinkUpMs) gLinkUpMs = now;\n'
+        '      const sheng_wifi_link link = st.state == NW_STA_UP ? ShengWifiLinkUp : st.state >= NW_STA_AUTH ? ShengWifiLinkJoining : ShengWifiLinkNone;\n'
+        '      if (!sheng_wifi_scan_on_air(&gAir, link, now - gLinkUpMs, nw_wifi_bss_count() > 0, mhz, frequencies, now)) {\n'
+        '        if (!gCachedScan) gCachedScan = thread_call_allocate(cached_scan_done, nullptr);\n'
+        '        static unsigned answered; if (++answered <= 8 || answered % 64 == 0) log(6, "wifi-net: scan %u while joined: answered from the cache", answered);\n'
+        '        gScanning = 1; gScanCursor = 0; gScanDelivered = false; gResultsShown = 24; uint64_t at; clock_interval_to_deadline(2000, kMillisecondScale, &at); thread_call_enter_delayed(gCachedScan, at); return 0; }\n'
+        '      // (a request that meets a scan under way is merged into it by the module, and its own channels may not be visited)\n'
+        '      const bool merged = __atomic_load_n(&gScanning, __ATOMIC_ACQUIRE) != 0;\n'
+        '      gScanning = 1; gScanCursor = 0; gScanDelivered = false; gResultsShown = link == ShengWifiLinkNone ? 0 : 24;\n'
+        '      int result = nw_wifi_scan_frequencies(ssid && ssidLength && ssidLength <= 32 ? ssid : nullptr, ssid && ssidLength <= 32 ? ssidLength : 0,\n'
+        '                                            frequencies ? mhz : nullptr, frequencies);\n'
+        '      if (result) { __atomic_store_n(&gScanning, 0u, __ATOMIC_RELEASE); return ENETDOWN; }\n'
+        '      if (!merged) sheng_wifi_air_mark(&gAir, mhz, frequencies, now);\n'
+        '      sheng_wifi_wake(); return 0; }'
+    )
+    scan_req_new = (
+        '      uint32_t ssidLength = 0, scanType = 0, frequencies = 0, mhz[SHENG_WIFI_SCAN_FREQUENCIES]; const uint8_t *ssid = nullptr;\n'
+        '      bool directed = false;\n'
+        '      if (type == kScanReq) {\n'
+        '        const uint32_t copied = SHENG_WIFI_SCAN_ONE_CHANNELS + SHENG_WIFI_SCAN_CHANNELS_READ * SHENG_WIFI_SCAN_CHANNEL_ENTRY;\n'
+        '        if (copy_in(rq, out.raw, copied)) return EFAULT;\n'
+        '        memcpy(&ssidLength, out.raw + 16, 4); ssid = out.raw + 20; memcpy(&scanType, out.raw + 0x34, 4);\n'
+        '        directed = ssidLength > 0u && ssidLength <= 32u;\n'
+        '        frequencies = sheng_wifi_scan_frequencies(out.raw, rq.req_len < copied ? rq.req_len : copied, SHENG_WIFI_SCAN_ONE_CHANNEL_COUNT,\n'
+        '                                                  SHENG_WIFI_SCAN_ONE_CHANNELS, mhz);\n'
+        '      } else {\n'
+        '        // Names the networks (WifiScan.h): what airportd sends for a saved network it counts as hidden. The names stay in out.raw,\n'
+        '        // behind the channels read.\n'
+        '        const uint32_t copied = SHENG_WIFI_SCAN_MULTIPLE_CHANNELS + SHENG_WIFI_SCAN_CHANNELS_READ * SHENG_WIFI_SCAN_CHANNEL_ENTRY;\n'
+        '        static_assert(0x600 >= SHENG_WIFI_SCAN_MULTIPLE_CHANNELS + SHENG_WIFI_SCAN_CHANNELS_READ * SHENG_WIFI_SCAN_CHANNEL_ENTRY &&\n'
+        '                      0x600 + sizeof(sheng_wifi_scan_multiple) <= sizeof(Out), "parsed names fit behind the request");\n'
+        '        if (copy_in(rq, out.raw, copied)) return EFAULT;\n'
+        '        sheng_wifi_scan_multiple *names = reinterpret_cast<sheng_wifi_scan_multiple *>(out.raw + 0x600);\n'
+        '        const uint32_t held = rq.req_len < copied ? rq.req_len : copied;\n'
+        '        const int bad = sheng_wifi_scan_multiple_parse(out.raw, held, names);\n'
+        '        if (!bad) frequencies = sheng_wifi_scan_frequencies(out.raw, held, SHENG_WIFI_SCAN_MULTIPLE_CHANNEL_COUNT, SHENG_WIFI_SCAN_MULTIPLE_CHANNELS, mhz);\n'
+        '        if (bad) return EINVAL;\n'
+        '        scanType = names->scan_type; directed = names->named > 0u; sheng_wifi_scan_multiple_target(names, &ssid, &ssidLength);\n'
+        '      }\n'
+        '      const int heldCount = nw_wifi_bss_count();\n'
+        '      { static unsigned said; if (said++ < 16) log(6, "wifi-net: scan request: scan type %u, ssid length %u, %d networks held", scanType, ssidLength, heldCount); }\n'
+        '      // The held results are asked for: the list is read from its start and no scan runs (none held yet: a scan, as for the other types).\n'
+        '      if (scanType == kScanTypeCached && heldCount > 0) { gScanCursor = 0; gScanDelivered = false; gResultsShown = 24; return 0; }\n'
+        '      const uint64_t now = continuous_ms();\n'
+        '      const sheng_wifi_link link = st.state == NW_STA_UP ? ShengWifiLinkUp : st.state >= NW_STA_AUTH ? ShengWifiLinkJoining : ShengWifiLinkNone;\n'
+        '      gaokun_wifi_scan::Decision decision{};\n'
+        '      bool fireCachedImmediate = false;\n'
+        '      int scanErr = 0, queued = 0;\n'
+        '      const uint8_t *scanSsid = (ssid && ssidLength && ssidLength <= 32) ? ssid : nullptr;\n'
+        '      const size_t scanSsidLen = (ssid && ssidLength <= 32) ? ssidLength : 0;\n'
+        '      lck_mtx_lock(gScanLock);\n'
+        '      if (st.state != NW_STA_UP) gLinkUpMs = 0; else if (!gLinkUpMs) gLinkUpMs = now;\n'
+        '      const uint64_t linkUpMs = (st.state == NW_STA_UP && now >= gLinkUpMs) ? (now - gLinkUpMs) : 0u;\n'
+        '      const gaokun_wifi_scan::Request scanReq{scanType, directed, frequencies ? mhz : nullptr, frequencies};\n'
+        '      const gaokun_wifi_scan::LinkState linkState{link, linkUpMs, st.signal_dbm, st.freq_mhz, heldCount > 0};\n'
+        '      decision = gScanPolicy.decide(scanReq, linkState, gAir, now);\n'
+        '      if (!decision.onAir) {\n'
+        '        if (!gHwScanning) {\n'
+        '          gCachedPending = true;\n'
+        '          __atomic_store_n(&gScanning, 1u, __ATOMIC_RELEASE);\n'
+        '          if (gCachedScan) {\n'
+        '            uint64_t at; clock_interval_to_deadline(2000, kMillisecondScale, &at);\n'
+        '            thread_call_enter_delayed(gCachedScan, at);\n'
+        '          } else {\n'
+        '            fireCachedImmediate = true;\n'
+        '          }\n'
+        '        }\n'
+        '      } else {\n'
+        '        // Strict lock DAG: gLock -> gScanLock -> {boundary_lock, thread_call_group} (both leaf spinlocks).\n'
+        '        // Serialize arm/cancel and commit gAir/policy strictly when nw_mainline actually queued the scan.\n'
+        '        scanErr = nw_wifi_scan_frequencies_queued(scanSsid, scanSsidLen, frequencies ? mhz : nullptr, frequencies, &queued);\n'
+        '        if (!scanErr) {\n'
+        '          gHwScanning = true;\n'
+        '          gCachedPending = false;\n'
+        '          if (gCachedScan) thread_call_cancel(gCachedScan);\n'
+        '          __atomic_store_n(&gScanning, 1u, __ATOMIC_RELEASE);\n'
+        '          if (queued) {\n'
+        '            sheng_wifi_air_mark(&gAir, mhz, frequencies, now);\n'
+        '            gScanPolicy.noteOnAirCommitted(now, decision);\n'
+        '          }\n'
+        '        }\n'
+        '      }\n'
+        '      lck_mtx_unlock(gScanLock);\n'
+        '      if (!decision.onAir) {\n'
+        '        static unsigned answered; if (++answered <= 8 || answered % 64 == 0) log(6, "wifi-net: scan %u while joined: answered from the cache (reason %u)", answered, unsigned(decision.reason));\n'
+        '        gScanCursor = 0; gScanDelivered = false; gResultsShown = 24;\n'
+        '        if (fireCachedImmediate) cached_scan_done(nullptr, nullptr);\n'
+        '        return 0;\n'
+        '      }\n'
+        '      if (scanErr) return ENETDOWN;\n'
+        '      gScanCursor = 0; gScanDelivered = false; gResultsShown = link == ShengWifiLinkNone ? 0 : 24;\n'
+        '      sheng_wifi_wake(); return 0; }'
+    )
+    require(src.count(scan_req_old) == 1, "Tab S8 wifi-net scan kScanReq drift")
+
+    start_old = '  gGrp = lck_grp_alloc_init("wifi-net", LCK_GRP_ATTR_NULL); gLock = lck_mtx_alloc_init(gGrp, LCK_ATTR_NULL);\n'
+    start_new = (
+        '  gGrp = lck_grp_alloc_init("wifi-net", LCK_GRP_ATTR_NULL); gLock = lck_mtx_alloc_init(gGrp, LCK_ATTR_NULL);\n'
+        '  gScanLock = lck_mtx_alloc_init(gGrp, LCK_ATTR_NULL);\n'
+        '  {\n'
+        '    if (!gCachedScan) gCachedScan = thread_call_allocate(cached_scan_done, nullptr);\n'
+        '    uint32_t cscanArg = 1;\n'
+        '    const bool hasCscanArg = PE_parse_boot_argn("gk-wifi-cscan", &cscanArg, sizeof cscanArg);\n'
+        '    lck_mtx_lock(gScanLock);\n'
+        '    gScanPolicy.init(hasCscanArg, cscanArg);\n'
+        '    const bool cscanEn = gScanPolicy.enabled;\n'
+        '    const bool cscanKs = gScanPolicy.killSwitched;\n'
+        '    const int32_t cscanThr = gScanPolicy.weakRssiDbm;\n'
+        '    const uint32_t cscanIv = gScanPolicy.suppressIntervalS;\n'
+        '    lck_mtx_unlock(gScanLock);\n'
+        '    __atomic_store_n(&gScanPolicyReady, 1u, __ATOMIC_RELEASE);\n'
+        '    log(6, "wifi-net: connected scan suppress boot policy en=%u ks=%u thr=%d iv=%u",\n'
+        '        unsigned(cscanEn), unsigned(cscanKs), int(cscanThr), unsigned(cscanIv));\n'
+        '  }\n'
+    )
+    require(src.count(start_old) == 1, "Tab S8 wifi-net scan start init drift")
+
+    sysctls = (
+        '\nnamespace {\n'
+        'int gaokun_wifi_scan_sysctl SYSCTL_HANDLER_ARGS {\n'
+        '#pragma unused(oidp, arg1, arg2)\n'
+        '  if (req->newptr) return EPERM;\n'
+        '  gaokun_wifi_scan::Policy pol{};\n'
+        '  if (__atomic_load_n(&gScanPolicyReady, __ATOMIC_ACQUIRE) && gScanLock) {\n'
+        '    lck_mtx_lock(gScanLock);\n'
+        '    pol = gScanPolicy;\n'
+        '    lck_mtx_unlock(gScanLock);\n'
+        '  } else {\n'
+        '    pol.enabled = false;\n'
+        '  }\n'
+        '  char text[gaokun_wifi_scan::kSummaryBufferBytes]{};\n'
+        '  const int n = pol.formatSummary(text, sizeof(text));\n'
+        '  if (n <= 0) return EOVERFLOW;\n'
+        '  return SYSCTL_OUT(req, text, static_cast<size_t>(n));\n'
+        '}\n'
+        'int gaokun_wifi_scan_suppress_sysctl SYSCTL_HANDLER_ARGS {\n'
+        '#pragma unused(oidp, arg1, arg2)\n'
+        '  const bool ready = __atomic_load_n(&gScanPolicyReady, __ATOMIC_ACQUIRE) != 0 && gScanLock != nullptr;\n'
+        '  int cur = 0;\n'
+        '  if (ready) {\n'
+        '    lck_mtx_lock(gScanLock);\n'
+        '    cur = (!gScanPolicy.killSwitched && gScanPolicy.enabled) ? 1 : 0;\n'
+        '    lck_mtx_unlock(gScanLock);\n'
+        '  }\n'
+        '  int next = 0; bool changed = false;\n'
+        '  const int err = gaokun_wifi_ps_int_rw(req, cur, &next, &changed);\n'
+        '  if (err || !changed) return err;\n'
+        '  if (!ready) return ENODEV;\n'
+        '  lck_mtx_lock(gScanLock);\n'
+        '  const int rc = gScanPolicy.applySysctlSuppress(next);\n'
+        '  lck_mtx_unlock(gScanLock);\n'
+        '  return rc;\n'
+        '}\n'
+        'int gaokun_wifi_scan_rssi_sysctl SYSCTL_HANDLER_ARGS {\n'
+        '#pragma unused(oidp, arg1, arg2)\n'
+        '  const bool ready = __atomic_load_n(&gScanPolicyReady, __ATOMIC_ACQUIRE) != 0 && gScanLock != nullptr;\n'
+        '  int cur = gaokun_wifi_scan::kDefaultWeakRssiDbm;\n'
+        '  if (ready) {\n'
+        '    lck_mtx_lock(gScanLock);\n'
+        '    cur = gScanPolicy.weakRssiDbm;\n'
+        '    lck_mtx_unlock(gScanLock);\n'
+        '  }\n'
+        '  int next = 0; bool changed = false;\n'
+        '  const int err = gaokun_wifi_ps_int_rw(req, cur, &next, &changed);\n'
+        '  if (err || !changed) return err;\n'
+        '  if (!ready) return ENODEV;\n'
+        '  lck_mtx_lock(gScanLock);\n'
+        '  const int rc = gScanPolicy.applySysctlRssiDbm(next);\n'
+        '  lck_mtx_unlock(gScanLock);\n'
+        '  return rc;\n'
+        '}\n'
+        'int gaokun_wifi_scan_interval_sysctl SYSCTL_HANDLER_ARGS {\n'
+        '#pragma unused(oidp, arg1, arg2)\n'
+        '  const bool ready = __atomic_load_n(&gScanPolicyReady, __ATOMIC_ACQUIRE) != 0 && gScanLock != nullptr;\n'
+        '  int cur = static_cast<int>(gaokun_wifi_scan::kDefaultSuppressIntervalS);\n'
+        '  if (ready) {\n'
+        '    lck_mtx_lock(gScanLock);\n'
+        '    cur = static_cast<int>(gScanPolicy.suppressIntervalS);\n'
+        '    lck_mtx_unlock(gScanLock);\n'
+        '  }\n'
+        '  int next = 0; bool changed = false;\n'
+        '  const int err = gaokun_wifi_ps_int_rw(req, cur, &next, &changed);\n'
+        '  if (err || !changed) return err;\n'
+        '  if (!ready) return ENODEV;\n'
+        '  lck_mtx_lock(gScanLock);\n'
+        '  const int rc = gScanPolicy.applySysctlIntervalS(next);\n'
+        '  lck_mtx_unlock(gScanLock);\n'
+        '  return rc;\n'
+        '}\n'
+        '}  // namespace\n'
+        'SYSCTL_PROC(_kern, OID_AUTO, gaokun_wifi_scan, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,\n'
+        '            nullptr, 0, gaokun_wifi_scan_sysctl, "A",\n'
+        '            "WCN6855 connected-state background scan suppression policy and counters");\n'
+        'SYSCTL_PROC(_kern, OID_AUTO, gaokun_wifi_scan_suppress, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,\n'
+        '            nullptr, 0, gaokun_wifi_scan_suppress_sysctl, "I",\n'
+        '            "Enable (1) or disable (0) WCN6855 connected background scan suppression (ENODEV if gk-wifi-cscan=0)");\n'
+        'SYSCTL_PROC(_kern, OID_AUTO, gaokun_wifi_scan_rssi_dbm, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,\n'
+        '            nullptr, 0, gaokun_wifi_scan_rssi_sysctl, "I",\n'
+        '            "WCN6855 weak-RSSI roam scan threshold in dBm [-90..-55]");\n'
+        'SYSCTL_PROC(_kern, OID_AUTO, gaokun_wifi_scan_interval_s, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,\n'
+        '            nullptr, 0, gaokun_wifi_scan_interval_sysctl, "I",\n'
+        '            "WCN6855 strong-association background scan suppression interval in s [30..3600]");\n'
+    )
+    return (
+        src.replace(hdr_old, hdr_new, 1)
+           .replace(glob_old, glob_new, 1)
+           .replace(scan_done_old, scan_done_new, 1)
+           .replace(link_old, link_new, 1)
+           .replace(conn_old, conn_new, 1)
+           .replace(upd_old, upd_new, 1)
+           .replace(clear_old, clear_new, 1)
+           .replace(scan_req_old, scan_req_new, 1)
+           .replace(start_old, start_new, 1)
+        + sysctls
+    )
+
+
 def objects(tree, out, cc, includes):
     archive = OUT / "libAth11kCore.a"
     report = json.loads((OUT / "ath11k.json").read_text())
@@ -638,7 +1017,7 @@ def objects(tree, out, cc, includes):
         stack = pkg / "Gts8WifiStack.cpp"
         stack.write_text(adapt(stack.read_text()))
         net = pkg / "Gts8WifiNet.cpp"
-        net.write_text(adapt_net_ps(adapt_net(net.read_text())))
+        net.write_text(adapt_net_scan(adapt_net_ps(adapt_net(net.read_text()))))
         for src in [stack, net]:
             obj = out / (src.stem + ".o")
             cc(tree, src, obj, [*includes, f"-I{tmp}/linux/include", f"-ffile-prefix-map={tmp}=.",

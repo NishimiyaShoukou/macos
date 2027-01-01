@@ -94,7 +94,7 @@ template<class Bus>
 Split inspectSplit(Bus &bus)
 {
     using namespace GaokunDpuProbe;
-    if (bus.read(kCtlBase + kCtlFetchPipeOff) != 0x30000 ||
+    if ((bus.read(kCtlBase + kCtlFetchPipeOff) & ~0x8U) != 0x30000U ||
         bus.read(kCtlBase + kCtlIntfActiveOff) != 6 ||
         bus.read(kCtlBase + kCtlDscActiveOff) != 3) return {};
     constexpr uint32_t half = (2560U << 16) | 800U;

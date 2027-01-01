@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // SC8280XP (gaokun3) Phase L1 staged LLCC slice & Adreno 690 GBIF CX activation.
 //
-// - Opt-in only via boot-arg `gk-llcc=<0|1|2|3>` (default `0` = 0 B daily args delta,
-//   zero MMIO maps, zero reads, zero writes).
+// - Default-ON CPU/MMU LLCC (mode `1` = 0 B daily args delta, zero GPU GBIF writes);
+//   explicit `gk-llcc=0` is a full kill-switch (zero MMIO maps, reads, or writes);
+//   explicit `gk-llcc=1|2|3` selects staged slices.
 // - All RO accesses map 1x 4 KiB page via `gaokun::ReadBus` (`kIOMapReadOnly` +
 //   `kIOMapInhibitCache`) checked against `isAllowedLlccRoPage`/`isAllowedLlccRoOffset`.
 // - RW accesses (`mode >= 1` only) map 1x 4 KiB page via stack-scoped RAII `LlccRwBus`
@@ -34,7 +35,8 @@ int      gaokun_llcc_read(char *out, size_t cap);
 namespace {
 using namespace gaokun::llcc;
 
-constexpr uint32_t kModeUninit = 0xffffffffu;
+constexpr uint32_t kModeUninit      = 0xffffffffu;
+constexpr uint32_t kModeExplicitBit = 0x100u;
 volatile uint32_t gCachedMode = kModeUninit;
 
 // Single-shot publication states: 0 = empty, 1 = writing, 2 = published.
@@ -46,16 +48,20 @@ LlccState     gLlccData{};
 GpuGbifState  gGpuColdData{};
 GpuIfpcSample gGpuIfpcData{};
 
-uint8_t loadMode() {
+ModeConfig loadModeConfig() {
     uint32_t cached = __atomic_load_n(&gCachedMode, __ATOMIC_ACQUIRE);
     if (cached != kModeUninit)
-        return uint8_t(cached);
+        return {uint8_t(cached & 0xffu), (cached & kModeExplicitBit) != 0u};
     uint32_t raw = 0u;
-    const uint8_t mode = PE_parse_boot_argn("gk-llcc", &raw, sizeof(raw))
-                             ? sanitizeMode(raw)
-                             : kModeOff;
-    __atomic_store_n(&gCachedMode, uint32_t(mode), __ATOMIC_RELEASE);
-    return mode;
+    const bool hasArg = PE_parse_boot_argn("gk-llcc", &raw, sizeof(raw)) != 0;
+    const ModeConfig cfg = resolveMode(hasArg, raw);
+    const uint32_t packed = uint32_t(cfg.mode) | (cfg.explicitArg ? kModeExplicitBit : 0u);
+    __atomic_store_n(&gCachedMode, packed, __ATOMIC_RELEASE);
+    return cfg;
+}
+
+uint8_t loadMode() {
+    return loadModeConfig().mode;
 }
 
 // Stack-scoped RAII 4 KiB RW window for llcc_broadcast_base pages only (unmapped immediately).
@@ -154,33 +160,37 @@ extern "C" uint32_t gaokun_llcc_mode(void) {
 
 extern "C" void gaokun_llcc_start(void) {
     (void)gaokun_llcc_sysctl_anchor();
-    const uint8_t mode = loadMode();
-    if (mode == kModeOff)
+    const ModeConfig cfg = loadModeConfig();
+    if (cfg.mode == kModeOff) {
+        char line[kFormatBufBytes];
+        if (gaokun_llcc_read(line, sizeof(line)) > 0)
+            IOLog("GaokunLlcc: %s %s\n", modeLogLabel(cfg), line);
         return;
-    (void)ensureLlccInitialized(mode);
+    }
+    (void)ensureLlccInitialized(cfg.mode);
     char line[kFormatBufBytes];
     if (gaokun_llcc_read(line, sizeof(line)) > 0)
-        IOLog("GaokunLlcc: %s\n", line);
+        IOLog("GaokunLlcc: %s %s\n", modeLogLabel(cfg), line);
 }
 
 extern "C" void gaokun_llcc_gpu_cold(int (*read32)(void *, uint32_t, uint32_t *),
                                      int (*write32)(void *, uint32_t, uint32_t),
                                      void *cookie) {
-    const uint8_t mode = loadMode();
-    if (mode == kModeOff)
+    const ModeConfig cfg = loadModeConfig();
+    if (cfg.mode == kModeOff)
         return;
-    const bool llccReady = ensureLlccInitialized(mode);
+    const bool llccReady = ensureLlccInitialized(cfg.mode);
     const bool gpuSliceActive = llccReady && isSliceVerifiedActive(gLlccData, kScidGpu);
     uint32_t expected = 0u;
     if (!__atomic_compare_exchange_n(&gGpuColdState, &expected, 1u, false,
                                      __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
         return;
     const GpuIo io{cookie, read32, write32};
-    (void)configureGpuGbif(mode, gpuSliceActive, io, gGpuColdData);
+    (void)configureGpuGbif(cfg.mode, gpuSliceActive, io, gGpuColdData);
     __atomic_store_n(&gGpuColdState, 2u, __ATOMIC_RELEASE);
     char line[kFormatBufBytes];
     if (gaokun_llcc_read(line, sizeof(line)) > 0)
-        IOLog("GaokunLlcc: %s\n", line);
+        IOLog("GaokunLlcc: %s %s\n", modeLogLabel(cfg), line);
 }
 
 extern "C" void gaokun_llcc_gpu_ifpc(int (*read32)(void *, uint32_t, uint32_t *),

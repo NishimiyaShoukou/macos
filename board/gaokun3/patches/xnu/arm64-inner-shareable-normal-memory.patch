@@ -1,0 +1,69 @@
+From: LordCasser <35390821+LordCasser@users.noreply.github.com>
+Subject: [PATCH] gaokun3: map normal memory and walk translation tables Inner Shareable
+
+XNU maps normal memory with SH_OUTER_MEMORY (Outer Shareable, 0x2) and sets
+TCR_EL1.SH0/SH1 to Outer Shareable for TTBR0/TTBR1 page-table walks.
+Linux arm64 on SC8280XP uses Inner Shareable (0x3) for both (PTE_SHARED in
+arch/arm64/include/asm/pgtable-hwdef.h, TCR_SHARED in arch/arm64/mm/proc.S),
+and XNU's own TLB maintenance and SMP barriers already operate in the Inner
+Shareable domain (TLBI *IS, DSB ISH, DMB ISH).
+
+Set SH_OUTER_MEMORY to 0x3 (Inner Shareable) so every pmap, arm_vm_init,
+pmap_data, and boot-template normal-memory mapping adopts Inner Shareable
+uniformly, and switch TCR_EL1_BASE / TCR_EL1_BASE_BOOT SH0/SH1 to Inner
+Shareable.
+
+Coherency invariants verified for SC8280XP (gaokun3):
+- Every dma-coherent master in sc8280xp.dtsi (pcie2a NVMe, pcie3a WCN6855,
+  pcie_smmu, gpu_smmu, apps_smmu, ADSP/CDSP compute CBs) operates against
+  Inner Shareable CPU mappings under Linux arm64.
+- GaokunNvmeSmmu, GaokunWifiSmmu, and coherent Adreno 690 SMMU mappings
+  already program Inner Shareable (SH=3) table walks and leaf PTEs.
+- Normal Non-Cacheable write-combining mappings (MAIR_WRITECOMB=0x44, e.g.
+  scanout.patch, GPU/Iris/CDSP WC buffers) and Device MMIO (MAIR_DISABLE=0x00)
+  are architecturally Outer Shareable on ARMv8 regardless of PTE SH[1:0];
+  SH_DEVICE (0x2) and SH_NONE (0x0) remain unchanged.
+- Non-coherent DMA and secondary-CPU wake paths (FlushPoC_DcacheRegion /
+  CleanPoC_DcacheRegion / secondary-ttbr-clean.patch) use DC CIVAC / DC CVAC
+  + DSB SY to Point of Coherency, unaffected by Inner vs Outer Shareable.
+
+Adapted from onepluspad-2pro-macos (arm64-inner-shareable-normal-memory.patch)
+and sqlsec/Snapdragon-Hackintosh (0034-x1e-inner-shareable-normal-memory.patch).
+
+diff --git a/osfmk/arm64/proc_reg.h b/osfmk/arm64/proc_reg.h
+index 51fdc9d..24d0a9d 100644
+--- a/osfmk/arm64/proc_reg.h
++++ b/osfmk/arm64/proc_reg.h
+@@ -1144,18 +1144,18 @@
+ #endif /* HAS_16BIT_ASID */
+ 
+ #define TCR_EL1_BASE \
+-	(TCR_IPS_VALUE | TCR_SH0_OUTER | TCR_ORGN0_WRITEBACK |         \
++	(TCR_IPS_VALUE | TCR_SH0_INNER | TCR_ORGN0_WRITEBACK |         \
+ 	 TCR_IRGN0_WRITEBACK | (T0SZ_BOOT << TCR_T0SZ_SHIFT) |          \
+-	 TCR_SH1_OUTER | TCR_ORGN1_WRITEBACK | \
++	 TCR_SH1_INNER | TCR_ORGN1_WRITEBACK | \
+ 	 TCR_IRGN1_WRITEBACK | (TCR_TG1_GRANULE_SIZE) |                 \
+ 	 TCR_TBI0_TOPBYTE_IGNORED | (TCR_TBID0_ENABLE) | TCR_E0PD_VALUE | \
+ 	 TCR_EL1_DTBI | TCR_EL1_ASID | TCR_EL1_EXTRA)
+ 
+ #if __ARM64_PMAP_SUBPAGE_L1__ && CONFIG_SPTM
+ #define TCR_EL1_BASE_BOOT \
+-	(TCR_IPS_VALUE | TCR_SH0_OUTER | TCR_ORGN0_WRITEBACK |         \
++	(TCR_IPS_VALUE | TCR_SH0_INNER | TCR_ORGN0_WRITEBACK |         \
+ 	 TCR_IRGN0_WRITEBACK | (T0SZ_EARLY_BOOT << TCR_T0SZ_SHIFT) |          \
+-	 TCR_SH1_OUTER | TCR_ORGN1_WRITEBACK | \
++	 TCR_SH1_INNER | TCR_ORGN1_WRITEBACK | \
+ 	 TCR_IRGN1_WRITEBACK | (TCR_TG1_GRANULE_SIZE) |                 \
+ 	 TCR_TBI0_TOPBYTE_IGNORED | (TCR_TBID0_ENABLE) | TCR_E0PD_VALUE | \
+ 	 TCR_EL1_DTBI | TCR_EL1_ASID | TCR_EL1_EXTRA)
+@@ -1835,7 +1835,8 @@
+ #define SH_NONE         0x0 /* Non shareable  */
+ #define SH_NONE         0x0 /* Device shareable */
+ #define SH_DEVICE       0x2 /* Normal memory Inner non shareable - Outer non shareable */
+-#define SH_OUTER_MEMORY 0x2 /* Normal memory Inner shareable - Outer shareable */
++/* XNU maps all normal memory with SH_OUTER_MEMORY; use Inner Shareable, as Linux arm64 does (PTE_SHARED, TCR_SHARED). */
++#define SH_OUTER_MEMORY 0x3
+ #define SH_INNER_MEMORY 0x3 /* Normal memory Inner shareable - Outer non shareable */
+ 
+ #if HAS_MTE

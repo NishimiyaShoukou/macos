@@ -163,6 +163,7 @@ GK_PT = "gk-pt"
 UBWC_SCAN = "gk-ubwc-scan"
 DPU_ROTATE = "gk-dpu-rot"
 DPU_PCC = "gk-pcc"
+HW_CURSOR = "gk-hw-cursor"
 VIDEO_FW = "gk-vfw"
 VIDEO_VT = "gk-vt"
 VIDEO_VP9 = "gk-vp9"
@@ -188,11 +189,14 @@ TOUCH_IRQ = "gk-touch-irq"
 PAR_PERPROC = "gk-par-perproc"
 DISP_REP = "gk-disp-rep"
 WIFI_PS = "gk-wifi-ps"
+WIFI_CSCAN = "gk-wifi-cscan"
 UNCORE_POWER = "gkpw"
 LLCC = "gk-llcc"
 DP_PROBE = "gk-dp-probe"
 DP_SWITCH = "gk-dp-switch"
-EXPERIMENTS = (VIDEO_VP9, VIDEO_VT, VIDEO_FW, USB_STORE, NVME_SMART, NVME_APST, USB_SS_MASK, LIVE_COVER, SMART_CHG, HID_SENSORS, TOUCH_IDLE, SLPI_OPT, PM_OFF, UNCORE_POWER, UBWC_SCAN, DPU_ROTATE, DPU_PCC, GPU_TTBR, GPU_IFPC, WIFI_PS, GMU_BW, DCVS_VIDEO, GK_PT, APP_METAL, PRESENT_KEEP, CPU8, WIFI_EARLY, SWAP_DISPATCH, DISPLAY_IRQ, ESP_RW, FLAT_RUNS, GPU_PREFLIGHT, TOUCH_SPI, TOUCH_GENI, TOUCH_SYNC, EC_INFO, TOUCH_FILTER, TOUCH_12M, PEN, SE6_PROBE, DPU_PROBE, DPU_PAIR, MDSS_ROUTE, LIVE_DCVS, LIVE_BO, LIVE_COH, NM_SANDBOX, DPU_HZ, WIFI_PAGING, WIFI_TAIL, WIFI_IPCR, WIFI_QMI, WIFI_W5, WIFI_JOIN, BT_SURVEY, USBC_SURVEY, USBC_PORTS, USBC_RESET, FRAME_TRACE, AUDIO_SURVEY, WIFI_DP, WIFI_UI, WIFI_BURST, NM_PROBE, CA_8BIT, HANDOFF_RETRY, EPSS_RETRY, LIVE_WAKE, TOUCH_FHOP, TOUCH_IRQ, PAR_PERPROC, DISP_REP, IMPORT_UNLOCK, CDSP_OPT, CDSP_NOCOH, LLCC, DP_PROBE, DP_SWITCH)
+WARM_RATE = "gk-warm-rate"
+AUTO_DRR = "gk-drr"
+EXPERIMENTS = (VIDEO_VP9, VIDEO_VT, VIDEO_FW, USB_STORE, NVME_SMART, NVME_APST, USB_SS_MASK, LIVE_COVER, SMART_CHG, HID_SENSORS, TOUCH_IDLE, SLPI_OPT, PM_OFF, UNCORE_POWER, UBWC_SCAN, DPU_ROTATE, DPU_PCC, HW_CURSOR, GPU_TTBR, GPU_IFPC, WIFI_PS, WIFI_CSCAN, GMU_BW, DCVS_VIDEO, GK_PT, APP_METAL, PRESENT_KEEP, CPU8, WIFI_EARLY, SWAP_DISPATCH, DISPLAY_IRQ, ESP_RW, FLAT_RUNS, GPU_PREFLIGHT, TOUCH_SPI, TOUCH_GENI, TOUCH_SYNC, EC_INFO, TOUCH_FILTER, TOUCH_12M, PEN, SE6_PROBE, DPU_PROBE, DPU_PAIR, MDSS_ROUTE, LIVE_DCVS, LIVE_BO, LIVE_COH, NM_SANDBOX, DPU_HZ, WIFI_PAGING, WIFI_TAIL, WIFI_IPCR, WIFI_QMI, WIFI_W5, WIFI_JOIN, BT_SURVEY, USBC_SURVEY, USBC_PORTS, USBC_RESET, FRAME_TRACE, AUDIO_SURVEY, WIFI_DP, WIFI_UI, WIFI_BURST, NM_PROBE, CA_8BIT, HANDOFF_RETRY, EPSS_RETRY, LIVE_WAKE, TOUCH_FHOP, TOUCH_IRQ, PAR_PERPROC, DISP_REP, IMPORT_UNLOCK, CDSP_OPT, CDSP_NOCOH, LLCC, WARM_RATE, AUTO_DRR, DP_PROBE, DP_SWITCH)
 # D39 #6393. Only the finite D30 value for the late BSD phase is allowed.
 # XNU takes picoseconds here. At 24 MHz this gives 0xd0000 ticks.
 MASKED_BSD = "ml-timeout-interrupt-masked-b"
@@ -238,8 +242,10 @@ def options(raw):
                 or (key == HANDOFF_RETRY and v in ("2", "3", "4", "5", "6", "7", "8"))
                 or token == USB_STORE + "=2"
                 or token == DPU_PCC + "=2"
+                or token == AUTO_DRR + "=2"
                 or token in (LLCC + "=2", LLCC + "=3")
                 or token in (DP_PROBE + "=2", DP_PROBE + "=3", DP_PROBE + "=4")
+                or token == HW_CURSOR + "=2"
                 or (key == USB_SS_MASK and v in ("2", "3"))
                 or token == GPU_TTBR + "=2"
                 or token == GPU_CACHE + "=2"
@@ -606,6 +612,33 @@ def usb_memory_adt(original, node):
 full_memory_adt = usb_memory_adt
 
 
+def flat_panel_default(folder):
+    """Follow the validated candidate build even when exporting a saved package."""
+    return json.loads((folder / "device.json").read_text())["build"] == release_os.BUILD
+
+
+def flat_panel_adt(original):
+    """Select the 1600-pixel artwork class on Gaokun3 without changing the Mac model."""
+    nodes = props(original)
+    root = nodes.get("/device-tree", {})
+    product = nodes.get("/device-tree/product", {})
+    key = "artwork-device-subtype"
+    require(b"huawei,gaokun3" in root.get("compatible", b"").split(b"\0")
+            and root.get("model") == b"Mac17,11\0", "unexpected flat-panel target")
+    # The inherited K114c display class reserves space for a camera in the panel.
+    old, new = struct.pack("<I", 1986), struct.pack("<I", 1600)
+    require(product.get(key) in (old, new), "unexpected panel artwork class")
+    if product[key] == new:
+        return original
+
+    header = struct.pack("<32sI", key.encode("ascii"), len(old))
+    require(original.count(header + old) == 1, "ambiguous artwork-device-subtype")
+    result = original.replace(header + old, header + new, 1)
+    product[key] = new
+    require(props(result) == nodes, "panel update changed unrelated ADT properties")
+    return result
+
+
 def adt_set_serial(original, serial, *, mlb=None):
     """Inject or update plain ASCII /device-tree/serial-number (and optional
     mlb-serial-number) in a flattened ADT without touching any child node."""
@@ -693,8 +726,12 @@ def validate_gpu_options(selected, kernel):
     gmu_bw = GMU_BW in selected
     dcvs_video = DCVS_VIDEO in selected
     wifi_ps = WIFI_PS in selected
+    wifi_cscan = WIFI_CSCAN in selected
     llcc = LLCC in selected
-    if not scan and ttbr == "0" and not ifpc and not disp_rep and not nvme_apst and not uncore and not gmu_bw and not dcvs_video and not wifi_ps and not llcc:
+    hw_cursor = HW_CURSOR in selected
+    warm_rate = WARM_RATE in selected
+    auto_drr = AUTO_DRR in selected
+    if not scan and ttbr == "0" and not ifpc and not disp_rep and not nvme_apst and not uncore and not gmu_bw and not dcvs_video and not wifi_ps and not wifi_cscan and not llcc and not hw_cursor and not warm_rate and not auto_drr:
         return
     image = kernel.read_bytes()
     if scan:
@@ -728,9 +765,24 @@ def validate_gpu_options(selected, kernel):
     if wifi_ps:
         require(b"gk-wifi-ps\0" in image and b"GaokunWifiPs\0" in image,
                 "selected image lacks Wi-Fi WMI STA BMPS support")
+    if wifi_cscan:
+        require(b"gk-wifi-cscan\0" in image and b"gaokun_wifi_scan\0" in image,
+                "selected image lacks Wi-Fi connected-scan suppression support")
     if llcc:
         require(b"gk-llcc\0" in image and b"gaokun_llcc\0" in image,
                 "selected image lacks SC8280XP LLCC/GBIF activation support")
+    if hw_cursor:
+        require(b"gk-hw-cursor\0" in image and b"GaokunDpuCursor\0" in image,
+                "selected image lacks DPU hardware cursor overlay support")
+        if selected.get(HW_CURSOR) == "2":
+            require(b"mode=diag" in image and b"VBIF ok=%u" in image,
+                    "selected image lacks DPU hardware cursor read-only diagnostic mode")
+    if warm_rate:
+        require(b"gk-warm-rate\0" in image and b"warm=%u" in image,
+                "selected image lacks warm 60->120 Hz upshift support")
+    if auto_drr:
+        require(b"gk-drr\0" in image and b"GaokunAutoDrr\0" in image,
+                "selected image lacks conservative 120<->60 Hz Auto-DRR support")
 
 
 def requires_mp_probe(selected):
